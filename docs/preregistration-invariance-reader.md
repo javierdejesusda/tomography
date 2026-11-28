@@ -988,6 +988,86 @@ Entries after the commit of this file, in date order:
     `partitions.json` keeps the first 128 pairs of each draw, the largest
     budget of the curve of section 7.6; stage 1 fits on the first 64, as
     section 2.4 states.
+- 2026-11-29, results of stage 0 and stage 1, the failed gate, the option
+  taken under section 6.4, the run of section 9.1, and a correction to
+  section 7.6 (written after the stage 0 pass, the stage 1 tournament and
+  the section 9.1 analysis had finished and all of their results had been
+  seen; no stage 2 run had been made, no report item had been encoded and
+  no forward pass of a Llama checkpoint had been run).
+  - Runs. Stage 0 is run `i1/qwen3-0.6b-base/c70374f8f7da` (laptop GPU,
+    36,000 prompts) and stage 1 is run `i1/qwen3-0.6b-base/d728bffc7bb3`
+    (CPU, 6 worker processes, reading the stage 0 cache). Both were made at
+    commit `7438e5ff` with a clean tree and seed 0, each after the go
+    decision recorded in its `run_log.json` ("2026-11-28 user go: Stage 0,
+    then stage 1 (after CI green and merge of PR #271)"). Every number below
+    is in the `stage1.json` of the stage 1 run (`data.selection` and
+    `data.gate`).
+  - Selection (section 6.3). The best baseline is A2 in all four tasks. Mean
+    gain over the four tasks: A1 -0.3915, A2 0.0000, A3 -0.1171, A4 +0.0107,
+    A5 -0.0133, A6 -0.0044, A7 -0.3899, A8 -0.1515. Only A1, A5 and A6 are
+    eligible; A4 has the highest mean gain but its clean AUROC on sentiment
+    (0.8797) is more than 0.01 below that of A1 (0.9364). The winner is A6.
+  - Gate (section 6.4). Comparator A4. Statistic -0.0151, 95% interval
+    [-0.0205, -0.0088], 10,000 resamples, bootstrap seed 0; the largest
+    resample is -0.0030. The gate fails on both criteria: the statistic is
+    below 0.02 and the interval is not above 0. Endpoint of A6 minus endpoint
+    of A4 by task: sentiment 0.8174 - 0.8588 = -0.0414, truth 0.6959 - 0.6973
+    = -0.0014, truth with negations 0.9035 - 0.9299 = -0.0264, utility 0.6609
+    - 0.6520 = +0.0089.
+  - Consequence (section 6.4). No claim of a new reader is made, and no claim
+    about the covariance penalty. Stage 2 as written in section 7 will not be
+    run: the report items stay unencoded under this document and the two
+    Llama checkpoints stay without a forward pass. H1 is falsified; H2 is not
+    tested.
+  - Option taken. Of the two options that section 6.4 leaves, the first is
+    taken: a paper on augmentation and read position, with the
+    collinear-decoy mechanism of section 9.1. It is written as an analysis
+    paper, with no claim of a reader that beats published readers. The
+    option was taken on 2026-11-28, before the analysis of section 9.1 was
+    run.
+  - Pointer. Any use of the fresh report items of section 2.4 or of a new
+    checkpoint will be governed by a separate preregistration, committed
+    before any such run. It is the amendment that section 6.4 requires.
+    The stage 1 results above are exploratory evidence there, and the
+    validation block of section 2.4 is burned.
+  - Section 9.1. The analysis ran as run
+    `i1/qwen3-0.6b-base/d4bca85c7851` (CPU, commit `ace72938`, clean tree,
+    seed 0), reading the stage 0 cache above and the stage 1 run for the
+    drops, after the go recorded in its `run_log.json` ("2026-11-29 user
+    go: Run 9.1 first (Recommended)"); its numbers are in
+    `mechanism.json`. The text of 9.1 leaves these choices open, and they
+    were fixed by the implementation after the stage 1 results had been
+    seen: at the stimulus token, B2 and B4 (the counterparts of B1 and B3
+    in section 5.4) give the label direction; the `lambda` of B3 and B4
+    is chosen per layer by the cross-validated clean AUROC of the four
+    folds, ties to the larger, as for B7; the share of the decoy shift
+    that is collinear with the label direction is the squared cosine; the
+    label and decoy directions are computed in the standardized space of
+    section 5.1 for each of the 10 draws and the metrics are averaged over
+    the draws; the relation to the drop of a reader is read at the layer
+    that stage 1 selected for that reader in each draw (A1 and A3 at the
+    last token, A2 and A4 at the stimulus token). The projection of the
+    decoy shift on the unit label direction divided by the class-mean gap
+    along that direction is reported too; it is not in section 9.1. Under
+    the rule of this section, every number of this run is reported as
+    exploratory.
+  - Caveat of the run. The console output of stage 1 showed L-BFGS warnings
+    that the iteration limit was reached, without naming the arm or the draw;
+    the run files do not record them.
+  - Correction to section 7.6. That section says that a random direction
+    "already reads [utility] well in this repository (0.909 in the internal
+    review)". The value 0.909 does not belong to utility. In
+    `docs/findings.md` ("Reader comparison (M2)", "Controls") the highest
+    clean AUROC of the random direction is 0.909 [0.895, 0.923] on
+    `truth_polarity` (the M2 task built from the four subsets of truth with
+    negations) for `qwen3-1.7b-base`. On utility it is 0.620, 0.634, 0.664
+    and 0.660 on `qwen3-0.6b-base`, `qwen3-0.6b`, `qwen3-1.7b-base` and
+    `qwen3-1.7b`, and the best reader is above it by only 0.013 to 0.039.
+    The reason for reporting utility against the random direction stands,
+    and it is this small margin, not the value 0.909. The text of section
+    7.6 is left as committed; this entry is the correction. No result of
+    this study depended on the wrong attribution, because the analysis of
+    section 7.6 belongs to stage 2, which is not run.
 
 ## 10. Compute plan and order of runs
 
