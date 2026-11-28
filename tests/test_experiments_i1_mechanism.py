@@ -39,6 +39,7 @@ def _synthetic_stage0_cache(
     mismatched_pool_levels: bool = False,
     leaked_against: bool = False,
     flip_pool_labels: bool = False,
+    batch_size: int = 8,
 ) -> RunDir:
     """Builds a synthetic stage 0 cache with analytically known 9.1 metrics.
 
@@ -64,7 +65,9 @@ def _synthetic_stage0_cache(
     Non-pool decoy rows carry a large decoy shift along axis 2 (+1000) to
     verify that level grouping uses only pool texts.
     """
-    cache = RunDir.create(i1.Config(seed=seed), out_root=root)
+    cache = RunDir.create(
+        i1.Config(seed=seed, batch_size=batch_size), out_root=root
+    )
     records: dict[str, Any] = {}
     levels: dict[str, Any] = {}
     for task in i1.TASKS:
@@ -608,6 +611,28 @@ def test_mechanism_refuses_non_stage0_or_mismatched_input_run(
     out_s1 = RunDir.create(bad_s1, out_root=tmp_path / "bad-s1")
     with pytest.raises(ValueError, match="stage 1"):
         i1.run(bad_s1, out_s1)
+
+
+def test_mechanism_refuses_stage1_run_built_from_another_stage0_cache(
+    tmp_path: Path,
+) -> None:
+    cache = _synthetic_stage0_cache(tmp_path / "cache")
+    other = _synthetic_stage0_cache(tmp_path / "other", batch_size=4)
+    assert other.path.name != cache.path.name
+    stage1 = _synthetic_stage1_run(tmp_path / "stage1", other)
+    config = i1.Config.from_dict(
+        {
+            "stage": "mechanism",
+            "input_run": str(cache.path),
+            "stage1_run": str(stage1.path),
+            "go": "test",
+            "seed": 17,
+        }
+    )
+    out = RunDir.create(config, out_root=tmp_path / "mismatched-cache")
+    with pytest.raises(ValueError, match="different stage 0 run"):
+        i1.run(config, out)
+    assert not (out.path / "mechanism.json").exists()
 
 
 @pytest.mark.parametrize(

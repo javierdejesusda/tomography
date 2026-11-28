@@ -2281,9 +2281,24 @@ def _per_layer_lambdas(
 
 
 def _open_stage1_run(
-    config: Config,
+    config: Config, cache: Path
 ) -> tuple[Path | None, dict[str, Any] | None]:
-    """Validates and loads an optional I1 stage 1 run for drop tables."""
+    """Validates and loads an optional I1 stage 1 run for drop tables.
+
+    Args:
+        config: Mechanism stage configuration naming `stage1_run`.
+        cache: Resolved stage 0 run the mechanism stage reads.
+
+    Returns:
+        The resolved stage 1 path and its stage1 payload, or (None, None)
+        when no stage 1 run is given.
+
+    Raises:
+        ValueError: If the run is not an I1 stage 1 run, differs in model or
+            seed, or was built from a different stage 0 run. Runs are matched
+            by directory name (the stage 0 config hash) because a stage 1 run
+            may record its input_run relative to another machine.
+    """
     if not config.stage1_run:
         return None, None
     stage1_path = Path(config.stage1_run).resolve()
@@ -2291,6 +2306,12 @@ def _open_stage1_run(
     settings = stage1_dir.config
     if settings.get("experiment") != "i1" or settings.get("stage") != 1:
         raise ValueError("stage1_run must be an I1 stage 1 run")
+    stage1_input = Path(str(settings.get("input_run", ""))).name
+    if stage1_input != cache.name:
+        raise ValueError(
+            "stage1_run was built from a different stage 0 run "
+            f"({stage1_input!r}, not {cache.name!r})"
+        )
     for field in ("model", "seed"):
         if settings.get(field) != getattr(config, field):
             raise ValueError(
@@ -2558,7 +2579,7 @@ def _run_mechanism(config: Config, run_dir: RunDir) -> None:
     if not config.input_run:
         raise ValueError("mechanism stage needs input_run")
     cache, source = _open_stage0_cache(config, run_dir, stage_label="mechanism")
-    stage1_path, stage1_data = _open_stage1_run(config)
+    stage1_path, stage1_data = _open_stage1_run(config, cache)
     log: dict[str, Any] = {
         "go": config.go,
         "stage0_cache": str(cache),
