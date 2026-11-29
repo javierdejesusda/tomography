@@ -10353,6 +10353,16 @@ The commit, the start and finish times of the stored `meta.json` (UTC) and the t
 | qwen3-1.7b-base | 61e330d093e9 | `b98eab4` | 2026-11-13 11:01:04 | 2026-11-13 11:49:06 | 2,882   |
 | qwen3-1.7b      | 338ed816c468 | `b98eab4` | 2026-11-13 11:49:41 | 2026-11-13 12:41:03 | 3,082   |
 
+I1: the three runs on `qwen3-0.6b-base` (stage 0 cache, stage 1 tournament and section 9.1 mechanism stage) were made with a clean tree and seed 0 (`git_sha` and `git_dirty` in each `meta.json`). Stage 0 (`i1/qwen3-0.6b-base/c70374f8f7da`) ran at `7438e5f` on the laptop GPU (`cuda:0 (NVIDIA GeForce RTX 4070 Laptop GPU)`, Windows 11, Python 3.12.6, torch 2.14.1+cu130, transformers 5.19.0) from 2026-11-28 18:18:21 to 18:32:40 UTC (859 s, batch size 8); its `activations_*.npz` cache files are not committed, and only the small JSON records are exported. Stage 1 (`i1/qwen3-0.6b-base/d728bffc7bb3`) ran at `7438e5f` on CPU (`cpu`, Linux, Python 3.12.13, torch 2.14.1+cpu, transformers 5.19.0) with 6 workers from 2026-11-28 19:32:25 to 20:48:38 UTC (4,573 s), reading the stage 0 cache (`data.stage0_cache` in `run_log.json` is rewritten from its Linux offload path to `results/i1/qwen3-0.6b-base/c70374f8f7da`). The mechanism stage (`i1/qwen3-0.6b-base/d4bca85c7851`) ran at `ace7293` on CPU (Windows 11, Python 3.12.6, torch 2.14.1+cu130, transformers 5.19.0) from 2026-11-28 22:24:31 to 23:21:05 UTC (3,394 s), reading both prior runs (its `config.json`, `run_log.json` and `mechanism.json` rewrite `input_run`, `stage0_cache` and `stage1_run` to `results/i1/qwen3-0.6b-base/c70374f8f7da` and `results/i1/qwen3-0.6b-base/d728bffc7bb3`). The results and gate failure are recorded in [preregistration-invariance-reader.md](preregistration-invariance-reader.md); this document does not yet report them.
+
+Config hashes (12 hex digits), I1:
+
+| Experiment   | qwen3-0.6b-base |
+| ------------ | --------------- |
+| I1 stage 0   | c70374f8f7da    |
+| I1 stage 1   | d728bffc7bb3    |
+| I1 mechanism | d4bca85c7851    |
+
 The files of every run named here are committed under `results/<experiment>/<model>/<hash>/`, copied with
 `tomography export`, which keeps the JSON, NPZ and CSV files the plots read and rewrites local paths. The figures are
 not committed; `tomography plot all --out results` redraws them from these files.
