@@ -693,3 +693,52 @@ def test_stage1_shared_scorers_standardize_once_per_chunk_and_fold(
         assert calls == 3
     finally:
         del mmap
+
+
+def test_run_closes_memmap_and_surfaces_original_error(
+    tiny_qwen3: LoadedModel,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sources: Mapping[str, Sequence[Example]] = {
+        "sst2": _synthetic_sentiment(n_train=32, n_val=12),
+    }
+    monkeypatch.setattr(tiny_qwen3.model.config, "max_position_embeddings", 512)
+    monkeypatch.setattr(
+        experiment, "load_model", lambda name, *, dtype=None: tiny_qwen3
+    )
+    monkeypatch.setattr(
+        experiment,
+        "load_sources",
+        lambda names: {name: list(sources[name]) for name in names},
+    )
+
+    def boom(*args: Any, **kwargs: Any) -> Any:
+        # Hold reference to mmap in traceback frame (triggers WinError 32).
+        _held_mmap = args[1]
+        raise RuntimeError("injected stage1 boom")
+
+    monkeypatch.setattr(experiment, "_stage1_fit_and_oof_multi", boom)
+    cfg = experiment.Config(
+        model="tiny-qwen3",
+        tasks=("sentiment",),
+        sizes=(6,),
+        draws_by_size=(1,),
+        n_eval_pairs=6,
+        m2_root=None,
+        layer_chunk=2,
+        batch_size=4,
+        fit_device="cpu",
+        decoys=(),
+        shifts=(),
+        bundles=("last",),
+        shuffled_bundles=(),
+        alphas=(10.0,),
+        stack_mlp_alphas=(10.0,),
+        n_folds=2,
+        top_k=2,
+        n_boot=20,
+    )
+    run_dir = RunDir.create(cfg, out_root=tmp_path / "runs")
+    with pytest.raises(RuntimeError, match="injected stage1 boom"):
+        experiment.run(cfg, run_dir)

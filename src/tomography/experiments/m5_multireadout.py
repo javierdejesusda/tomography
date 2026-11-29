@@ -660,6 +660,7 @@ def _extract_task_cache(
                 mmap[:, :, write_pos : write_pos + len(texts), :] = seg
                 write_pos += len(texts)
             finally:
+                mr.close_memmap(seg)
                 del seg
                 seg_path.unlink(missing_ok=True)
         if extra_texts:
@@ -676,10 +677,12 @@ def _extract_task_cache(
             try:
                 mmap[:, :, write_pos : write_pos + len(extra_texts), :] = seg
             finally:
+                mr.close_memmap(seg)
                 del seg
                 seg_path.unlink(missing_ok=True)
         mmap.flush()
     finally:
+        mr.close_memmap(mmap)
         del mmap
 
     return _TaskCache(
@@ -792,6 +795,7 @@ def _run_m2_gate(
                         m2._metric_rows(m2_cfg, plan.task, splits, entry)
                     )
         finally:
+            mr.close_memmap(mmap)
             del mmap
     check_m2_equality(
         gate_rows, stored["rows"], tasks=[plan.task.name for plan in plans]
@@ -2062,7 +2066,9 @@ def run(config: Config, run_dir: RunDir) -> None:
     task_sizes_meta: dict[str, list[int]] = {}
     eval_pairs_meta: dict[str, dict[str, int]] = {}
 
-    with tempfile.TemporaryDirectory(prefix="m5_cache_") as tmp_name:
+    with tempfile.TemporaryDirectory(
+        prefix="m5_cache_", ignore_cleanup_errors=True
+    ) as tmp_name:
         scratch_dir = Path(tmp_name)
         for task_name in config.tasks:
             t_p1 = time.perf_counter()
@@ -2287,6 +2293,7 @@ def run(config: Config, run_dir: RunDir) -> None:
                         flush=True,
                     )
             finally:
+                mr.close_memmap(mmap)
                 del mmap
                 cache.mmap_path.unlink(missing_ok=True)
 
