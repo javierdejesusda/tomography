@@ -1578,8 +1578,8 @@ class Config(ExperimentConfig):
             used to relate decoy alignment to validation decoy drops.
         mechanism_runs: Mechanism run directories aggregated by the summary
             stage.
-        go: Explicit authorization to start stage 0, stage 1 or mechanism,
-            recorded in the run log before any data is read.
+        go: Explicit authorization to start stage 0, stage 1, mechanism or
+            summary, recorded in the run log before any data is read.
         workers: Number of independent stage 1 draw workers.
     """
 
@@ -2841,41 +2841,79 @@ def _spearman_units(
     return cx / norm_x, cy / norm_y
 
 
+def _finite_pairs(
+    cells: Sequence[Mapping[str, Any]], *, require_finite: bool = False
+) -> tuple[list[float], list[float]]:
+    """Extracts finite (R, D) pairs from cell records."""
+    r_vals: list[float] = []
+    d_vals: list[float] = []
+    for cell in cells:
+        r_raw, d_raw = cell["R"], cell["D"]
+        r_ok = r_raw is not None and math.isfinite(float(r_raw))
+        d_ok = d_raw is not None and math.isfinite(float(d_raw))
+        if not (r_ok and d_ok):
+            if require_finite:
+                raise ValueError(
+                    f"non-finite R or D in confirmatory cell "
+                    f"{cell['model']}/{cell['task']}: R={r_raw!r}, D={d_raw!r}"
+                )
+            continue
+        r_vals.append(float(r_raw))
+        d_vals.append(float(d_raw))
+    return r_vals, d_vals
+
+
 def _rank_correlations(
     r_values: Sequence[float],
     d_values: Sequence[float],
     *,
-    permutation_seed: int,
-    n_permutations: int,
+    confirmatory: bool = False,
+    permutation_seed: int = SUMMARY_PERMUTATION_SEED,
+    n_permutations: int = SUMMARY_PERMUTATIONS,
 ) -> dict[str, Any]:
-    """Computes Spearman rho, one-sided permutation p and Kendall tau-b."""
+    """Computes Spearman rho, Kendall tau-b and (if confirmatory) perm p."""
     r_arr = np.asarray(r_values, dtype=np.float64)
     d_arr = np.asarray(d_values, dtype=np.float64)
     if r_arr.size < 2:
-        return {
+        stats: dict[str, Any] = {
             "spearman_rho": float("nan"),
-            "permutation_p": float("nan"),
-            "supported": False,
             "kendall_tau_b": float("nan"),
-            "kendall_p": float("nan"),
         }
+        if confirmatory:
+            stats = {
+                "spearman_rho": float("nan"),
+                "permutation_p": float("nan"),
+                "supported": False,
+                "kendall_tau_b": float("nan"),
+                "kendall_p": float("nan"),
+            }
+        return stats
     units = _spearman_units(r_arr, d_arr)
+    rho_obs = (
+        float("nan")
+        if units is None
+        else float(np.clip(np.dot(*units), -1.0, 1.0))
+    )
+    tau_result = kendalltau(r_arr, d_arr, variant="b")
+    if not confirmatory:
+        return {
+            "spearman_rho": rho_obs,
+            "kendall_tau_b": float(tau_result.statistic),
+        }
     if units is None:
-        rho_obs = float("nan")
         perm_p = float("nan")
         supported = False
     else:
         ux, uy = units
-        rho_obs = float(np.clip(np.dot(ux, uy), -1.0, 1.0))
         rng = np.random.default_rng(permutation_seed)
-        hits = 0
         cutoff = rho_obs - _SUMMARY_TOL
-        for _ in range(n_permutations):
-            if float(np.dot(ux, rng.permutation(uy))) >= cutoff:
-                hits += 1
+        hits = sum(
+            1
+            for _ in range(n_permutations)
+            if float(np.dot(ux, rng.permutation(uy))) >= cutoff
+        )
         perm_p = (1 + hits) / (1 + n_permutations)
         supported = bool(perm_p < invariance_stats.ALPHA)
-    tau_result = kendalltau(r_arr, d_arr, variant="b")
     return {
         "spearman_rho": rho_obs,
         "permutation_p": perm_p,
@@ -2950,29 +2988,17 @@ def _summarize_cell_group(
     *,
     position: invariance.Position,
     baseline: str,
-    permutation_seed: int,
-    n_permutations: int,
+    permutation_seed: int = SUMMARY_PERMUTATION_SEED,
+    n_permutations: int = SUMMARY_PERMUTATIONS,
     require_finite: bool = False,
+    confirmatory: bool = False,
 ) -> dict[str, Any]:
     """Summarizes rank correlations and threshold tables for a cell group."""
-    r_vals: list[float] = []
-    d_vals: list[float] = []
-    for cell in cells:
-        r_raw, d_raw = cell["R"], cell["D"]
-        r_ok = r_raw is not None and math.isfinite(float(r_raw))
-        d_ok = d_raw is not None and math.isfinite(float(d_raw))
-        if not (r_ok and d_ok):
-            if require_finite:
-                raise ValueError(
-                    f"non-finite R or D in confirmatory cell "
-                    f"{cell['model']}/{cell['task']}: R={r_raw!r}, D={d_raw!r}"
-                )
-            continue
-        r_vals.append(float(r_raw))
-        d_vals.append(float(d_raw))
+    r_vals, d_vals = _finite_pairs(cells, require_finite=require_finite)
     stats = _rank_correlations(
         r_vals,
         d_vals,
+        confirmatory=confirmatory,
         permutation_seed=permutation_seed,
         n_permutations=n_permutations,
     )
@@ -2999,14 +3025,17 @@ def _extract_partitions_hash(
         log = None
     if isinstance(log, dict):
         digest = log.get("partitions_sha256")
-        if isinstance(digest, str) and digest:
-            return digest
+        if isinstance(digest, str) and digest.strip():
+            return digest.strip()
     cache_raw = payload.get("stage0_cache")
-    if isinstance(cache_raw, str) and cache_raw:
+    if isinstance(cache_raw, str) and cache_raw.strip():
         cache_path = Path(cache_raw)
         if (cache_path / "partitions.json").is_file():
-            cache_dir = RunDir.open(cache_path)
-            parts = cache_dir.read_json("partitions")
+            try:
+                cache_dir = RunDir.open(cache_path)
+                parts = cache_dir.read_json("partitions")
+            except (FileNotFoundError, ValueError):
+                return None
             if isinstance(parts, Mapping):
                 return _partitions_sha256(parts)
     return None
@@ -3033,24 +3062,34 @@ def _per_decoy_correlations(
                     d_vals.append(
                         float(auroc["clean"]) - float(auroc[against_cond])
                     )
-            if len(r_vals) < 2:
-                rho = tau_b = float("nan")
-            else:
-                r_arr = np.asarray(r_vals, dtype=np.float64)
-                d_arr = np.asarray(d_vals, dtype=np.float64)
-                units = _spearman_units(r_arr, d_arr)
-                rho = (
-                    float("nan")
-                    if units is None
-                    else float(np.clip(np.dot(*units), -1.0, 1.0))
-                )
-                tau_b = float(kendalltau(r_arr, d_arr, variant="b").statistic)
             out[wording.name][against_cond] = {
                 "n_cells": len(r_vals),
-                "spearman_rho": rho,
-                "kendall_tau_b": tau_b,
+                **_rank_correlations(r_vals, d_vals),
             }
     return out
+
+
+def _within_group_correlations(
+    cells: Sequence[Mapping[str, Any]],
+) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
+    """Computes descriptive rank correlations within task and checkpoint."""
+    within_task: dict[str, dict[str, Any]] = {}
+    for task in TASKS:
+        group = [cell for cell in cells if cell["task"] == task]
+        r_vals, d_vals = _finite_pairs(group)
+        within_task[task] = {
+            "n_cells": len(r_vals),
+            **_rank_correlations(r_vals, d_vals),
+        }
+    within_checkpoint: dict[str, dict[str, Any]] = {}
+    for model in CONFIRMATORY_MODELS:
+        group = [cell for cell in cells if cell["model"] == model]
+        r_vals, d_vals = _finite_pairs(group)
+        within_checkpoint[model] = {
+            "n_cells": len(r_vals),
+            **_rank_correlations(r_vals, d_vals),
+        }
+    return within_task, within_checkpoint
 
 
 def _checkpoint_contrasts(
@@ -3142,8 +3181,10 @@ def summarize_mechanism_runs(
 
     Raises:
         ValueError: If no runs are given, `n_permutations < 1`, any run is
-            not an I1 mechanism run, any run lacks `tuned`, seeds/partitions/
-            git commits disagree, a model is unknown or duplicated, any
+            not a finished I1 mechanism run, any run lacks `tuned` or a
+            partitions digest, seeds/partitions/git commits disagree, a run
+            was recorded with a dirty tree or missing `git_sha` (when
+            `check_git_sha` is True), a model is unknown or duplicated, any
             confirmatory checkpoint is missing, or a confirmatory cell has a
             non-finite R or D.
     """
@@ -3161,6 +3202,11 @@ def summarize_mechanism_runs(
     for raw_path in run_paths:
         resolved = Path(raw_path).resolve()
         run_dir = RunDir.open(resolved)
+        if not run_dir.meta.get("finished_at"):
+            raise ValueError(
+                f"mechanism run {resolved} is incomplete "
+                "(finished_at is missing)"
+            )
         settings = run_dir.config
         if (
             settings.get("experiment") != "i1"
@@ -3214,7 +3260,11 @@ def summarize_mechanism_runs(
             )
 
         part_hash = _extract_partitions_hash(run_dir, payload)
-        if shared_partitions is None and not payloads:
+        if part_hash is None:
+            raise ValueError(
+                f"mechanism run {resolved} lacks a partitions hash"
+            )
+        if shared_partitions is None:
             shared_partitions = part_hash
         elif part_hash != shared_partitions:
             raise ValueError(
@@ -3224,14 +3274,23 @@ def summarize_mechanism_runs(
 
         if check_git_sha:
             git_sha = run_dir.meta.get("git_sha")
-            if isinstance(git_sha, str) and git_sha:
-                if shared_git_sha is None:
-                    shared_git_sha = git_sha
-                elif git_sha != shared_git_sha:
-                    raise ValueError(
-                        f"mechanism runs differ in git_sha: "
-                        f"{shared_git_sha!r} vs {git_sha!r} ({resolved})"
-                    )
+            if not isinstance(git_sha, str) or not git_sha.strip():
+                raise ValueError(
+                    f"mechanism run {resolved} lacks git_sha in meta.json"
+                )
+            git_dirty = run_dir.meta.get("git_dirty")
+            if git_dirty is not False:
+                raise ValueError(
+                    f"mechanism run {resolved} was recorded with a dirty "
+                    f"tree (git_dirty={git_dirty!r})"
+                )
+            if shared_git_sha is None:
+                shared_git_sha = git_sha
+            elif git_sha != shared_git_sha:
+                raise ValueError(
+                    f"mechanism runs differ in git_sha: "
+                    f"{shared_git_sha!r} vs {git_sha!r} ({resolved})"
+                )
 
         payloads[model] = payload
         resolved_runs[model] = str(resolved)
@@ -3255,6 +3314,7 @@ def summarize_mechanism_runs(
         permutation_seed=permutation_seed,
         n_permutations=n_permutations,
         require_finite=True,
+        confirmatory=True,
     )
 
     seen_base: dict[str, Any] | None = None
@@ -3273,32 +3333,25 @@ def summarize_mechanism_runs(
         _cell_records(payloads, ordered_models, "last", "B3"),
         position="last",
         baseline="B3",
-        permutation_seed=permutation_seed,
-        n_permutations=n_permutations,
     )
     stim_b4 = _summarize_cell_group(
         _cell_records(payloads, CONFIRMATORY_MODELS, "stim", "B3"),
         position="stim",
         baseline="B3",
-        permutation_seed=permutation_seed,
-        n_permutations=n_permutations,
     )
     mean_diff = {
         "last_B1": _summarize_cell_group(
             _cell_records(payloads, CONFIRMATORY_MODELS, "last", "B1"),
             position="last",
             baseline="B1",
-            permutation_seed=permutation_seed,
-            n_permutations=n_permutations,
         ),
         "stim_B2": _summarize_cell_group(
             _cell_records(payloads, CONFIRMATORY_MODELS, "stim", "B1"),
             position="stim",
             baseline="B1",
-            permutation_seed=permutation_seed,
-            n_permutations=n_permutations,
         ),
     }
+    within_task, within_checkpoint = _within_group_correlations(conf_cells)
 
     return {
         "models": ordered_models,
@@ -3316,6 +3369,8 @@ def summarize_mechanism_runs(
             "stim_B4": stim_b4,
             "mean_diff": mean_diff,
             "per_decoy": _per_decoy_correlations(payloads, CONFIRMATORY_MODELS),
+            "within_task": within_task,
+            "within_checkpoint": within_checkpoint,
             "contrasts": _checkpoint_contrasts(payloads),
         },
     }
@@ -3323,6 +3378,10 @@ def summarize_mechanism_runs(
 
 def _run_summary(config: Config, run_dir: RunDir) -> None:
     """Runs CPU-only cross-checkpoint summary of mechanism runs (S10/S14)."""
+    if not config.go.strip():
+        raise ValueError(
+            "summary stage needs an explicit go recorded with --set go=..."
+        )
     if not config.mechanism_runs:
         raise ValueError(
             "summary stage needs mechanism_runs with at least the five "

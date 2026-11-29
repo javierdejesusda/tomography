@@ -967,3 +967,72 @@ def test_mechanism_clean_only_fit_set_matches_full_renderings_byte_for_byte(
         json.dumps(clean_payload, indent=2, allow_nan=False).encode()
         == json.dumps(full_payload, indent=2, allow_nan=False).encode()
     )
+
+
+def test_mechanism_tuned_mixes_finite_and_nan_draws_and_logs_partitions_sha(
+    tmp_path: Path,
+) -> None:
+    # Draw 0 has zero clean activations (3 NaNs); draw 1 is finite (R = 1.0).
+    cache = _synthetic_outcome_cache(tmp_path / "cache", zero_clean=True)
+    arrays = cache.read_arrays("activations_sentiment")
+    stim = arrays["stimulus"].copy()
+    last = arrays["last"].copy()
+    rows = cache.read_json("prompts_sentiment")
+    assert isinstance(rows, list)
+    fit_clean_idx = {
+        row["uid"]: idx
+        for idx, row in enumerate(rows)
+        if row["block"] == "fit" and row["condition"] == "clean"
+    }
+    # Give f4/f5 (only in draw 1: f2..f5) strong clean signal at layer 13
+    # while f2/f3 remain zero, keeping draw 0 (f0..f3) zero and draw 1 finite.
+    for uid, sign_pair in (
+        ("f4p", 1.0),
+        ("f4n", 1.0),
+        ("f5p", -1.0),
+        ("f5n", -1.0),
+    ):
+        sign_label = 1.0 if uid.endswith("p") else -1.0
+        vec = np.array(
+            [
+                2.0 * sign_label,
+                sign_pair,
+                sign_pair,
+                sign_pair,
+                sign_pair,
+                sign_pair,
+            ],
+            dtype=np.float32,
+        )
+        idx = fit_clean_idx[uid]
+        last[1, idx] = vec
+        stim[0, idx] = vec
+    cache.write_arrays(
+        "activations_sentiment",
+        stimulus=stim,
+        last=last,
+        layers=arrays["layers"],
+        last_token=arrays["last_token"],
+        stimulus_token=arrays["stimulus_token"],
+    )
+
+    config = _mechanism_config(cache.path, go="mixed nan and sha test")
+    out = RunDir.create(config, out_root=tmp_path / "out")
+    i1.run(config, out)
+    mech = out.read_json("mechanism")
+    log = out.read_json("run_log")
+    assert isinstance(mech, dict)
+    assert isinstance(log, dict)
+    assert isinstance(log.get("partitions_sha256"), str)
+    assert len(log["partitions_sha256"]) == 64
+
+    entry = mech["tuned"]["sentiment"]["last"]["B3"]
+    assert entry["relative_shift_nan_count"] == 3
+    assert entry["draws"][0]["relative_shift_nan_count"] == 3
+    assert entry["draws"][1]["relative_shift_nan_count"] == 0
+    # Draw 1 alone has half-zero clean texts -> class sep g0 = 1.0 (unscaled),
+    # so pool shifts (6, 4, 2) give (3.0, 2.0, 1.0) and flat finite mean 2.0.
+    assert entry["relative_shift_by_wording"] == pytest.approx(
+        {"F-D1": 3.0, "F-D2": 2.0, "F-D3": 1.0}, abs=1e-6
+    )
+    assert entry["R"] == pytest.approx(2.0, abs=1e-6)

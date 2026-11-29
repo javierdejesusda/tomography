@@ -88,10 +88,13 @@ def test_i1_is_selected_by_stage(tmp_path: Path) -> None:
     cache = _run(tmp_path, "i1", "qwen3-0.6b-base", "s0", stage=0)
     tour = _run(tmp_path, "i1", "qwen3-0.6b-base", "s1", stage=1)
     mech = _run(tmp_path, "i1", "qwen3-0.6b-base", "me", stage="mechanism")
+    summ = _run(tmp_path, "i1", "qwen3-0.6b-base", "su", stage="summary")
     found = manifest_module.Manifest(tmp_path)
     assert found.run("i1", "qwen3-0.6b-base") == tour
     assert found.run("i1", "qwen3-0.6b-base", stage="0") == cache
+    assert found.run("i1", "qwen3-0.6b-base", stage=0) == cache
     assert found.run("i1", "qwen3-0.6b-base", stage="mechanism") == mech
+    assert found.run("i1", "qwen3-0.6b-base", stage="summary") == summ
     assert found.run("i1", "qwen3-0.6b-base", stage="2") is None
 
 

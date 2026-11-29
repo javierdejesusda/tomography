@@ -175,7 +175,7 @@ class Manifest:
             exp: Experiment id.
             model: Checkpoint key.
             **select: `method` for `p1`, `template` for `p9d`, `stage` for
-                `i1` (`0`, `1` or `mechanism`), `task` for
+                `i1` (`0`, `1`, `mechanism` or `summary`), `task` for
                 `r8`, and `cell_sets` (comma separated, in config order),
                 `logistic_c` (comma separated numbers, in config order),
                 `cell_head`, `poolings` (comma separated, in config order)
@@ -199,7 +199,7 @@ class Manifest:
         elif exp == "m2":
             runs = [r for r in runs if r.config.get("reader_series", True)]
         elif exp == "i1":
-            stage = select.get("stage", I1_DEFAULT_STAGE)
+            stage = str(select.get("stage", I1_DEFAULT_STAGE))
             runs = [r for r in runs if str(r.config.get("stage")) == stage]
         elif exp == "r8":
             runs = _only_task(runs, select.get("task", R8_DEFAULT_TASK))

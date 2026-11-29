@@ -60,6 +60,8 @@ def _run_dir(root: Path) -> RunDir:
 
 
 def test_candidate_layers_cover_relative_depth_0_4_to_1() -> None:
+    assert i1.candidate_layers(36) == tuple(range(15, 37))
+    assert len(i1.candidate_layers(36)) == 22
     assert i1.candidate_layers(28) == tuple(range(12, 29))
     assert i1.candidate_layers(16) == tuple(range(7, 17))
     assert i1.candidate_layers(3) == (2, 3)

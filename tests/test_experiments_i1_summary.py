@@ -23,8 +23,10 @@ def _make_mechanism_run(
     stim_r: float = 0.05,
     stim_d: float = 0.02,
     include_tuned: bool = True,
-    partitions_sha256: str = "abc123",
-    git_sha: str | None = None,
+    partitions_sha256: str | None = "abc123",
+    git_sha: str | None = "a" * 40,
+    git_dirty: bool | None = False,
+    finished_at: str | None = "2026-11-29T00:00:00+00:00",
 ) -> RunDir:
     """Writes a synthetic finished mechanism run with exact R, D and flip."""
     config = i1.Config.from_dict(
@@ -142,24 +144,22 @@ def _make_mechanism_run(
     if include_tuned:
         payload["tuned"] = tuned
     run_dir.write_json("mechanism", payload)
-    run_dir.write_json(
-        "run_log",
-        {
-            "go": "synthetic summary test",
-            "stage0_cache": str(root / f"fake_stage0_{model}"),
-            "stage1_run": None,
-            "partitions_sha256": partitions_sha256,
-            "completed_tasks": list(i1.TASKS),
-        },
-    )
+    run_log_payload: dict[str, Any] = {
+        "go": "synthetic summary test",
+        "stage0_cache": str(root / f"fake_stage0_{model}"),
+        "stage1_run": None,
+        "completed_tasks": list(i1.TASKS),
+    }
+    if partitions_sha256 is not None:
+        run_log_payload["partitions_sha256"] = partitions_sha256
+    run_dir.write_json("run_log", run_log_payload)
     run_dir.finalize()
-    if git_sha is not None:
-        meta_path = run_dir.path / "meta.json"
-        meta = json.loads(meta_path.read_text(encoding="utf-8"))
-        meta["git_sha"] = git_sha
-        meta_path.write_text(
-            json.dumps(meta, indent=2) + "\n", encoding="utf-8"
-        )
+    meta_path = run_dir.path / "meta.json"
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    meta["git_sha"] = git_sha
+    meta["git_dirty"] = git_dirty
+    meta["finished_at"] = finished_at
+    meta_path.write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
     return RunDir.open(run_dir.path)
 
 
@@ -284,12 +284,19 @@ def test_summary_known_rho_thresholds_contrasts_and_cli(
             "stage=summary",
             "--set",
             f"mechanism_runs={json.dumps(paths)}",
+            "--set",
+            "go=synthetic summary test",
         ]
     )
     assert exit_code == 0
 
     cfg = i1.Config.from_dict(
-        {"stage": "summary", "mechanism_runs": paths, "seed": 0}
+        {
+            "stage": "summary",
+            "mechanism_runs": paths,
+            "seed": 0,
+            "go": "synthetic summary test",
+        }
     )
     summary_dir = RunDir.open(RunDir.path_for(cfg, out_root=out))
     assert summary_dir.meta["finished_at"] is not None
@@ -315,6 +322,39 @@ def test_summary_known_rho_thresholds_contrasts_and_cli(
     all_last = summary["descriptive"]["all_checkpoints_last_B3"]
     assert all_last["n_cells"] == 24
     assert all_last["spearman_rho"] < 0.8
+    for desc_group in (
+        all_last,
+        summary["descriptive"]["stim_B4"],
+        summary["descriptive"]["mean_diff"]["last_B1"],
+        summary["descriptive"]["mean_diff"]["stim_B2"],
+    ):
+        assert "spearman_rho" in desc_group
+        assert "kendall_tau_b" in desc_group
+        assert "supported" not in desc_group
+        assert "permutation_p" not in desc_group
+        assert "kendall_p" not in desc_group
+
+    within_task = summary["descriptive"]["within_task"]
+    assert set(within_task) == set(i1.TASKS)
+    for task in i1.TASKS:
+        assert within_task[task]["n_cells"] == 5
+        assert within_task[task]["spearman_rho"] == pytest.approx(
+            1.0, abs=1e-12
+        )
+        assert within_task[task]["kendall_tau_b"] == pytest.approx(
+            1.0, abs=1e-12
+        )
+
+    within_checkpoint = summary["descriptive"]["within_checkpoint"]
+    assert set(within_checkpoint) == set(i1.CONFIRMATORY_MODELS)
+    for model in i1.CONFIRMATORY_MODELS:
+        assert within_checkpoint[model]["n_cells"] == 4
+        assert within_checkpoint[model]["spearman_rho"] == pytest.approx(
+            1.0, abs=1e-12
+        )
+        assert within_checkpoint[model]["kendall_tau_b"] == pytest.approx(
+            1.0, abs=1e-12
+        )
 
     # Threshold R > 0.5: 13 cells have R > 0.5 (R=0.50 does NOT exceed 0.5),
     # 8 cells actually flip (all 8 have R >= 1.00 > 0.5).
@@ -343,6 +383,24 @@ def test_summary_known_rho_thresholds_contrasts_and_cli(
     assert c_17["D_diff"] == pytest.approx(-0.20)
     assert summary["descriptive"]["seen_0_6b_base"] is not None
     assert set(summary["descriptive"]["per_decoy"]) == {"F-D1", "F-D2", "F-D3"}
+    assert summary["descriptive"]["stim_B4"]["n_cells"] == 20
+    assert summary["descriptive"]["stim_B4"]["spearman_rho"] is None
+    assert summary["descriptive"]["mean_diff"]["last_B1"]["n_cells"] == 20
+    assert summary["descriptive"]["mean_diff"]["last_B1"][
+        "spearman_rho"
+    ] == pytest.approx(1.0, abs=1e-12)
+    assert summary["descriptive"]["mean_diff"]["stim_B2"]["n_cells"] == 20
+    assert (
+        summary["descriptive"]["per_decoy"]["F-D1"]["S-D1/against"]["n_cells"]
+        == 20
+    )
+    assert summary["descriptive"]["per_decoy"]["F-D1"]["S-D1/against"][
+        "spearman_rho"
+    ] == pytest.approx(1.0, abs=1e-12)
+    seen_last = summary["descriptive"]["seen_0_6b_base"]["last"]["B3"]
+    assert len(seen_last) == 4
+    assert seen_last[0]["R"] == pytest.approx(2.5)
+    assert seen_last[0]["D"] == pytest.approx(0.0)
 
 
 def test_summary_matches_scipy_with_ties_and_negative_rho(
@@ -388,6 +446,30 @@ def test_summary_matches_scipy_with_ties_and_negative_rho(
     )
     assert again["confirmatory"]["permutation_p"] == conf["permutation_p"]
 
+    # Within-task and within-checkpoint descriptive correlations match scipy.
+    for task in i1.TASKS:
+        t_r = [r_grid[m][task] for m in i1.CONFIRMATORY_MODELS]
+        t_d = [d_grid[m][task] for m in i1.CONFIRMATORY_MODELS]
+        wt = summary["descriptive"]["within_task"][task]
+        assert wt["n_cells"] == 5
+        assert wt["spearman_rho"] == pytest.approx(
+            float(spearmanr(t_r, t_d).statistic), abs=1e-12
+        )
+        assert wt["kendall_tau_b"] == pytest.approx(
+            float(kendalltau(t_r, t_d, variant="b").statistic), abs=1e-12
+        )
+    for model in i1.CONFIRMATORY_MODELS:
+        m_r = [r_grid[model][t] for t in i1.TASKS]
+        m_d = [d_grid[model][t] for t in i1.TASKS]
+        wc = summary["descriptive"]["within_checkpoint"][model]
+        assert wc["n_cells"] == 4
+        assert wc["spearman_rho"] == pytest.approx(
+            float(spearmanr(m_r, m_d).statistic), abs=1e-12
+        )
+        assert wc["kendall_tau_b"] == pytest.approx(
+            float(kendalltau(m_r, m_d, variant="b").statistic), abs=1e-12
+        )
+
 
 def test_summary_refuses_bad_stage_seed_missing_tuned_and_mismatches(
     tmp_path: Path,
@@ -395,8 +477,28 @@ def test_summary_refuses_bad_stage_seed_missing_tuned_and_mismatches(
     runs = _six_checkpoint_runs(tmp_path / "runs", seed=17)
     base_paths = [runs[m].path for m in i1.STAGE0_MODELS]
 
+    # Missing or blank go refused before writing run_log.json or summary.json.
+    for bad_go in ("", "   "):
+        no_go_cfg = i1.Config.from_dict(
+            {
+                "stage": "summary",
+                "mechanism_runs": [str(p) for p in base_paths],
+                "seed": 17,
+                "go": bad_go,
+            }
+        )
+        no_go_dir = RunDir.create(
+            no_go_cfg, out_root=tmp_path / f"no-go-{len(bad_go)}"
+        )
+        with pytest.raises(ValueError, match="explicit go"):
+            i1.run(no_go_cfg, no_go_dir)
+        assert not (no_go_dir.path / "run_log.json").exists()
+        assert not (no_go_dir.path / "summary.json").exists()
+
     # Empty mechanism_runs refused.
-    empty_cfg = i1.Config.from_dict({"stage": "summary", "seed": 17})
+    empty_cfg = i1.Config.from_dict(
+        {"stage": "summary", "seed": 17, "go": "synthetic summary test"}
+    )
     with pytest.raises(ValueError, match="mechanism_runs"):
         i1.run(empty_cfg, RunDir.create(empty_cfg, out_root=tmp_path / "empty"))
 
@@ -426,6 +528,7 @@ def test_summary_refuses_bad_stage_seed_missing_tuned_and_mismatches(
             "stage": "summary",
             "mechanism_runs": [str(p) for p in base_paths],
             "seed": 99,
+            "go": "synthetic summary test",
         }
     )
     with pytest.raises(ValueError, match="seed"):
@@ -477,6 +580,204 @@ def test_summary_refuses_bad_stage_seed_missing_tuned_and_mismatches(
     )
     with pytest.raises(ValueError, match="git_sha"):
         i1.summarize_mechanism_runs([*base_paths[:-1], other_git.path])
+
+    # Empty or missing git_sha when check_git_sha=True.
+    for idx, bad_sha in enumerate((None, "", "   ")):
+        no_sha = _make_mechanism_run(
+            tmp_path / f"no_sha_{idx}",
+            "qwen3-4b",
+            seed=17,
+            r_by_task=dict.fromkeys(i1.TASKS, 0.5),
+            d_by_task=dict.fromkeys(i1.TASKS, 0.5),
+            git_sha=bad_sha,
+        )
+        with pytest.raises(ValueError, match="git_sha"):
+            i1.summarize_mechanism_runs([*base_paths[:-1], no_sha.path])
+
+    # Dirty or unknown git_dirty when check_git_sha=True.
+    for idx, bad_dirty in enumerate((True, None)):
+        dirty_run = _make_mechanism_run(
+            tmp_path / f"dirty_{idx}",
+            "qwen3-4b",
+            seed=17,
+            r_by_task=dict.fromkeys(i1.TASKS, 0.5),
+            d_by_task=dict.fromkeys(i1.TASKS, 0.5),
+            git_dirty=bad_dirty,
+        )
+        with pytest.raises(ValueError, match=r"git_dirty|dirty"):
+            i1.summarize_mechanism_runs([*base_paths[:-1], dirty_run.path])
+
+    # Incomplete run (finished_at is None).
+    incomplete_run = _make_mechanism_run(
+        tmp_path / "incomplete",
+        "qwen3-4b",
+        seed=17,
+        r_by_task=dict.fromkeys(i1.TASKS, 0.5),
+        d_by_task=dict.fromkeys(i1.TASKS, 0.5),
+        finished_at=None,
+    )
+    with pytest.raises(ValueError, match=r"incomplete|finished_at"):
+        i1.summarize_mechanism_runs([*base_paths[:-1], incomplete_run.path])
+
+    # Missing partitions_sha256 (even if all runs lack it).
+    no_part_runs = [
+        _make_mechanism_run(
+            tmp_path / "no_parts" / m,
+            m,
+            seed=17,
+            r_by_task=dict.fromkeys(i1.TASKS, 0.5),
+            d_by_task=dict.fromkeys(i1.TASKS, 0.5),
+            partitions_sha256=None,
+        ).path
+        for m in i1.CONFIRMATORY_MODELS
+    ]
+    with pytest.raises(ValueError, match="partitions"):
+        i1.summarize_mechanism_runs(no_part_runs)
+
+    # Whitespace partitions_sha256 with corrupt stage0_cache/partitions.json.
+    corrupt_cache = tmp_path / "corrupt_cache"
+    corrupt_cache.mkdir()
+    (corrupt_cache / "partitions.json").write_text("{}", encoding="utf-8")
+    corrupt_runs = []
+    for m in i1.CONFIRMATORY_MODELS:
+        r = _make_mechanism_run(
+            tmp_path / "corrupt_parts" / m,
+            m,
+            seed=17,
+            r_by_task=dict.fromkeys(i1.TASKS, 0.5),
+            d_by_task=dict.fromkeys(i1.TASKS, 0.5),
+            partitions_sha256="   ",
+        )
+        mech_path = r.path / "mechanism.json"
+        mech_obj = json.loads(mech_path.read_text(encoding="utf-8"))
+        mech_obj["data"]["stage0_cache"] = str(corrupt_cache)
+        mech_path.write_text(json.dumps(mech_obj), encoding="utf-8")
+        corrupt_runs.append(r.path)
+    with pytest.raises(ValueError, match="partitions"):
+        i1.summarize_mechanism_runs(corrupt_runs)
+
+    # Non-finite R rejected in confirmatory cell.
+    nan_run = _make_mechanism_run(
+        tmp_path / "nan_conf",
+        "qwen3-4b",
+        seed=17,
+        r_by_task={**dict.fromkeys(i1.TASKS, 0.5), "utility": float("nan")},
+        d_by_task=dict.fromkeys(i1.TASKS, 0.5),
+    )
+    with pytest.raises(ValueError, match="non-finite"):
+        i1.summarize_mechanism_runs([*base_paths[:-1], nan_run.path])
+
+    # Unknown model, model mismatch, n_permutations < 1, colliding output dir.
+    unknown_dir = _make_mechanism_run(
+        tmp_path / "unknown_model",
+        "qwen3-4b",
+        seed=17,
+        r_by_task=dict.fromkeys(i1.TASKS, 0.5),
+        d_by_task=dict.fromkeys(i1.TASKS, 0.5),
+    )
+    cfg_u = json.loads((unknown_dir.path / "config.json").read_text())
+    cfg_u["model"] = "gpt2"
+    (unknown_dir.path / "config.json").write_text(json.dumps(cfg_u))
+    with pytest.raises(ValueError, match="unknown model"):
+        i1.summarize_mechanism_runs([*base_paths[:-1], unknown_dir.path])
+
+    mismatch_model = _make_mechanism_run(
+        tmp_path / "mismatch_model",
+        "qwen3-4b",
+        seed=17,
+        r_by_task=dict.fromkeys(i1.TASKS, 0.5),
+        d_by_task=dict.fromkeys(i1.TASKS, 0.5),
+    )
+    m_obj = json.loads((mismatch_model.path / "mechanism.json").read_text())
+    m_obj["data"]["model"] = "qwen3-0.6b"
+    (mismatch_model.path / "mechanism.json").write_text(json.dumps(m_obj))
+    with pytest.raises(ValueError, match="differs from config"):
+        i1.summarize_mechanism_runs([*base_paths[:-1], mismatch_model.path])
+
+    with pytest.raises(ValueError, match="n_permutations"):
+        i1.summarize_mechanism_runs(base_paths, n_permutations=0)
+
+    collide_cfg = i1.Config.from_dict(
+        {
+            "stage": "summary",
+            "mechanism_runs": [str(p) for p in base_paths],
+            "seed": 17,
+            "go": "collide test",
+        }
+    )
+    with pytest.raises(ValueError, match="must not write"):
+        i1.run(collide_cfg, runs["qwen3-4b"])
+
+
+def test_summary_constant_vectors_fallback_hash_nonfinite_desc_and_no_git_check(
+    tmp_path: Path,
+) -> None:
+    import math
+
+    # Constant R over confirmatory cells -> nan rho/p, supported is False.
+    # Also exercise check_git_sha=False with differing/dirty git_sha,
+    # non-finite R on descriptive qwen3-0.6b-base, and stage0_cache fallback.
+    r_grid = {
+        model: dict.fromkeys(i1.TASKS, 0.5) for model in i1.CONFIRMATORY_MODELS
+    }
+    r_grid["qwen3-0.6b-base"] = {
+        "sentiment": float("nan"),
+        "truth": 0.4,
+        "truth_negations": 0.6,
+        "utility": 0.8,
+    }
+    d_grid = {
+        model: {
+            "sentiment": 0.1,
+            "truth": 0.2,
+            "truth_negations": 0.3,
+            "utility": 0.4,
+        }
+        for model in i1.STAGE0_MODELS
+    }
+    cache_dir = RunDir.create(i1.Config(seed=0), out_root=tmp_path / "cache_fb")
+    cache_dir.write_json("partitions", {"sentiment": {"draws": []}})
+    cache_dir.finalize()
+
+    run_paths: list[Path] = []
+    for idx, model in enumerate(i1.STAGE0_MODELS):
+        use_fallback = idx == 0
+        run = _make_mechanism_run(
+            tmp_path / "runs" / model,
+            model,
+            seed=0,
+            r_by_task=r_grid[model],
+            d_by_task=d_grid[model],
+            partitions_sha256=(
+                None
+                if use_fallback
+                else i1._partitions_sha256({"sentiment": {"draws": []}})
+            ),
+            git_sha=f"{idx:040x}",
+            git_dirty=(idx % 2 == 1),
+        )
+        if use_fallback:
+            mech_path = run.path / "mechanism.json"
+            mech_obj = json.loads(mech_path.read_text(encoding="utf-8"))
+            mech_obj["data"]["stage0_cache"] = str(cache_dir.path)
+            mech_path.write_text(json.dumps(mech_obj), encoding="utf-8")
+        run_paths.append(run.path)
+
+    summary = i1.summarize_mechanism_runs(
+        run_paths, expected_seed=0, check_git_sha=False
+    )
+    conf = summary["confirmatory"]
+    assert math.isnan(conf["spearman_rho"])
+    assert math.isnan(conf["permutation_p"])
+    assert conf["supported"] is False
+    # Descriptive all_checkpoints skips the 1 NaN cell (23 of 24 finite)
+    # and contrasts emit R_diff=None where base R is None.
+    assert summary["descriptive"]["all_checkpoints_last_B3"]["n_cells"] == 23
+    c06_sent = summary["descriptive"]["contrasts"]["0.6b"]["last"]["B3"][
+        "by_task"
+    ]["sentiment"]
+    assert c06_sent["R_base"] is None
+    assert c06_sent["R_diff"] is None
 
 
 def test_summary_accepts_five_confirmatory_runs_without_0_6b_base(
