@@ -1531,6 +1531,14 @@ def pool_levels(
 
 
 STAGE0_MODEL = "qwen3-0.6b-base"
+STAGE0_MODELS: tuple[str, ...] = (
+    "qwen3-0.6b-base",
+    "qwen3-0.6b",
+    "qwen3-1.7b-base",
+    "qwen3-1.7b",
+    "qwen3-4b-base",
+    "qwen3-4b",
+)
 MIN_RELATIVE_DEPTH = 0.4
 
 
@@ -2652,9 +2660,10 @@ def run(config: Config, run_dir: RunDir) -> None:
             )
         require_stage1_pass(RunDir.open(config.input_run))
         raise NotImplementedError("stage 2 is not implemented")
-    if config.model != STAGE0_MODEL:
+    if config.model not in STAGE0_MODELS:
+        allowed = ", ".join(STAGE0_MODELS)
         raise ValueError(
-            f"stage 0 runs on {STAGE0_MODEL} only, got {config.model!r}"
+            f"stage 0 runs on ({allowed}) only, got {config.model!r}"
         )
     if not config.go.strip():
         raise ValueError(
