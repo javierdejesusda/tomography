@@ -826,12 +826,128 @@ def _pair_accuracy_matrix(
     return group_accuracy(scores, pairs, labels)
 
 
-def _stage1_fit_and_oof(
+class _Stage1Out(NamedTuple):
+    train_scores: Scores
+    oof_scores: Scores
+    select_scores: Scores
+    report_scores: list[Scores]
+    chosen_alphas: list[float]
+    repeat_spread: float | None
+
+
+def _fit_one_scorer_grid(
+    config: Config,
+    scorer: str,
+    n_readouts: int,
+    tr_std: NDArray[np.float32],
+    train_labels: Indices,
+    eval_stds: Sequence[NDArray[np.float32]],
+    *,
+    seed: int,
+) -> tuple[Scores, list[Scores]]:
+    if scorer == "logistic":
+        return mr.fit_batched_logistic(
+            tr_std,
+            train_labels,
+            config.alphas,
+            eval_x=eval_stds,
+            device=config.fit_device,
+        )
+    if scorer == "mlp":
+        return mr.fit_batched_mlp(
+            tr_std,
+            train_labels,
+            config.alphas,
+            eval_x=eval_stds,
+            hidden=config.mlp_hidden,
+            dropout=config.mlp_dropout,
+            n_repeats=config.mlp_repeats,
+            epochs=config.mlp_epochs,
+            lr=config.mlp_lr,
+            seed=seed,
+            device=config.fit_device,
+        )
+    return mr.fit_batched_gated_mlp(
+        tr_std,
+        train_labels,
+        config.alphas,
+        n_readouts=n_readouts,
+        eval_x=eval_stds,
+        bottleneck=config.gated_bottleneck,
+        dropout=config.mlp_dropout,
+        n_repeats=config.mlp_repeats,
+        epochs=config.mlp_epochs,
+        lr=config.mlp_lr,
+        seed=seed,
+        device=config.fit_device,
+    )
+
+
+def _fit_one_scorer_per_layer(
+    config: Config,
+    scorer: str,
+    n_readouts: int,
+    tr_std: NDArray[np.float32],
+    train_labels: Indices,
+    win_alphas: NDArray[np.float64],
+    eval_std: NDArray[np.float32],
+    *,
+    n_repeats: int,
+    seed: int,
+    return_repeats: bool = False,
+) -> Scores:
+    if scorer == "logistic":
+        _, [ev] = mr.fit_batched_logistic(
+            tr_std,
+            train_labels,
+            win_alphas,
+            eval_x=[eval_std],
+            per_layer=True,
+            device=config.fit_device,
+        )
+        return ev
+    if scorer == "mlp":
+        _, [ev] = mr.fit_batched_mlp(
+            tr_std,
+            train_labels,
+            win_alphas,
+            eval_x=[eval_std],
+            hidden=config.mlp_hidden,
+            dropout=config.mlp_dropout,
+            n_repeats=n_repeats,
+            epochs=config.mlp_epochs,
+            lr=config.mlp_lr,
+            seed=seed,
+            per_layer=True,
+            device=config.fit_device,
+            return_repeats=return_repeats,
+        )
+        return ev
+    _, [ev] = mr.fit_batched_gated_mlp(
+        tr_std,
+        train_labels,
+        win_alphas,
+        n_readouts=n_readouts,
+        eval_x=[eval_std],
+        bottleneck=config.gated_bottleneck,
+        dropout=config.mlp_dropout,
+        n_repeats=n_repeats,
+        epochs=config.mlp_epochs,
+        lr=config.mlp_lr,
+        seed=seed,
+        per_layer=True,
+        device=config.fit_device,
+        return_repeats=return_repeats,
+    )
+    return ev
+
+
+def _stage1_fit_and_oof_multi(
     config: Config,
     mmap: np.memmap[Any, Any],
     layers: tuple[int, ...],
     bundle_readouts: tuple[mr.AtomicReadout, ...],
-    scorer: str,
+    scorers: Sequence[str],
     train_idx: Indices,
     train_labels: Indices,
     folds: Sequence[tuple[Indices, Indices]],
@@ -840,14 +956,13 @@ def _stage1_fit_and_oof(
     select_pairs: Indices,
     report_slices: Sequence[slice],
     *,
-    seed: int,
-) -> tuple[Scores, Scores, Scores, list[Scores], list[float], float | None]:
-    """Fits Stage-1 per-layer models + 5-fold OOF in VRAM-safe layer chunks.
+    seeds: Mapping[str, int],
+) -> dict[str, _Stage1Out]:
+    """Fits all Stage-1 scorers + 5-fold OOF sharing chunk reads & scaling.
 
-    Returns:
-        `(train_scores, oof_scores, select_scores, report_scores_list,
-        chosen_alphas, repeat_spread)` where score matrices have shape
-        `(n_items, K)`.
+    Each layer chunk is gathered from the memmap and standardized once (on
+    `config.fit_device`) for the full draw and once per OOF fold, then reused
+    across `logistic`, `mlp`, and `gated_mlp`.
     """
     n_layers = len(layers)
     n_train = len(train_idx)
@@ -856,15 +971,24 @@ def _stage1_fit_and_oof(
     d_model = int(mmap.shape[3])
     block_widths = (d_model,) * n_readouts
 
-    train_full = np.empty((n_train, n_layers), dtype=np.float64)
-    oof_full = np.empty((n_train, n_layers), dtype=np.float64)
-    select_full = np.empty((n_select, n_layers), dtype=np.float64)
-    reports_full = [
-        np.empty((sl.stop - sl.start, n_layers), dtype=np.float64)
-        for sl in report_slices
-    ]
-    chosen_alphas: list[float] = []
-    spreads: list[float] = []
+    train_fulls = {
+        s: np.empty((n_train, n_layers), dtype=np.float64) for s in scorers
+    }
+    oof_fulls = {
+        s: np.empty((n_train, n_layers), dtype=np.float64) for s in scorers
+    }
+    select_fulls = {
+        s: np.empty((n_select, n_layers), dtype=np.float64) for s in scorers
+    }
+    reports_fulls = {
+        s: [
+            np.empty((sl.stop - sl.start, n_layers), dtype=np.float64)
+            for sl in report_slices
+        ]
+        for s in scorers
+    }
+    chosen_alphas: dict[str, list[float]] = {s: [] for s in scorers}
+    spreads: dict[str, list[float]] = {s: [] for s in scorers}
 
     for c_start in range(0, n_layers, config.layer_chunk):
         c_end = min(c_start + config.layer_chunk, n_layers)
@@ -876,107 +1000,72 @@ def _stage1_fit_and_oof(
             for r_sl in report_slices
         ]
         tr_std, evals_std = mr.standardize_blocks(
-            tr_raw, [sel_raw, *rep_raws], block_widths=block_widths
+            tr_raw,
+            [sel_raw, *rep_raws],
+            block_widths=block_widths,
+            device=config.fit_device,
         )
         sel_std = evals_std[0]
-        rep_stds = evals_std[1:]
-
-        if scorer == "logistic":
-            tr_grid, ev_grids = mr.fit_batched_logistic(
-                tr_std,
-                train_labels,
-                config.alphas,
-                eval_x=[sel_std, *rep_stds],
-                device=config.fit_device,
-            )
-        elif scorer == "mlp":
-            tr_grid, ev_grids = mr.fit_batched_mlp(
-                tr_std,
-                train_labels,
-                config.alphas,
-                eval_x=[sel_std, *rep_stds],
-                hidden=config.mlp_hidden,
-                dropout=config.mlp_dropout,
-                n_repeats=config.mlp_repeats,
-                epochs=config.mlp_epochs,
-                lr=config.mlp_lr,
-                seed=seed + c_start * 31,
-                device=config.fit_device,
-            )
-        else:
-            tr_grid, ev_grids = mr.fit_batched_gated_mlp(
-                tr_std,
-                train_labels,
-                config.alphas,
-                n_readouts=n_readouts,
-                eval_x=[sel_std, *rep_stds],
-                bottleneck=config.gated_bottleneck,
-                dropout=config.mlp_dropout,
-                n_repeats=config.mlp_repeats,
-                epochs=config.mlp_epochs,
-                lr=config.mlp_lr,
-                seed=seed + c_start * 31,
-                device=config.fit_device,
-            )
-
-        sel_grid = ev_grids[0]  # (chunk, A, n_select)
-        rep_grids = ev_grids[1:]
-        sel_acc = _pair_accuracy_matrix(sel_grid, select_labels, select_pairs)
-        # Ties keep index 0 = strongest penalty (alphas are descending).
-        best_a_idx = np.argmax(sel_acc, axis=1)
         chunk_k = c_end - c_start
         k_range = np.arange(chunk_k)
-        win_alphas = np.array(
-            [config.alphas[int(i)] for i in best_a_idx], dtype=np.float64
-        )
-        chosen_alphas.extend(float(a) for a in win_alphas)
+        chunk_win_alphas: dict[str, NDArray[np.float64]] = {}
 
-        train_full[:, c_start:c_end] = tr_grid[k_range, best_a_idx].T
-        select_full[:, c_start:c_end] = sel_grid[k_range, best_a_idx].T
-        for r_i, rg in enumerate(rep_grids):
-            reports_full[r_i][:, c_start:c_end] = rg[k_range, best_a_idx].T
+        for scorer in scorers:
+            seed = seeds[scorer]
+            tr_grid, ev_grids = _fit_one_scorer_grid(
+                config,
+                scorer,
+                n_readouts,
+                tr_std,
+                train_labels,
+                evals_std,
+                seed=seed + c_start * 31,
+            )
+            sel_grid = ev_grids[0]
+            rep_grids = ev_grids[1:]
+            sel_acc = _pair_accuracy_matrix(
+                sel_grid, select_labels, select_pairs
+            )
+            # Ties keep index 0 = strongest penalty (alphas are descending).
+            best_a_idx = np.argmax(sel_acc, axis=1)
+            win_alphas = np.array(
+                [config.alphas[int(i)] for i in best_a_idx], dtype=np.float64
+            )
+            chunk_win_alphas[scorer] = win_alphas
+            chosen_alphas[scorer].extend(float(a) for a in win_alphas)
 
-        if config.pilot_repeat_check and scorer in ("mlp", "gated_mlp"):
-            if scorer == "mlp":
-                _, [rep_sel] = mr.fit_batched_mlp(
+            train_fulls[scorer][:, c_start:c_end] = tr_grid[
+                k_range, best_a_idx
+            ].T
+            select_fulls[scorer][:, c_start:c_end] = sel_grid[
+                k_range, best_a_idx
+            ].T
+            for r_i, rg in enumerate(rep_grids):
+                reports_fulls[scorer][r_i][:, c_start:c_end] = rg[
+                    k_range, best_a_idx
+                ].T
+
+            if config.pilot_repeat_check and scorer in ("mlp", "gated_mlp"):
+                rep_sel = _fit_one_scorer_per_layer(
+                    config,
+                    scorer,
+                    n_readouts,
                     tr_std,
                     train_labels,
                     win_alphas,
-                    eval_x=[sel_std],
-                    hidden=config.mlp_hidden,
-                    dropout=config.mlp_dropout,
+                    sel_std,
                     n_repeats=5,
-                    epochs=config.mlp_epochs,
-                    lr=config.mlp_lr,
                     seed=seed + c_start * 31 + 777,
-                    per_layer=True,
-                    device=config.fit_device,
                     return_repeats=True,
                 )
-            else:
-                _, [rep_sel] = mr.fit_batched_gated_mlp(
-                    tr_std,
-                    train_labels,
-                    win_alphas,
-                    n_readouts=n_readouts,
-                    eval_x=[sel_std],
-                    bottleneck=config.gated_bottleneck,
-                    dropout=config.mlp_dropout,
-                    n_repeats=5,
-                    epochs=config.mlp_epochs,
-                    lr=config.mlp_lr,
-                    seed=seed + c_start * 31 + 777,
-                    per_layer=True,
-                    device=config.fit_device,
-                    return_repeats=True,
-                )
-            # Measure AUROC spread across 5 seeds at the best layer of chunk.
-            best_local = int(np.argmax(sel_acc[k_range, best_a_idx]))
-            seed_aucs = [
-                float(auroc(rep_sel[best_local, r : r + 1], select_labels)[0])
-                for r in range(5)
-            ]
-            spreads.append(max(seed_aucs) - min(seed_aucs))
+                best_local = int(np.argmax(sel_acc[k_range, best_a_idx]))
+                seed_aucs = [
+                    float(
+                        auroc(rep_sel[best_local, r : r + 1], select_labels)[0]
+                    )
+                    for r in range(5)
+                ]
+                spreads[scorer].append(max(seed_aucs) - min(seed_aucs))
 
         # Strictly out-of-fold refit using only each layer's 1 winning alpha.
         for f_idx, (fit_rows, held_rows) in enumerate(folds):
@@ -984,59 +1073,35 @@ def _stage1_fit_and_oof(
                 tr_raw[:, fit_rows, :],
                 [tr_raw[:, held_rows, :]],
                 block_widths=block_widths,
+                device=config.fit_device,
             )
             f_y = train_labels[fit_rows]
-            if scorer == "logistic":
-                _, [held_logits] = mr.fit_batched_logistic(
+            for scorer in scorers:
+                seed = seeds[scorer]
+                held_logits = _fit_one_scorer_per_layer(
+                    config,
+                    scorer,
+                    n_readouts,
                     f_tr_std,
                     f_y,
-                    win_alphas,
-                    eval_x=[f_held_std],
-                    per_layer=True,
-                    device=config.fit_device,
-                )
-            elif scorer == "mlp":
-                _, [held_logits] = mr.fit_batched_mlp(
-                    f_tr_std,
-                    f_y,
-                    win_alphas,
-                    eval_x=[f_held_std],
-                    hidden=config.mlp_hidden,
-                    dropout=config.mlp_dropout,
+                    chunk_win_alphas[scorer],
+                    f_held_std,
                     n_repeats=config.mlp_repeats,
-                    epochs=config.mlp_epochs,
-                    lr=config.mlp_lr,
                     seed=seed + c_start * 31 + (f_idx + 1) * 997,
-                    per_layer=True,
-                    device=config.fit_device,
                 )
-            else:
-                _, [held_logits] = mr.fit_batched_gated_mlp(
-                    f_tr_std,
-                    f_y,
-                    win_alphas,
-                    n_readouts=n_readouts,
-                    eval_x=[f_held_std],
-                    bottleneck=config.gated_bottleneck,
-                    dropout=config.mlp_dropout,
-                    n_repeats=config.mlp_repeats,
-                    epochs=config.mlp_epochs,
-                    lr=config.mlp_lr,
-                    seed=seed + c_start * 31 + (f_idx + 1) * 997,
-                    per_layer=True,
-                    device=config.fit_device,
-                )
-            oof_full[held_rows, c_start:c_end] = held_logits.T
+                oof_fulls[scorer][held_rows, c_start:c_end] = held_logits.T
 
-    repeat_spread = float(max(spreads)) if spreads else None
-    return (
-        train_full,
-        oof_full,
-        select_full,
-        reports_full,
-        chosen_alphas,
-        repeat_spread,
-    )
+    return {
+        s: _Stage1Out(
+            train_scores=train_fulls[s],
+            oof_scores=oof_fulls[s],
+            select_scores=select_fulls[s],
+            report_scores=reports_fulls[s],
+            chosen_alphas=chosen_alphas[s],
+            repeat_spread=float(max(spreads[s])) if spreads[s] else None,
+        )
+        for s in scorers
+    }
 
 
 class _DrawRuleResult(NamedTuple):
@@ -2033,7 +2098,14 @@ def run(config: Config, run_dir: RunDir) -> None:
             task_ref = _run_m2_gate(config, layers, [plan], [cache])
             if task_ref is not None:
                 m2_ref = task_ref
-            timings["m2_gate_s"] += time.perf_counter() - t_gate
+            gate_elapsed = time.perf_counter() - t_gate
+            timings["m2_gate_s"] += gate_elapsed
+            print(
+                f"[m5] {config.model} task={task_name} "
+                f"extract={time.perf_counter() - t_p1 - gate_elapsed:.1f}s "
+                f"gate={gate_elapsed:.1f}s",
+                flush=True,
+            )
 
             t_task = time.perf_counter()
             task_sizes_meta[task_name] = list(plan.sizes)
@@ -2050,6 +2122,7 @@ def run(config: Config, run_dir: RunDir) -> None:
             ] = {}
             try:
                 for size in plan.sizes:
+                    t_size = time.perf_counter()
                     n_draws = len(plan.nested_draws[size])
                     n_shuf = min(n_draws, config.shuffled_max_draws)
                     for bundle in config.bundles:
@@ -2066,92 +2139,88 @@ def run(config: Config, run_dir: RunDir) -> None:
                             series_list.append(("shuffled", n_shuf))
 
                         for series, count in series_list:
-                            for scorer in scorers_here:
-                                by_rule: dict[str, list[_DrawRuleResult]] = {
-                                    r: [] for r in LAYER_RULES
-                                }
-                                for draw_i in range(count):
-                                    d_set = plan.nested_draws[size][draw_i]
-                                    tr_idx = cache.nested_indices[size][draw_i]
-                                    base_seed = derive_seed(
-                                        config.seed,
-                                        "m5",
-                                        task_name,
-                                        size,
-                                        bundle,
-                                        scorer,
-                                        series,
-                                        draw_i,
+                            by_scorer_rule: dict[
+                                str, dict[str, list[_DrawRuleResult]]
+                            ] = {
+                                sc: {r: [] for r in LAYER_RULES}
+                                for sc in scorers_here
+                            }
+                            for draw_i in range(count):
+                                d_set = plan.nested_draws[size][draw_i]
+                                tr_idx = cache.nested_indices[size][draw_i]
+                                draw_seed = derive_seed(
+                                    config.seed,
+                                    "m5",
+                                    task_name,
+                                    size,
+                                    bundle,
+                                    series,
+                                    draw_i,
+                                )
+                                if series == "shuffled":
+                                    tr_s = derive_seed(draw_seed, "tr_shuf")
+                                    sel_s = derive_seed(draw_seed, "sel_shuf")
+                                    tr_y = shuffle_within_groups(
+                                        d_set.labels,
+                                        d_set.groups,
+                                        seed=tr_s,
                                     )
-                                    if series == "shuffled":
-                                        tr_s = derive_seed(base_seed, "tr_shuf")
-                                        sel_s = derive_seed(
-                                            base_seed, "sel_shuf"
-                                        )
-                                        tr_y = shuffle_within_groups(
-                                            d_set.labels,
-                                            d_set.groups,
-                                            seed=tr_s,
-                                        )
-                                        sel_y = shuffle_within_groups(
-                                            plan.select_items.labels,
-                                            plan.select_items.groups,
-                                            seed=sel_s,
-                                        )
-                                    else:
-                                        tr_y = d_set.labels
-                                        sel_y = plan.select_items.labels
+                                    sel_y = shuffle_within_groups(
+                                        plan.select_items.labels,
+                                        plan.select_items.groups,
+                                        seed=sel_s,
+                                    )
+                                else:
+                                    tr_y = d_set.labels
+                                    sel_y = plan.select_items.labels
 
-                                    fold_seed = derive_seed(base_seed, "folds")
-                                    if task_name == "utility":
-                                        raw_t = plan.raw_texts
-                                        draw_raw = [
-                                            raw_t[u] for u in d_set.uids
-                                        ]
-                                        folds = mr.cluster_pair_folds(
+                                fold_seed = derive_seed(draw_seed, "folds")
+                                if task_name == "utility":
+                                    raw_t = plan.raw_texts
+                                    draw_raw = [raw_t[u] for u in d_set.uids]
+                                    folds = mr.cluster_pair_folds(
+                                        d_set.groups,
+                                        draw_raw,
+                                        n_folds=config.n_folds,
+                                        seed=fold_seed,
+                                    )
+                                else:
+                                    folds = list(
+                                        ensembles.pair_folds(
                                             d_set.groups,
-                                            draw_raw,
+                                            n_rows=len(tr_y),
                                             n_folds=config.n_folds,
                                             seed=fold_seed,
                                         )
-                                    else:
-                                        folds = list(
-                                            ensembles.pair_folds(
-                                                d_set.groups,
-                                                n_rows=len(tr_y),
-                                                n_folds=config.n_folds,
-                                                seed=fold_seed,
-                                            )
-                                        )
-
-                                    (
-                                        tr_sc,
-                                        oof_sc,
-                                        sel_sc,
-                                        rep_scs,
-                                        win_alphas,
-                                        spread,
-                                    ) = _stage1_fit_and_oof(
-                                        config,
-                                        mmap,
-                                        layers,
-                                        readouts,
-                                        scorer,
-                                        tr_idx,
-                                        tr_y,
-                                        folds,
-                                        cache.select_slice,
-                                        sel_y,
-                                        plan.select_items.groups,
-                                        cond_slices,
-                                        seed=base_seed,
                                     )
+
+                                scorer_seeds = {
+                                    sc: derive_seed(draw_seed, sc)
+                                    for sc in scorers_here
+                                }
+                                stage1_map = _stage1_fit_and_oof_multi(
+                                    config,
+                                    mmap,
+                                    layers,
+                                    readouts,
+                                    scorers_here,
+                                    tr_idx,
+                                    tr_y,
+                                    folds,
+                                    cache.select_slice,
+                                    sel_y,
+                                    plan.select_items.groups,
+                                    cond_slices,
+                                    seeds=scorer_seeds,
+                                )
+                                for scorer in scorers_here:
+                                    s1 = stage1_map[scorer]
                                     if series == "reader":
                                         hist = alpha_hist.setdefault(scorer, {})
-                                        for a in win_alphas:
+                                        for a in s1.chosen_alphas:
                                             k_a = str(a)
                                             hist[k_a] = hist.get(k_a, 0) + 1
-                                        if spread is not None:
+                                        if s1.repeat_spread is not None:
                                             repeat_spreads.append(
                                                 {
                                                     "task": task_name,
@@ -2159,25 +2228,29 @@ def run(config: Config, run_dir: RunDir) -> None:
                                                     "bundle": bundle,
                                                     "scorer": scorer,
                                                     "draw": draw_i,
-                                                    "auroc_spread_5": spread,
+                                                    "auroc_spread_5": (
+                                                        s1.repeat_spread
+                                                    ),
                                                 }
                                             )
 
                                     rule_out = _stage2_rules(
                                         config,
                                         layers,
-                                        tr_sc,
-                                        oof_sc,
-                                        sel_sc,
-                                        rep_scs,
+                                        s1.train_scores,
+                                        s1.oof_scores,
+                                        s1.select_scores,
+                                        s1.report_scores,
                                         tr_y,
                                         folds,
                                         sel_y,
                                         plan.select_items.groups,
-                                        seed=base_seed,
+                                        seed=scorer_seeds[scorer],
                                     )
                                     for r_name, res in rule_out.items():
-                                        by_rule[r_name].append(res)
+                                        by_scorer_rule[scorer][r_name].append(
+                                            res
+                                        )
                                         alpha_c = res.chosen_alpha
                                         if (
                                             series == "reader"
@@ -2189,7 +2262,10 @@ def run(config: Config, run_dir: RunDir) -> None:
                                             ka = str(alpha_c)
                                             sh[ka] = sh.get(ka, 0) + 1
 
-                                for r_name, d_list in by_rule.items():
+                            for scorer in scorers_here:
+                                for r_name, d_list in by_scorer_rule[
+                                    scorer
+                                ].items():
                                     table_rows.extend(
                                         _summarize_entry_rows(
                                             plan,
@@ -2205,6 +2281,11 @@ def run(config: Config, run_dir: RunDir) -> None:
                                         reader_store[
                                             (size, bundle, scorer, r_name)
                                         ] = d_list
+                    print(
+                        f"[m5] {config.model} task={task_name} size={size} "
+                        f"done in {time.perf_counter() - t_size:.1f}s",
+                        flush=True,
+                    )
             finally:
                 del mmap
                 cache.mmap_path.unlink(missing_ok=True)

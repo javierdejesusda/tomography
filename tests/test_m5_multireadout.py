@@ -617,3 +617,79 @@ def test_run_extracts_one_task_cache_at_a_time(
     run_dir = RunDir.create(cfg, out_root=tmp_path / "runs")
     experiment.run(cfg, run_dir)
     assert peak_mmaps == 1
+
+
+def test_stage1_shared_scorers_standardize_once_per_chunk_and_fold(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    rng = np.random.default_rng(7)
+    n_layers, n_rows, width = 2, 40, 8
+    mmap_path = tmp_path / "share.mmap"
+    mmap = np.memmap(
+        mmap_path,
+        dtype=np.float32,
+        mode="w+",
+        shape=(n_layers, 6, n_rows, width),
+    )
+    try:
+        mmap[:] = rng.standard_normal(mmap.shape).astype(np.float32)
+        mmap.flush()
+        calls = 0
+        orig_std = experiment.mr.standardize_blocks
+
+        def spy_std(*args: Any, **kwargs: Any) -> Any:
+            nonlocal calls
+            calls += 1
+            return orig_std(*args, **kwargs)
+
+        monkeypatch.setattr(experiment.mr, "standardize_blocks", spy_std)
+        cfg = experiment.Config(
+            model="tiny",
+            layer_chunk=2,
+            fit_device="cpu",
+            alphas=(10.0, 1.0),
+            mlp_hidden=8,
+            gated_bottleneck=4,
+            mlp_repeats=1,
+            mlp_epochs=4,
+            n_folds=2,
+        )
+        tr_idx = np.arange(0, 20, dtype=np.int64)
+        tr_y = np.array([1, 0] * 10, dtype=np.int64)
+        folds = [
+            (
+                np.arange(0, 10, dtype=np.int64),
+                np.arange(10, 20, dtype=np.int64),
+            ),
+            (
+                np.arange(10, 20, dtype=np.int64),
+                np.arange(0, 10, dtype=np.int64),
+            ),
+        ]
+        sel_sl = slice(20, 30)
+        sel_y = np.array([1, 0] * 5, dtype=np.int64)
+        sel_pairs = np.arange(10, dtype=np.int64).reshape(5, 2)
+        rep_sls = [slice(30, 40)]
+        scorers = ("logistic", "mlp", "gated_mlp")
+        seeds = {s: i + 1 for i, s in enumerate(scorers)}
+
+        out = experiment._stage1_fit_and_oof_multi(
+            cfg,
+            mmap,
+            (1, 2),
+            ("last", "max"),
+            scorers,
+            tr_idx,
+            tr_y,
+            folds,
+            sel_sl,
+            sel_y,
+            sel_pairs,
+            rep_sls,
+            seeds=seeds,
+        )
+        assert set(out) == set(scorers)
+        # 1 chunk * (1 full + 2 folds) = 3 standardizations across 3 scorers.
+        assert calls == 3
+    finally:
+        del mmap
