@@ -1,0 +1,2309 @@
+"""M5: large-N incremental multi-readout neural readers and layer ensembles."""
+
+from collections.abc import Mapping
+from collections.abc import Sequence
+import dataclasses
+from dataclasses import dataclass
+import gc
+import hashlib
+import itertools
+import json
+import math
+from pathlib import Path
+import shutil
+import tempfile
+import time
+from typing import Any
+from typing import Literal
+from typing import NamedTuple
+from typing import cast
+
+from matplotlib.axes import Axes
+import numpy as np
+from numpy.typing import NDArray
+import torch
+
+from tomography.activations import Span
+from tomography.datasets.records import Example
+from tomography.datasets.stimulus import StimulusSet
+from tomography.experiments import m2_readers as m2
+from tomography.experiments import m4_advisor as m4
+from tomography.experiments.base import ExperimentConfig
+from tomography.experiments.base import RunDir
+from tomography.experiments.base import derive_seed
+from tomography.experiments.p2_positions import Decoy
+from tomography.experiments.p2_positions import misleading_template
+from tomography.experiments.p2_positions import with_decoys
+from tomography.experiments.sweep import chat_format_for
+from tomography.experiments.sweep import shuffle_within_groups
+from tomography.experiments.variants import ReadingTask
+from tomography.experiments.variants import Variant
+from tomography.experiments.variants import VariantKind
+from tomography.experiments.variants import eval_pairs
+from tomography.experiments.variants import eval_seed
+from tomography.experiments.variants import load_sources
+from tomography.experiments.variants import pair_capacity
+from tomography.experiments.variants import target_of
+from tomography.experiments.variants import task_set
+from tomography.experiments.variants import task_splits
+from tomography.experiments.variants import template_variants
+from tomography.model import BosMode
+from tomography.model import LoadedModel
+from tomography.model import load_model
+from tomography.reading import ensembles
+from tomography.reading import multireadout as mr
+from tomography.reading.metrics import auroc
+from tomography.reading.metrics import group_accuracy
+from tomography.reading.stats import best_validation_layer
+from tomography.reading.stats import delong_test
+from tomography.reading.stats import holm_correction
+from tomography.reading.stats import mcnemar_test
+from tomography.viz.style import new_figure
+from tomography.viz.style import save_figure
+from tomography.viz.style import style_context
+
+Indices = NDArray[np.int64]
+Scores = NDArray[np.float64]
+FitDevice = Literal["auto", "cpu", "cuda"]
+
+GATE_READOUTS: tuple[mr.AtomicReadout, ...] = ("last", "max", "mean")
+GATE_RULES: tuple[m2.LayerRule, ...] = ("best", "top_k")
+SINGLE_ANCHOR_READOUTS: tuple[str, ...] = ("last", "max", "mean")
+LAYER_RULES: tuple[str, ...] = ("best", "top_k", "stack_lr", "stack_mlp")
+GLOBAL_MAX_POOLING_NOTE = (
+    "In this codebase, the `max` readout already computes coordinate-wise "
+    "GlobalMaxPooling1D over the stimulus tokens (`activations.py`). Adding "
+    "GlobalMaxPooling1D on top of `max` would duplicate an identical feature "
+    "block, so it is not repeated as a separate readout."
+)
+
+TABLE_COLUMNS: tuple[str, ...] = (
+    "task",
+    "condition",
+    "size",
+    "bundle",
+    "scorer",
+    "layer_rule",
+    "series",
+    "n_draws",
+    "train_auroc",
+    "oof_auroc",
+    "select_auroc",
+    "report_auroc",
+    "report_auroc_min",
+    "report_auroc_max",
+    "report_pair_accuracy",
+    "train_minus_report",
+    "oof_minus_report",
+    "ens_report_auroc",
+    "ens_report_pair_accuracy",
+)
+
+COMPARISON_COLUMNS: tuple[str, ...] = (
+    "family",
+    "family_key",
+    "family_size",
+    "task",
+    "condition",
+    "size",
+    "baseline_size",
+    "bundle",
+    "baseline_bundle",
+    "scorer",
+    "baseline_scorer",
+    "layer_rule",
+    "baseline_layer_rule",
+    "n_draws",
+    "draw_auroc_mean",
+    "draw_auroc_min",
+    "draw_auroc_max",
+    "draw_pair_mean",
+    "draws_won",
+    "ens_auroc_diff",
+    "auroc_lo",
+    "auroc_hi",
+    "ens_pair_diff",
+    "pair_lo",
+    "pair_hi",
+    "delong_p",
+    "delong_holm",
+    "delong_class",
+    "mcnemar_p",
+    "mcnemar_holm",
+)
+
+
+@dataclass(frozen=True, kw_only=True)
+class Config(ExperimentConfig):
+    """M5 settings: large-N incremental multi-readout factorial experiment.
+
+    Attributes:
+        tasks: Tasks to run; defaults to the three well-powered M2/M4 tasks.
+        sizes: Training pair ladder (each task caps to its capacity).
+        draws_by_size: Number of draws per step of `sizes`.
+        n_eval_pairs: Evaluation pair cap for select and report (M2 default).
+        n_gate_seeds: Draws used for the M2 equality gate (10 in M2).
+        m2_root: Stored M2 results directory, or None to skip the M2 gate.
+        m2_token_layers: Token-layer tuple of the reference M2 run.
+        layers: 1-based layer indices; None reads 1..L.
+        layer_chunk: Layers processed per GPU chunk in Phase 2 (VRAM guard).
+        bos: BOS policy; None uses the model default.
+        batch_size: Prompts per forward pass in Phase 1.
+        fit_device: Device for Phase 2 batched probe fitting.
+        decoys: Misleading-sentence conditions evaluated on report items.
+        shifts: Held-out template variant kinds evaluated on report items.
+        bundles: Readout bundles evaluated (single + multi-readout).
+        shuffled_bundles: Subset of bundles run under shuffled-label control.
+        shuffled_max_draws: Cap on draws per size for shuffled controls.
+        alphas: Stage-1 L2 regularization grid (`alpha = 1/C`), strongest first.
+        stack_mlp_alphas: Stage-2 `stack_mlp` L2 regularization grid.
+        mlp_hidden: Hidden width for Stage-1 `mlp`.
+        gated_bottleneck: Per-readout bottleneck width for `gated_mlp`.
+        mlp_dropout: Dropout probability for Stage-1 `mlp` and `gated_mlp`.
+        mlp_repeats: Random seeds averaged per Stage-1 neural fit.
+        mlp_epochs: Training epochs for Stage-1 neural fits.
+        mlp_lr: Initial Adam learning rate for Stage-1 neural fits.
+        stack_mlp_hidden: Hidden width for Stage-2 `stack_mlp`.
+        stack_mlp_dropout: Dropout probability for Stage-2 `stack_mlp`.
+        stack_mlp_repeats: Random seeds averaged per Stage-2 `stack_mlp`.
+        stack_mlp_epochs: Training epochs for Stage-2 `stack_mlp`.
+        stack_mlp_lr: Initial Adam learning rate for Stage-2 `stack_mlp`.
+        n_folds: Cross-fitting folds for Stage-2 OOF generation.
+        top_k: Number of top layers averaged by `top_k`.
+        n_boot: Resamples for vectorized paired cluster bootstrap.
+        pilot_draws: Optional cap on draws per size for timing/sanity pilots.
+        pilot_repeat_check: Record 3-seed vs 5-seed spread diagnostics.
+    """
+
+    experiment: str = "m5"
+    model: str = "qwen3-0.6b-base"
+    tasks: tuple[str, ...] = ("sentiment", "truth_polarity", "utility")
+    sizes: tuple[int, ...] = (64, 512, 2048)
+    draws_by_size: tuple[int, ...] = (5, 5, 3)
+    n_eval_pairs: int | None = 256
+    n_gate_seeds: int = 10
+    m2_root: str | None = "results/m2"
+    m2_token_layers: tuple[int, ...] | None = (4, 8, 12, 16, 20, 24, 28)
+    layers: tuple[int, ...] | None = None
+    layer_chunk: int = 7
+    bos: BosMode | None = None
+    batch_size: int = 8
+    fit_device: FitDevice = "auto"
+    decoys: tuple[Decoy, ...] = ("random", "against")
+    shifts: tuple[VariantKind, ...] = ("paraphrase",)
+    bundles: tuple[str, ...] = (*mr.SINGLE_BUNDLES, *mr.MULTI_BUNDLES)
+    shuffled_bundles: tuple[str, ...] = ("last", "base3", "all6")
+    shuffled_max_draws: int = 3
+    alphas: tuple[float, ...] = (1000.0, 100.0, 10.0, 1.0, 0.1)
+    stack_mlp_alphas: tuple[float, ...] = (100.0, 10.0, 1.0, 0.1, 0.01)
+    mlp_hidden: int = 64
+    gated_bottleneck: int = 16
+    mlp_dropout: float = 0.3
+    mlp_repeats: int = 3
+    mlp_epochs: int = 60
+    mlp_lr: float = 1e-3
+    stack_mlp_hidden: int = 32
+    stack_mlp_dropout: float = 0.2
+    stack_mlp_repeats: int = 5
+    stack_mlp_epochs: int = 100
+    stack_mlp_lr: float = 3e-3
+    n_folds: int = 5
+    top_k: int = 5
+    n_boot: int = 2000
+    pilot_draws: int | None = None
+    pilot_repeat_check: bool = False
+
+    def m2_config(self) -> m2.Config:
+        """Returns the reference M2 configuration for the M2 equality gate."""
+        return m2.Config(
+            model=self.model,
+            seed=self.seed,
+            n_seeds=self.n_gate_seeds,
+            n_pairs=64,
+            n_eval_pairs=self.n_eval_pairs,
+            layers=self.layers,
+            token_layers=self.m2_token_layers,
+            bos=self.bos,
+            batch_size=self.batch_size,
+            top_k=self.top_k,
+            decoys=self.decoys,
+            shifts=self.shifts,
+            reader_series=True,
+        )
+
+
+def effective_task_sizes(
+    sizes: Sequence[int], capacity: int
+) -> tuple[int, ...]:
+    """Caps a sample-size ladder to a task's available training pair capacity.
+
+    Keeps every step `<= capacity`. If the largest kept step is below
+    `sizes[-1]` and `capacity` exceeds it, appends `1024` (when `capacity >=
+    1024` and `1024` exceeds the last kept step) or `capacity` otherwise.
+
+    Args:
+        sizes: Strictly increasing requested pair counts.
+        capacity: Available training pair capacity of the task.
+
+    Returns:
+        Strictly increasing feasible pair counts for the task.
+
+    Raises:
+        ValueError: If `sizes` is empty, not strictly increasing, or even
+            `sizes[0]` exceeds `capacity`.
+    """
+    if not sizes or list(sizes) != sorted(set(sizes)) or sizes[0] < 2:
+        raise ValueError(f"sizes must be strictly increasing >= 2, got {sizes}")
+    if capacity < sizes[0]:
+        raise ValueError(
+            f"capacity {capacity} is smaller than base size {sizes[0]}"
+        )
+    kept = [s for s in sizes if s <= capacity]
+    if kept[-1] < sizes[-1] and capacity > kept[-1]:
+        cap_step = 1024 if capacity >= 1024 > kept[-1] else capacity
+        kept.append(cap_step)
+    return tuple(kept)
+
+
+def _concat_stimuli(first: StimulusSet, second: StimulusSet) -> StimulusSet:
+    """Concatenates two disjoint StimulusSets, shifting group indices."""
+    offset = len(first.texts)
+    shifted_groups = second.groups.copy()
+    shifted_groups[shifted_groups >= 0] += offset
+    shifted_pairs = second.pairs.copy()
+    shifted_pairs[shifted_pairs >= 0] += offset
+    return StimulusSet(
+        texts=(*first.texts, *second.texts),
+        labels=np.concatenate([first.labels, second.labels]),
+        pairs=np.concatenate([first.pairs, shifted_pairs], axis=0),
+        groups=np.concatenate([first.groups, shifted_groups], axis=0),
+        uids=(*first.uids, *second.uids),
+        response_spans=(*first.response_spans, *second.response_spans),
+        concept_spans=(*first.concept_spans, *second.concept_spans),
+    )
+
+
+def build_nested_draws(
+    task: ReadingTask,
+    paper: Variant,
+    train_examples: Sequence[Example],
+    *,
+    sizes: Sequence[int],
+    draws_by_size: Sequence[int],
+    seed: int,
+) -> dict[int, list[StimulusSet]]:
+    """Builds step-by-step nested training draws (`size_0 < size_1 < ...`).
+
+    Draw `i` at `sizes[0]` equals M2's exact draw `i`
+    (`derive_seed(seed, "train", i)`). Each larger size extends the previous
+    size's draw by sampling non-overlapping pairs from the remaining unused
+    pool with `derive_seed(seed, "train_extend", i, size_t)`.
+
+    Args:
+        task: Reading task metadata.
+        paper: Paper prompt variant.
+        train_examples: Full training split examples.
+        sizes: Strictly increasing pair counts for this task.
+        draws_by_size: Draw count for each step in `sizes` (non-increasing).
+        seed: Experiment base seed.
+
+    Returns:
+        Mapping `size -> list[StimulusSet]` of length `draws_by_size[t]`.
+    """
+    if len(sizes) != len(draws_by_size):
+        raise ValueError("sizes and draws_by_size must have equal length")
+    nested: dict[int, list[StimulusSet]] = {}
+    base_size = sizes[0]
+    base_draws = [
+        task_set(
+            task,
+            paper,
+            train_examples,
+            n_pairs=base_size,
+            seed=derive_seed(seed, "train", i),
+        )
+        for i in range(draws_by_size[0])
+    ]
+    nested[base_size] = base_draws
+
+    for step_idx in range(1, len(sizes)):
+        prev_size = sizes[step_idx - 1]
+        cur_size = sizes[step_idx]
+        delta = cur_size - prev_size
+        n_draws = draws_by_size[step_idx]
+        cur_list: list[StimulusSet] = []
+        for i in range(n_draws):
+            prev_set = nested[prev_size][i]
+            used = set(prev_set.uids)
+            remaining = [ex for ex in train_examples if ex.uid not in used]
+            extra = task_set(
+                task,
+                paper,
+                remaining,
+                n_pairs=delta,
+                seed=derive_seed(seed, "train_extend", i, cur_size),
+            )
+            cur_list.append(_concat_stimuli(prev_set, extra))
+        nested[cur_size] = cur_list
+    return nested
+
+
+def find_m2_run(config: Config, root: Path) -> Path:
+    """Finds the matching stored full M2 run directory for the M2 gate.
+
+    Args:
+        config: M5 experiment configuration.
+        root: Directory holding `results/m2/<model>/<hash>`.
+
+    Returns:
+        Hash-verified M2 result directory.
+
+    Raises:
+        ValueError: If no matching M2 run exists, multiple match, or the
+            config hash disagrees.
+    """
+    expected = config.m2_config()
+    fields = expected.to_dict()
+    matches: list[tuple[Path, dict[str, Any]]] = []
+    for path in sorted((root / config.model).glob("*/config.json")):
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        normalized = {"reader_series": True, **payload}
+        if normalized == fields:
+            matches.append((path.parent, payload))
+    if not matches:
+        raise ValueError(f"no matching M2 config under {root / config.model}")
+    if len(matches) != 1:
+        raise ValueError(
+            f"multiple matching M2 configs: {[p for p, _ in matches]}"
+        )
+    path, payload = matches[0]
+    if "reader_series" in payload:
+        digest = expected.config_hash()
+    else:
+        compact = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+        digest = hashlib.sha256(compact.encode()).hexdigest()[:12]
+    if path.name != digest:
+        raise ValueError(
+            f"M2 config hash mismatch at {path}: expected {digest}"
+        )
+    return path
+
+
+def _gate_index(
+    rows: Sequence[Sequence[Any]], tasks: Sequence[str] | None = None
+) -> dict[tuple[str, str, str, str], Sequence[Any]]:
+    indexed: dict[tuple[str, str, str, str], Sequence[Any]] = {}
+    task_set_filter = set(tasks) if tasks is not None else None
+    for row in rows:
+        task, condition, scorer, readout, rule, series = row[:6]
+        if task_set_filter is not None and task not in task_set_filter:
+            continue
+        if (
+            scorer == "logistic"
+            and readout in GATE_READOUTS
+            and rule in GATE_RULES
+            and series == "reader"
+        ):
+            key = (task, condition, readout, rule)
+            if key in indexed:
+                raise ValueError(f"duplicate M2 gate row: {key}")
+            indexed[key] = row
+    return indexed
+
+
+def check_m2_equality(
+    current: Sequence[Sequence[Any]],
+    stored: Sequence[Sequence[Any]],
+    *,
+    tasks: Sequence[str] | None = None,
+) -> None:
+    """Checks recomputed M2 logistic rows (`last`, `max`, `mean`) to `1e-6`.
+
+    Args:
+        current: Recomputed rows in `m2.COLUMNS` order.
+        stored: Stored M2 `table.json` rows.
+        tasks: Optional task filter applied to `stored`.
+
+    Raises:
+        ValueError: If rows are missing, extra, or differ beyond `1e-6`.
+    """
+    actual = _gate_index(current)
+    expected = _gate_index(stored, tasks=tasks)
+    if not expected or actual.keys() != expected.keys():
+        missing = sorted(expected.keys() - actual.keys())
+        extra = sorted(actual.keys() - expected.keys())
+        raise ValueError(f"M2 gate rows missing={missing}, extra={extra}")
+    for key, target in expected.items():
+        for column, value, ref in zip(
+            m2.COLUMNS[6:], actual[key][6:], target[6:], strict=True
+        ):
+            if column in ("layers", "n_seeds"):
+                equal = value == ref
+            else:
+                v_miss = value is None or not math.isfinite(value)
+                r_miss = ref is None or not math.isfinite(ref)
+                if v_miss or r_miss:
+                    equal = v_miss == r_miss
+                else:
+                    equal = math.isclose(value, ref, rel_tol=0.0, abs_tol=1e-6)
+            if not equal:
+                raise ValueError(
+                    f"M2 gate failed for {key}, {column}: {value!r} vs {ref!r}"
+                )
+
+
+class _TaskPlan(NamedTuple):
+    """Prepared stimuli and memmap layout for one task."""
+
+    task: ReadingTask
+    sizes: tuple[int, ...]
+    draws_by_size: tuple[int, ...]
+    gate_draws: list[StimulusSet]
+    nested_draws: dict[int, list[StimulusSet]]
+    select_items: StimulusSet
+    report_items: dict[str, StimulusSet]
+    raw_texts: dict[str, str]
+
+
+class _TaskCache(NamedTuple):
+    """Memmap path and row index mapping for one task."""
+
+    mmap_path: Path
+    shape: tuple[int, int, int, int]
+    gate_slices: list[slice]
+    select_slice: slice
+    report_slices: dict[str, slice]
+    nested_indices: dict[int, list[Indices]]
+
+
+def _build_task_plan(
+    config: Config,
+    loaded: LoadedModel,
+    task_name: str,
+    examples_by_source: Mapping[str, Sequence[Example]],
+) -> _TaskPlan:
+    task = m2._task(task_name)
+    exs = m2._task_examples(task_name, examples_by_source)
+    raw_texts = {ex.uid: ex.text for ex in exs[task.source]}
+    splits = task_splits(task, exs, seed=config.seed)
+    variants, _ = template_variants(
+        task, chat_format_for(loaded), kinds=("paper", *config.shifts)
+    )
+    paper, *shifts = variants
+    cap = pair_capacity(task, splits.train)
+    eff_sizes = effective_task_sizes(config.sizes, cap)
+    eff_draws = tuple(
+        min(config.pilot_draws, d) if config.pilot_draws is not None else d
+        for d in config.draws_by_size[: len(eff_sizes)]
+    )
+    nested = build_nested_draws(
+        task,
+        paper,
+        splits.train,
+        sizes=eff_sizes,
+        draws_by_size=eff_draws,
+        seed=config.seed,
+    )
+    gate_draws: list[StimulusSet] = []
+    if config.m2_root is not None:
+        gate_draws = [
+            task_set(
+                task,
+                paper,
+                splits.train,
+                n_pairs=64,
+                seed=derive_seed(config.seed, "train", i),
+            )
+            for i in range(config.n_gate_seeds)
+        ]
+
+    select_items = task_set(
+        task,
+        paper,
+        splits.select,
+        n_pairs=eval_pairs(task, splits.select, config.n_eval_pairs),
+        seed=eval_seed(task, "select", config.seed),
+    )
+    biased = dataclasses.replace(
+        paper,
+        name="misleading",
+        template=misleading_template(task.template, task.noun),
+    )
+    report_cases: list[tuple[str, Variant, Sequence[Example]]] = [
+        ("original", paper, splits.report)
+    ]
+    report_cases.extend(
+        (decoy, biased, with_decoys(splits.report, decoy, seed=config.seed))
+        for decoy in config.decoys
+    )
+    report_cases.extend(
+        (v.name, v, splits.report) for v in shifts if v.evaluable
+    )
+    n_rep_pairs = eval_pairs(task, splits.report, config.n_eval_pairs)
+    report_items = {
+        name: task_set(
+            task,
+            variant,
+            rows,
+            n_pairs=n_rep_pairs,
+            seed=eval_seed(task, "report", config.seed),
+        )
+        for name, variant, rows in report_cases
+    }
+    return _TaskPlan(
+        task=task,
+        sizes=eff_sizes,
+        draws_by_size=eff_draws,
+        gate_draws=gate_draws,
+        nested_draws=nested,
+        select_items=select_items,
+        report_items=report_items,
+        raw_texts=raw_texts,
+    )
+
+
+def _extract_task_cache(
+    config: Config,
+    loaded: LoadedModel,
+    layers: tuple[int, ...],
+    plan: _TaskPlan,
+    scratch_dir: Path,
+) -> _TaskCache:
+    """Extracts exact M2-batched gate/eval sets + deduplicated extra prompts."""
+    # Exact M2-batched segments are written sequentially so SDPA right-padding
+    # matches M2 bit-for-bit on gate draws, select, and each report condition.
+    segments: list[tuple[str, Sequence[str], Sequence[Span | None]]] = []
+    gate_slices: list[slice] = []
+    cursor = 0
+
+    for i, g_set in enumerate(plan.gate_draws):
+        segments.append((f"gate:{i}", g_set.texts, g_set.response_spans))
+        gate_slices.append(slice(cursor, cursor + len(g_set.texts)))
+        cursor += len(g_set.texts)
+
+    segments.append(
+        ("select", plan.select_items.texts, plan.select_items.response_spans)
+    )
+    select_slice = slice(cursor, cursor + len(plan.select_items.texts))
+    cursor += len(plan.select_items.texts)
+
+    report_slices: dict[str, slice] = {}
+    for cond, r_set in plan.report_items.items():
+        segments.append((f"report:{cond}", r_set.texts, r_set.response_spans))
+        report_slices[cond] = slice(cursor, cursor + len(r_set.texts))
+        cursor += len(r_set.texts)
+
+    # Index already-extracted gate draws by (text, span) so base-size draws
+    # reuse exact M2-batched rows when the gate ran; deduplicate extra prompts.
+    seen_key: dict[tuple[str, Span | None], int] = {}
+    if plan.gate_draws:
+        offset = 0
+        for g_set in plan.gate_draws:
+            for j, (txt, sp) in enumerate(
+                zip(g_set.texts, g_set.response_spans, strict=True)
+            ):
+                seen_key.setdefault((txt, sp), offset + j)
+            offset += len(g_set.texts)
+
+    extra_texts: list[str] = []
+    extra_spans: list[Span | None] = []
+    nested_indices: dict[int, list[Indices]] = {}
+    for size in plan.sizes:
+        draw_idx_list: list[Indices] = []
+        for draw_i, d_set in enumerate(plan.nested_draws[size]):
+            # When size == 64 and gate ran, point directly to the exact M2 draw.
+            if size == 64 and draw_i < len(gate_slices):
+                sl = gate_slices[draw_i]
+                draw_idx_list.append(
+                    np.arange(sl.start, sl.stop, dtype=np.int64)
+                )
+                continue
+            idxs: list[int] = []
+            for txt, sp in zip(d_set.texts, d_set.response_spans, strict=True):
+                key = (txt, sp)
+                pos = seen_key.get(key)
+                if pos is None:
+                    pos = cursor + len(extra_texts)
+                    seen_key[key] = pos
+                    extra_texts.append(txt)
+                    extra_spans.append(sp)
+                idxs.append(pos)
+            draw_idx_list.append(np.asarray(idxs, dtype=np.int64))
+        nested_indices[size] = draw_idx_list
+
+    total_rows = cursor + len(extra_texts)
+    shape = (len(layers), len(mr.ATOMIC_READOUTS), total_rows, loaded.d_model)
+    needed_bytes = math.prod(shape) * 4
+    free_bytes = shutil.disk_usage(scratch_dir).free
+    if free_bytes < needed_bytes:
+        raise RuntimeError(
+            f"insufficient scratch disk space for {plan.task.name}: "
+            f"need {needed_bytes / (1024**3):.2f} GiB, "
+            f"have {free_bytes / (1024**3):.2f} GiB free"
+        )
+    mmap_path = scratch_dir / f"{plan.task.name}.mmap"
+    mmap = np.memmap(mmap_path, dtype=np.float32, mode="w+", shape=shape)
+    try:
+        write_pos = 0
+        for _seg_name, texts, spans in segments:
+            seg_path = scratch_dir / f"_seg_{plan.task.name}.mmap"
+            seg = mr.extract_readouts_memmap(
+                loaded,
+                texts,
+                spans,
+                layers,
+                seg_path,
+                bos=config.bos,
+                batch_size=config.batch_size,
+            )
+            try:
+                mmap[:, :, write_pos : write_pos + len(texts), :] = seg
+                write_pos += len(texts)
+            finally:
+                del seg
+                seg_path.unlink(missing_ok=True)
+        if extra_texts:
+            seg_path = scratch_dir / f"_seg_{plan.task.name}_extra.mmap"
+            seg = mr.extract_readouts_memmap(
+                loaded,
+                extra_texts,
+                extra_spans,
+                layers,
+                seg_path,
+                bos=config.bos,
+                batch_size=config.batch_size,
+            )
+            try:
+                mmap[:, :, write_pos : write_pos + len(extra_texts), :] = seg
+            finally:
+                del seg
+                seg_path.unlink(missing_ok=True)
+        mmap.flush()
+    finally:
+        del mmap
+
+    return _TaskCache(
+        mmap_path=mmap_path,
+        shape=shape,
+        gate_slices=gate_slices,
+        select_slice=select_slice,
+        report_slices=report_slices,
+        nested_indices=nested_indices,
+    )
+
+
+def _run_m2_gate(
+    config: Config,
+    layers: tuple[int, ...],
+    plans: Sequence[_TaskPlan],
+    caches: Sequence[_TaskCache],
+) -> Path | None:
+    """Runs the exact M2 equality gate on `last`, `max`, and `mean`."""
+    if config.m2_root is None:
+        return None
+    baseline_path = find_m2_run(config, Path(config.m2_root))
+    stored = cast(dict[str, Any], RunDir.open(baseline_path).read_json("table"))
+    if stored["columns"] != list(m2.COLUMNS):
+        raise ValueError(f"unexpected M2 table columns at {baseline_path}")
+    m2_cfg = config.m2_config()
+    m4_cfg = m4.Config.from_dict({**m2_cfg.to_dict(), "experiment": "m4"})
+    gate_rows: list[list[Any]] = []
+    for plan, cache in zip(plans, caches, strict=True):
+        mmap = np.memmap(
+            cache.mmap_path, dtype=np.float32, mode="r", shape=cache.shape
+        )
+        try:
+            splits = m2._Splits(
+                train_items=plan.gate_draws,
+                select_items=plan.select_items,
+                report_items=plan.report_items,
+                train={},
+                select={},
+                report={},
+                texts=plan.raw_texts,
+                polarities=None,
+            )
+            for readout in GATE_READOUTS:
+                r_idx = mr.ATOMIC_INDEX[readout]
+                sel_data = np.array(
+                    mmap[:, r_idx, cache.select_slice, :], copy=True
+                )
+                sel_labeled = m4._labeled(sel_data, layers, plan.select_items)
+                rep_datas = [
+                    np.array(
+                        mmap[:, r_idx, cache.report_slices[c], :], copy=True
+                    )
+                    for c in plan.report_items
+                ]
+                best_choices: list[m2._Choice] = []
+                topk_choices: list[m2._Choice] = []
+                for draw_i, (g_set, sl) in enumerate(
+                    zip(plan.gate_draws, cache.gate_slices, strict=True)
+                ):
+                    tr_data = np.array(mmap[:, r_idx, sl, :], copy=True)
+                    tuned = m4._tuned_lr(
+                        m4_cfg,
+                        m4._labeled(tr_data, layers, g_set),
+                        [sel_labeled],
+                        seed=derive_seed(
+                            config.seed,
+                            "fit",
+                            plan.task.name,
+                            "logistic",
+                            readout,
+                            draw_i,
+                        ),
+                    )[0]
+                    test = np.stack(
+                        [tuned.reader.score(rep) for rep in rep_datas], axis=1
+                    ).astype(np.float64)
+                    flat = test.reshape(len(layers), -1)
+                    b_choice = best_validation_layer(
+                        tuned.select_accuracy,
+                        layers,
+                        tuned.select_scores,
+                        flat,
+                    )
+                    k_choice = m2.read_top_k(
+                        tuned.select_accuracy,
+                        layers,
+                        tuned.select_scores,
+                        flat,
+                        k=min(config.top_k, len(layers)),
+                    )
+                    best_choices.append(
+                        m4._layer_choice(
+                            b_choice, test, plan.select_items.labels
+                        )
+                    )
+                    topk_choices.append(
+                        m4._layer_choice(
+                            k_choice, test, plan.select_items.labels
+                        )
+                    )
+                for rule, ch_list in (
+                    ("best", best_choices),
+                    ("top_k", topk_choices),
+                ):
+                    entry = m2._Entry(
+                        m2.Cell("logistic", readout, rule), "reader", ch_list
+                    )
+                    gate_rows.extend(
+                        m2._metric_rows(m2_cfg, plan.task, splits, entry)
+                    )
+        finally:
+            del mmap
+    check_m2_equality(
+        gate_rows, stored["rows"], tasks=[plan.task.name for plan in plans]
+    )
+    return baseline_path
+
+
+def _gather_bundle(
+    mmap: np.memmap[Any, Any],
+    layer_slice: slice,
+    readouts: tuple[mr.AtomicReadout, ...],
+    row_sel: Indices | slice,
+) -> NDArray[np.float32]:
+    """Loads `(chunk, n_rows, m * d)` float32 for one layer chunk and bundle."""
+    parts = [
+        np.array(
+            mmap[layer_slice, mr.ATOMIC_INDEX[r], row_sel, :],
+            dtype=np.float32,
+            copy=True,
+        )
+        for r in readouts
+    ]
+    if len(parts) == 1:
+        return parts[0]
+    return np.concatenate(parts, axis=2)
+
+
+def _pair_accuracy_matrix(
+    scores: Scores, labels: Indices, pairs: Indices
+) -> Scores:
+    """Computes pair accuracy for each row of `(..., n_items)` scores."""
+    return group_accuracy(scores, pairs, labels)
+
+
+def _stage1_fit_and_oof(
+    config: Config,
+    mmap: np.memmap[Any, Any],
+    layers: tuple[int, ...],
+    bundle_readouts: tuple[mr.AtomicReadout, ...],
+    scorer: str,
+    train_idx: Indices,
+    train_labels: Indices,
+    folds: Sequence[tuple[Indices, Indices]],
+    select_slice: slice,
+    select_labels: Indices,
+    select_pairs: Indices,
+    report_slices: Sequence[slice],
+    *,
+    seed: int,
+) -> tuple[Scores, Scores, Scores, list[Scores], list[float], float | None]:
+    """Fits Stage-1 per-layer models + 5-fold OOF in VRAM-safe layer chunks.
+
+    Returns:
+        `(train_scores, oof_scores, select_scores, report_scores_list,
+        chosen_alphas, repeat_spread)` where score matrices have shape
+        `(n_items, K)`.
+    """
+    n_layers = len(layers)
+    n_train = len(train_idx)
+    n_select = select_slice.stop - select_slice.start
+    n_readouts = len(bundle_readouts)
+    d_model = int(mmap.shape[3])
+    block_widths = (d_model,) * n_readouts
+
+    train_full = np.empty((n_train, n_layers), dtype=np.float64)
+    oof_full = np.empty((n_train, n_layers), dtype=np.float64)
+    select_full = np.empty((n_select, n_layers), dtype=np.float64)
+    reports_full = [
+        np.empty((sl.stop - sl.start, n_layers), dtype=np.float64)
+        for sl in report_slices
+    ]
+    chosen_alphas: list[float] = []
+    spreads: list[float] = []
+
+    for c_start in range(0, n_layers, config.layer_chunk):
+        c_end = min(c_start + config.layer_chunk, n_layers)
+        l_sl = slice(c_start, c_end)
+        tr_raw = _gather_bundle(mmap, l_sl, bundle_readouts, train_idx)
+        sel_raw = _gather_bundle(mmap, l_sl, bundle_readouts, select_slice)
+        rep_raws = [
+            _gather_bundle(mmap, l_sl, bundle_readouts, r_sl)
+            for r_sl in report_slices
+        ]
+        tr_std, evals_std = mr.standardize_blocks(
+            tr_raw, [sel_raw, *rep_raws], block_widths=block_widths
+        )
+        sel_std = evals_std[0]
+        rep_stds = evals_std[1:]
+
+        if scorer == "logistic":
+            tr_grid, ev_grids = mr.fit_batched_logistic(
+                tr_std,
+                train_labels,
+                config.alphas,
+                eval_x=[sel_std, *rep_stds],
+                device=config.fit_device,
+            )
+        elif scorer == "mlp":
+            tr_grid, ev_grids = mr.fit_batched_mlp(
+                tr_std,
+                train_labels,
+                config.alphas,
+                eval_x=[sel_std, *rep_stds],
+                hidden=config.mlp_hidden,
+                dropout=config.mlp_dropout,
+                n_repeats=config.mlp_repeats,
+                epochs=config.mlp_epochs,
+                lr=config.mlp_lr,
+                seed=seed + c_start * 31,
+                device=config.fit_device,
+            )
+        else:
+            tr_grid, ev_grids = mr.fit_batched_gated_mlp(
+                tr_std,
+                train_labels,
+                config.alphas,
+                n_readouts=n_readouts,
+                eval_x=[sel_std, *rep_stds],
+                bottleneck=config.gated_bottleneck,
+                dropout=config.mlp_dropout,
+                n_repeats=config.mlp_repeats,
+                epochs=config.mlp_epochs,
+                lr=config.mlp_lr,
+                seed=seed + c_start * 31,
+                device=config.fit_device,
+            )
+
+        sel_grid = ev_grids[0]  # (chunk, A, n_select)
+        rep_grids = ev_grids[1:]
+        sel_acc = _pair_accuracy_matrix(sel_grid, select_labels, select_pairs)
+        # Ties keep index 0 = strongest penalty (alphas are descending).
+        best_a_idx = np.argmax(sel_acc, axis=1)
+        chunk_k = c_end - c_start
+        k_range = np.arange(chunk_k)
+        win_alphas = np.array(
+            [config.alphas[int(i)] for i in best_a_idx], dtype=np.float64
+        )
+        chosen_alphas.extend(float(a) for a in win_alphas)
+
+        train_full[:, c_start:c_end] = tr_grid[k_range, best_a_idx].T
+        select_full[:, c_start:c_end] = sel_grid[k_range, best_a_idx].T
+        for r_i, rg in enumerate(rep_grids):
+            reports_full[r_i][:, c_start:c_end] = rg[k_range, best_a_idx].T
+
+        if config.pilot_repeat_check and scorer in ("mlp", "gated_mlp"):
+            if scorer == "mlp":
+                _, [rep_sel] = mr.fit_batched_mlp(
+                    tr_std,
+                    train_labels,
+                    win_alphas,
+                    eval_x=[sel_std],
+                    hidden=config.mlp_hidden,
+                    dropout=config.mlp_dropout,
+                    n_repeats=5,
+                    epochs=config.mlp_epochs,
+                    lr=config.mlp_lr,
+                    seed=seed + c_start * 31 + 777,
+                    per_layer=True,
+                    device=config.fit_device,
+                    return_repeats=True,
+                )
+            else:
+                _, [rep_sel] = mr.fit_batched_gated_mlp(
+                    tr_std,
+                    train_labels,
+                    win_alphas,
+                    n_readouts=n_readouts,
+                    eval_x=[sel_std],
+                    bottleneck=config.gated_bottleneck,
+                    dropout=config.mlp_dropout,
+                    n_repeats=5,
+                    epochs=config.mlp_epochs,
+                    lr=config.mlp_lr,
+                    seed=seed + c_start * 31 + 777,
+                    per_layer=True,
+                    device=config.fit_device,
+                    return_repeats=True,
+                )
+            # Measure AUROC spread across 5 seeds at the best layer of chunk.
+            best_local = int(np.argmax(sel_acc[k_range, best_a_idx]))
+            seed_aucs = [
+                float(auroc(rep_sel[best_local, r : r + 1], select_labels)[0])
+                for r in range(5)
+            ]
+            spreads.append(max(seed_aucs) - min(seed_aucs))
+
+        # Strictly out-of-fold refit using only each layer's 1 winning alpha.
+        for f_idx, (fit_rows, held_rows) in enumerate(folds):
+            f_tr_std, [f_held_std] = mr.standardize_blocks(
+                tr_raw[:, fit_rows, :],
+                [tr_raw[:, held_rows, :]],
+                block_widths=block_widths,
+            )
+            f_y = train_labels[fit_rows]
+            if scorer == "logistic":
+                _, [held_logits] = mr.fit_batched_logistic(
+                    f_tr_std,
+                    f_y,
+                    win_alphas,
+                    eval_x=[f_held_std],
+                    per_layer=True,
+                    device=config.fit_device,
+                )
+            elif scorer == "mlp":
+                _, [held_logits] = mr.fit_batched_mlp(
+                    f_tr_std,
+                    f_y,
+                    win_alphas,
+                    eval_x=[f_held_std],
+                    hidden=config.mlp_hidden,
+                    dropout=config.mlp_dropout,
+                    n_repeats=config.mlp_repeats,
+                    epochs=config.mlp_epochs,
+                    lr=config.mlp_lr,
+                    seed=seed + c_start * 31 + (f_idx + 1) * 997,
+                    per_layer=True,
+                    device=config.fit_device,
+                )
+            else:
+                _, [held_logits] = mr.fit_batched_gated_mlp(
+                    f_tr_std,
+                    f_y,
+                    win_alphas,
+                    n_readouts=n_readouts,
+                    eval_x=[f_held_std],
+                    bottleneck=config.gated_bottleneck,
+                    dropout=config.mlp_dropout,
+                    n_repeats=config.mlp_repeats,
+                    epochs=config.mlp_epochs,
+                    lr=config.mlp_lr,
+                    seed=seed + c_start * 31 + (f_idx + 1) * 997,
+                    per_layer=True,
+                    device=config.fit_device,
+                )
+            oof_full[held_rows, c_start:c_end] = held_logits.T
+
+    repeat_spread = float(max(spreads)) if spreads else None
+    return (
+        train_full,
+        oof_full,
+        select_full,
+        reports_full,
+        chosen_alphas,
+        repeat_spread,
+    )
+
+
+class _DrawRuleResult(NamedTuple):
+    """Scores and generalization diagnostics of one draw & layer rule."""
+
+    train_auroc: float
+    oof_auroc: float
+    select_scores: Scores
+    select_pair_acc: float
+    report_scores: list[Scores]
+    chosen_alpha: float | None
+
+
+def _stage2_rules(
+    config: Config,
+    layers: tuple[int, ...],
+    train_scores: Scores,
+    oof_scores: Scores,
+    select_scores: Scores,
+    report_scores: Sequence[Scores],
+    train_labels: Indices,
+    folds: Sequence[tuple[Indices, Indices]],
+    select_labels: Indices,
+    select_pairs: Indices,
+    *,
+    seed: int,
+) -> dict[str, _DrawRuleResult]:
+    """Evaluates `best`, `top_k`, `stack_lr`, and `stack_mlp` on one draw."""
+    sel_acc = _pair_accuracy_matrix(
+        select_scores.T, select_labels, select_pairs
+    )
+    results: dict[str, _DrawRuleResult] = {}
+
+    # 1. best single layer (ties -> shallowest).
+    best_idx = int(np.argmax(sel_acc))
+    b_tr = train_scores[:, best_idx : best_idx + 1].T
+    b_oof = oof_scores[:, best_idx : best_idx + 1].T
+    results["best"] = _DrawRuleResult(
+        train_auroc=float(auroc(b_tr, train_labels)[0]),
+        oof_auroc=float(auroc(b_oof, train_labels)[0]),
+        select_scores=select_scores[:, best_idx].copy(),
+        select_pair_acc=float(sel_acc[best_idx]),
+        report_scores=[rep[:, best_idx].copy() for rep in report_scores],
+        chosen_alpha=None,
+    )
+
+    # 2. top_k unweighted mean of standardized scores (standardized by select
+    # mean/std, matching M2 top_k_layers; train_auroc and oof_auroc therefore
+    # use select scaling and are descriptive only, never used for tuning).
+    k = min(config.top_k, len(layers))
+    top_idx = np.argsort(-sel_acc, kind="stable")[:k]
+    sel_mu = select_scores[:, top_idx].mean(axis=0)
+    sel_sd = select_scores[:, top_idx].std(axis=0)
+    sel_scale = np.where(sel_sd > 1e-8, sel_sd, 1.0)
+    tk_tr = ((train_scores[:, top_idx] - sel_mu) / sel_scale).mean(axis=1)
+    tk_oof = ((oof_scores[:, top_idx] - sel_mu) / sel_scale).mean(axis=1)
+    tk_sel = ((select_scores[:, top_idx] - sel_mu) / sel_scale).mean(axis=1)
+    tk_reps = [
+        ((rep[:, top_idx] - sel_mu) / sel_scale).mean(axis=1)
+        for rep in report_scores
+    ]
+    results["top_k"] = _DrawRuleResult(
+        train_auroc=float(auroc(tk_tr[None], train_labels)[0]),
+        oof_auroc=float(auroc(tk_oof[None], train_labels)[0]),
+        select_scores=tk_sel,
+        select_pair_acc=float(
+            group_accuracy(tk_sel[None], select_pairs, select_labels)[0]
+        ),
+        report_scores=tk_reps,
+        chosen_alpha=None,
+    )
+
+    # Standardize OOF scores strictly from OOF statistics for Stage-2 stackers.
+    oof_s, sel_s, reps_s = mr.standardize_oof(
+        oof_scores, select_scores, report_scores
+    )
+
+    # 3. stack_lr (batched Newton-CG on CPU, negligible time on K=28 features).
+    lr_tr, lr_evals = mr.fit_batched_logistic(
+        oof_s[None].astype(np.float32),
+        train_labels,
+        config.alphas,
+        eval_x=[sel_s[None].astype(np.float32)]
+        + [r[None].astype(np.float32) for r in reps_s],
+        device="cpu",
+    )
+    lr_sel_grid = lr_evals[0][0]  # (A, n_select)
+    lr_acc = _pair_accuracy_matrix(lr_sel_grid, select_labels, select_pairs)
+    lr_best = int(np.argmax(lr_acc))
+    lr_alpha = float(config.alphas[lr_best])
+    # True 2nd-level 5-fold CV for stack_lr oof_auroc (never in-sample).
+    lr_oof2 = np.empty(len(train_labels), dtype=np.float64)
+    for fit_rows, held_rows in folds:
+        _, [h_out] = mr.fit_batched_logistic(
+            oof_s[fit_rows][None].astype(np.float32),
+            train_labels[fit_rows],
+            (lr_alpha,),
+            eval_x=[oof_s[held_rows][None].astype(np.float32)],
+            device="cpu",
+        )
+        lr_oof2[held_rows] = h_out[0, 0]
+    lr_tr_row = lr_tr[0, lr_best : lr_best + 1]
+    results["stack_lr"] = _DrawRuleResult(
+        train_auroc=float(auroc(lr_tr_row, train_labels)[0]),
+        oof_auroc=float(auroc(lr_oof2[None], train_labels)[0]),
+        select_scores=lr_sel_grid[lr_best].copy(),
+        select_pair_acc=float(lr_acc[lr_best]),
+        report_scores=[ev[0, lr_best].copy() for ev in lr_evals[1:]],
+        chosen_alpha=lr_alpha,
+    )
+
+    # 4. stack_mlp (all alphas x repeats batched in one tensor).
+    mlp_tr, mlp_evals = mr.fit_batched_stack_mlp(
+        oof_s,
+        train_labels,
+        config.stack_mlp_alphas,
+        eval_x=[sel_s, *reps_s],
+        hidden=config.stack_mlp_hidden,
+        dropout=config.stack_mlp_dropout,
+        n_repeats=config.stack_mlp_repeats,
+        epochs=config.stack_mlp_epochs,
+        lr=config.stack_mlp_lr,
+        seed=seed + 5003,
+        device=config.fit_device,
+    )
+    mlp_sel_grid = mlp_evals[0]  # (A, n_select)
+    mlp_acc = _pair_accuracy_matrix(mlp_sel_grid, select_labels, select_pairs)
+    mlp_best = int(np.argmax(mlp_acc))
+    mlp_alpha = float(config.stack_mlp_alphas[mlp_best])
+    # True 2nd-level 5-fold CV for stack_mlp oof_auroc.
+    mlp_oof2 = np.empty(len(train_labels), dtype=np.float64)
+    for f_i, (fit_rows, held_rows) in enumerate(folds):
+        _, [h_out] = mr.fit_batched_stack_mlp(
+            oof_s[fit_rows],
+            train_labels[fit_rows],
+            (mlp_alpha,),
+            eval_x=[oof_s[held_rows]],
+            hidden=config.stack_mlp_hidden,
+            dropout=config.stack_mlp_dropout,
+            n_repeats=config.stack_mlp_repeats,
+            epochs=config.stack_mlp_epochs,
+            lr=config.stack_mlp_lr,
+            seed=seed + 5003 + (f_i + 1) * 101,
+            device=config.fit_device,
+        )
+        mlp_oof2[held_rows] = h_out[0]
+    mlp_tr_row = mlp_tr[mlp_best : mlp_best + 1]
+    results["stack_mlp"] = _DrawRuleResult(
+        train_auroc=float(auroc(mlp_tr_row, train_labels)[0]),
+        oof_auroc=float(auroc(mlp_oof2[None], train_labels)[0]),
+        select_scores=mlp_sel_grid[mlp_best].copy(),
+        select_pair_acc=float(mlp_acc[mlp_best]),
+        report_scores=[ev[mlp_best].copy() for ev in mlp_evals[1:]],
+        chosen_alpha=mlp_alpha,
+    )
+    return results
+
+
+def _standardize_draw_ensemble(
+    draws: Sequence[_DrawRuleResult], cond_idx: int
+) -> Scores:
+    """Averages select-standardized report scores across draws (matching M2)."""
+    parts: list[Scores] = []
+    for d in draws:
+        sel = d.select_scores
+        sd = float(sel.std())
+        scale = sd if sd > 1e-8 else 1.0
+        parts.append((d.report_scores[cond_idx] - float(sel.mean())) / scale)
+    return np.mean(parts, axis=0)
+
+
+def _pair_credits(scores: Scores, labels: Indices, pairs: Indices) -> Scores:
+    """Returns per-pair accuracy credit in {0.0, 0.5, 1.0}."""
+    s0 = scores[pairs[:, 0]]
+    s1 = scores[pairs[:, 1]]
+    l0 = labels[pairs[:, 0]]
+    pos_score = np.where(l0 == 1, s0, s1)
+    neg_score = np.where(l0 == 1, s1, s0)
+    return np.where(
+        pos_score > neg_score,
+        1.0,
+        np.where(pos_score == neg_score, 0.5, 0.0),
+    )
+
+
+class _BootstrapCache:
+    """Exact vectorized cluster bootstrap for AUROC and pair accuracy."""
+
+    def __init__(
+        self,
+        labels: Indices,
+        pairs: Indices,
+        row_clusters: Indices,
+        pair_clusters: Indices,
+        *,
+        n_boot: int,
+        seed: int,
+    ) -> None:
+        self.labels = np.asarray(labels, dtype=np.int64)
+        self.pairs = np.asarray(pairs, dtype=np.int64)
+        self.pos_idx = np.flatnonzero(self.labels == 1)
+        self.neg_idx = np.flatnonzero(self.labels == 0)
+        self.n_boot = n_boot
+
+        # Build exact cluster-resample weight matrices for rows and pairs.
+        self.w_pos, self.w_neg, self.valid_auc = self._row_weights(
+            row_clusters, n_boot, seed
+        )
+        self.w_pairs, self.pair_denom = self._pair_weights(
+            pair_clusters, n_boot, seed
+        )
+        self._auc_cache: dict[int, tuple[float, Scores]] = {}
+        self._pair_cache: dict[int, tuple[float, Scores]] = {}
+
+    def _row_weights(
+        self, clusters: Indices, n_boot: int, seed: int
+    ) -> tuple[Scores, Scores, NDArray[np.bool_]]:
+        uniq, inv = np.unique(clusters, return_inverse=True)
+        n_c = len(uniq)
+        rng = np.random.default_rng(seed)
+        draws = rng.integers(0, n_c, size=(n_boot, n_c))
+        counts = np.zeros((n_boot, n_c), dtype=np.float64)
+        b_idx = np.repeat(np.arange(n_boot), n_c)
+        np.add.at(counts, (b_idx, draws.ravel()), 1.0)
+        row_w = counts[:, inv]
+        w_pos = row_w[:, self.pos_idx]
+        w_neg = row_w[:, self.neg_idx]
+        valid = (w_pos.sum(axis=1) > 0) & (w_neg.sum(axis=1) > 0)
+        return w_pos[valid], w_neg[valid], valid
+
+    def _pair_weights(
+        self, clusters: Indices, n_boot: int, seed: int
+    ) -> tuple[Scores, Scores]:
+        uniq, inv = np.unique(clusters, return_inverse=True)
+        n_c = len(uniq)
+        rng = np.random.default_rng(seed)
+        draws = rng.integers(0, n_c, size=(n_boot, n_c))
+        counts = np.zeros((n_boot, n_c), dtype=np.float64)
+        b_idx = np.repeat(np.arange(n_boot), n_c)
+        np.add.at(counts, (b_idx, draws.ravel()), 1.0)
+        pw = counts[:, inv]
+        return pw, pw.sum(axis=1)
+
+    def auc_boot(self, key: int, scores: Scores) -> tuple[float, Scores]:
+        """Returns `(point_auroc, boot_aurocs)` cached by object id/key."""
+        cached = self._auc_cache.get(key)
+        if cached is not None:
+            return cached
+        s_pos = scores[self.pos_idx][:, None]
+        s_neg = scores[self.neg_idx][None, :]
+        comp = np.where(s_pos > s_neg, 1.0, np.where(s_pos == s_neg, 0.5, 0.0))
+        point = float(comp.mean())
+        num = ((self.w_pos @ comp) * self.w_neg).sum(axis=1)
+        den = self.w_pos.sum(axis=1) * self.w_neg.sum(axis=1)
+        boot = num / den
+        self._auc_cache[key] = (point, boot)
+        return point, boot
+
+    def pair_boot(self, key: int, scores: Scores) -> tuple[float, Scores]:
+        """Returns `(point_pair_acc, boot_pair_accs)` cached by key."""
+        cached = self._pair_cache.get(key)
+        if cached is not None:
+            return cached
+        credits = _pair_credits(scores, self.labels, self.pairs)
+        point = float(credits.mean())
+        boot = (self.w_pairs @ credits) / self.pair_denom
+        self._pair_cache[key] = (point, boot)
+        return point, boot
+
+
+def _safe_boot_quantile(boot_a: Scores, boot_b: Scores) -> tuple[float, float]:
+    """Returns 95% percentile bootstrap CI, or NaNs if no valid resamples."""
+    if boot_a.size == 0 or boot_b.size == 0:
+        return float("nan"), float("nan")
+    lo, hi = np.quantile(boot_a - boot_b, [0.025, 0.975])
+    return float(lo), float(hi)
+
+
+def _holm_class(
+    ens_diff: float, draw_mean: float, holm_p: float | None
+) -> str | None:
+    if holm_p is None:
+        return None
+    if holm_p > 0.05:
+        return "ns"
+    if ens_diff > 0 and draw_mean > 0:
+        return "win"
+    if ens_diff < 0 and draw_mean < 0:
+        return "loss"
+    return "mixed"
+
+
+def _build_condition_comparisons(
+    config: Config,
+    plan: _TaskPlan,
+    store: Mapping[tuple[int, str, str, str], list[_DrawRuleResult]],
+    cond_idx: int,
+    cond: str,
+) -> list[list[Any]]:
+    """Builds F1-F4 comparison rows for one report condition."""
+    task_name = plan.task.name
+    is_utility = task_name == "utility"
+    r_set = plan.report_items[cond]
+    row_cl, pair_cl = m4._report_clusters(plan.task, r_set, plan.raw_texts)
+    boot = _BootstrapCache(
+        r_set.labels,
+        r_set.groups,
+        row_cl,
+        pair_cl,
+        n_boot=config.n_boot,
+        seed=derive_seed(config.seed, "m5_boot", task_name, cond),
+    )
+    ens_cache: dict[tuple[int, str, str, str, int], tuple[int, Scores]] = {}
+    next_key = 0
+
+    def get_ens(
+        size: int, bundle: str, scorer: str, rule: str, n_use: int
+    ) -> tuple[int, Scores]:
+        nonlocal next_key
+        ck = (size, bundle, scorer, rule, n_use)
+        hit = ens_cache.get(ck)
+        if hit is not None:
+            return hit
+        draws = store[(size, bundle, scorer, rule)][:n_use]
+        sc = _standardize_draw_ensemble(draws, cond_idx)
+        obj_id = next_key
+        next_key += 1
+        ens_cache[ck] = (obj_id, sc)
+        return obj_id, sc
+
+    def get_best_single_draws(
+        size: int, scorer: str, rule: str, n_use: int
+    ) -> list[_DrawRuleResult]:
+        avail = [
+            b
+            for b in SINGLE_ANCHOR_READOUTS
+            if (size, b, scorer, rule) in store
+        ]
+        chosen: list[_DrawRuleResult] = []
+        for d_i in range(n_use):
+            best_b = avail[0]
+            best_acc = store[(size, best_b, scorer, rule)][d_i].select_pair_acc
+            for cand in avail[1:]:
+                cand_acc = store[(size, cand, scorer, rule)][
+                    d_i
+                ].select_pair_acc
+                if cand_acc > best_acc:
+                    best_b = cand
+                    best_acc = cand_acc
+            chosen.append(store[(size, best_b, scorer, rule)][d_i])
+        return chosen
+
+    family_buckets: dict[
+        tuple[str, str],
+        list[
+            tuple[
+                int,
+                int,
+                str,
+                str,
+                str,
+                str,
+                str,
+                str,
+                list[_DrawRuleResult],
+                list[_DrawRuleResult],
+                int,
+                Scores,
+                int,
+                Scores,
+            ]
+        ],
+    ] = {}
+
+    def add_pair(
+        family: str,
+        fkey: str,
+        size_a: int,
+        size_b: int,
+        bundle_a: str,
+        bundle_b: str,
+        scorer_a: str,
+        scorer_b: str,
+        rule_a: str,
+        rule_b: str,
+        draws_a: list[_DrawRuleResult],
+        draws_b: list[_DrawRuleResult],
+        id_a: int,
+        ens_a: Scores,
+        id_b: int,
+        ens_b: Scores,
+    ) -> None:
+        family_buckets.setdefault((family, fkey), []).append(
+            (
+                size_a,
+                size_b,
+                bundle_a,
+                bundle_b,
+                scorer_a,
+                scorer_b,
+                rule_a,
+                rule_b,
+                draws_a,
+                draws_b,
+                id_a,
+                ens_a,
+                id_b,
+                ens_b,
+            )
+        )
+
+    # F1 (Nonlinearity): mlp and gated_mlp vs logistic at identical cell.
+    for size in plan.sizes:
+        n_d = len(plan.nested_draws[size])
+        for rule in LAYER_RULES:
+            fkey = f"{task_name}|{cond}|{size}|{rule}"
+            for bundle in config.bundles:
+                if (size, bundle, "logistic", rule) not in store:
+                    continue
+                b_draws = store[(size, bundle, "logistic", rule)][:n_d]
+                id_b, ens_b = get_ens(size, bundle, "logistic", rule, n_d)
+                for nl in ("mlp", "gated_mlp"):
+                    if (size, bundle, nl, rule) not in store:
+                        continue
+                    a_draws = store[(size, bundle, nl, rule)][:n_d]
+                    id_a, ens_a = get_ens(size, bundle, nl, rule, n_d)
+                    add_pair(
+                        "F1",
+                        fkey,
+                        size,
+                        size,
+                        bundle,
+                        bundle,
+                        nl,
+                        "logistic",
+                        rule,
+                        rule,
+                        a_draws,
+                        b_draws,
+                        id_a,
+                        ens_a,
+                        id_b,
+                        ens_b,
+                    )
+
+    # F2 (Multi-readout): multi bundles vs last, base3, best_single_select.
+    multi_present = [
+        b for b in config.bundles if len(mr.READOUT_BUNDLES[b]) >= 2
+    ]
+    for size in plan.sizes:
+        n_d = len(plan.nested_draws[size])
+        for scorer in ("logistic", "mlp"):
+            for rule in LAYER_RULES:
+                if (size, "last", scorer, rule) in store:
+                    fkey = f"{task_name}|{cond}|{size}|{scorer}|{rule}|last"
+                    b_draws = store[(size, "last", scorer, rule)][:n_d]
+                    id_b, ens_b = get_ens(size, "last", scorer, rule, n_d)
+                    for mb in multi_present:
+                        if (size, mb, scorer, rule) not in store:
+                            continue
+                        a_draws = store[(size, mb, scorer, rule)][:n_d]
+                        id_a, ens_a = get_ens(size, mb, scorer, rule, n_d)
+                        add_pair(
+                            "F2",
+                            fkey,
+                            size,
+                            size,
+                            mb,
+                            "last",
+                            scorer,
+                            scorer,
+                            rule,
+                            rule,
+                            a_draws,
+                            b_draws,
+                            id_a,
+                            ens_a,
+                            id_b,
+                            ens_b,
+                        )
+                if (size, "base3", scorer, rule) in store:
+                    fkey = f"{task_name}|{cond}|{size}|{scorer}|{rule}|base3"
+                    b_draws = store[(size, "base3", scorer, rule)][:n_d]
+                    id_b, ens_b = get_ens(size, "base3", scorer, rule, n_d)
+                    for mb in multi_present:
+                        if (
+                            mb == "base3"
+                            or (size, mb, scorer, rule) not in store
+                        ):
+                            continue
+                        a_draws = store[(size, mb, scorer, rule)][:n_d]
+                        id_a, ens_a = get_ens(size, mb, scorer, rule, n_d)
+                        add_pair(
+                            "F2",
+                            fkey,
+                            size,
+                            size,
+                            mb,
+                            "base3",
+                            scorer,
+                            scorer,
+                            rule,
+                            rule,
+                            a_draws,
+                            b_draws,
+                            id_a,
+                            ens_a,
+                            id_b,
+                            ens_b,
+                        )
+                if any(
+                    (size, sb, scorer, rule) in store
+                    for sb in SINGLE_ANCHOR_READOUTS
+                ):
+                    fkey = (
+                        f"{task_name}|{cond}|{size}|{scorer}|{rule}"
+                        "|best_single_select"
+                    )
+                    bs_draws = get_best_single_draws(size, scorer, rule, n_d)
+                    bs_ens = _standardize_draw_ensemble(bs_draws, cond_idx)
+                    bs_id = next_key
+                    next_key += 1
+                    for mb in multi_present:
+                        if (size, mb, scorer, rule) not in store:
+                            continue
+                        a_draws = store[(size, mb, scorer, rule)][:n_d]
+                        id_a, ens_a = get_ens(size, mb, scorer, rule, n_d)
+                        add_pair(
+                            "F2",
+                            fkey,
+                            size,
+                            size,
+                            mb,
+                            "best_single_select",
+                            scorer,
+                            scorer,
+                            rule,
+                            rule,
+                            a_draws,
+                            bs_draws,
+                            id_a,
+                            ens_a,
+                            bs_id,
+                            bs_ens,
+                        )
+
+    # F3 (Layer ensemble): stackers vs best/top_k, and stack_mlp vs stack_lr.
+    f3_pairs = (
+        ("stack_lr", "best"),
+        ("stack_lr", "top_k"),
+        ("stack_mlp", "best"),
+        ("stack_mlp", "top_k"),
+        ("stack_mlp", "stack_lr"),
+    )
+    for size in plan.sizes:
+        n_d = len(plan.nested_draws[size])
+        for bundle in config.bundles:
+            scorers_here = (
+                ("logistic", "mlp", "gated_mlp")
+                if len(mr.READOUT_BUNDLES[bundle]) >= 2
+                else ("logistic", "mlp")
+            )
+            for scorer in scorers_here:
+                fkey = f"{task_name}|{cond}|{size}|{bundle}|{scorer}"
+                for ra, rb in f3_pairs:
+                    if (size, bundle, scorer, ra) not in store or (
+                        size,
+                        bundle,
+                        scorer,
+                        rb,
+                    ) not in store:
+                        continue
+                    a_draws = store[(size, bundle, scorer, ra)][:n_d]
+                    b_draws = store[(size, bundle, scorer, rb)][:n_d]
+                    id_a, ens_a = get_ens(size, bundle, scorer, ra, n_d)
+                    id_b, ens_b = get_ens(size, bundle, scorer, rb, n_d)
+                    add_pair(
+                        "F3",
+                        fkey,
+                        size,
+                        size,
+                        bundle,
+                        bundle,
+                        scorer,
+                        scorer,
+                        ra,
+                        rb,
+                        a_draws,
+                        b_draws,
+                        id_a,
+                        ens_a,
+                        id_b,
+                        ens_b,
+                    )
+
+    # F4 (Sample size): larger sizes vs base size on matched shared draws.
+    if len(plan.sizes) >= 2:
+        base_size = plan.sizes[0]
+        for bundle in config.bundles:
+            scorers_here = (
+                ("logistic", "mlp", "gated_mlp")
+                if len(mr.READOUT_BUNDLES[bundle]) >= 2
+                else ("logistic", "mlp")
+            )
+            for scorer in scorers_here:
+                for rule in LAYER_RULES:
+                    if (base_size, bundle, scorer, rule) not in store:
+                        continue
+                    fkey = f"{task_name}|{cond}|{bundle}|{scorer}|{rule}"
+                    for big_size in plan.sizes[1:]:
+                        if (big_size, bundle, scorer, rule) not in store:
+                            continue
+                        n_shared = min(
+                            len(store[(big_size, bundle, scorer, rule)]),
+                            len(store[(base_size, bundle, scorer, rule)]),
+                        )
+                        a_draws = store[(big_size, bundle, scorer, rule)][
+                            :n_shared
+                        ]
+                        b_draws = store[(base_size, bundle, scorer, rule)][
+                            :n_shared
+                        ]
+                        id_a, ens_a = get_ens(
+                            big_size, bundle, scorer, rule, n_shared
+                        )
+                        id_b, ens_b = get_ens(
+                            base_size, bundle, scorer, rule, n_shared
+                        )
+                        add_pair(
+                            "F4",
+                            fkey,
+                            big_size,
+                            base_size,
+                            bundle,
+                            bundle,
+                            scorer,
+                            scorer,
+                            rule,
+                            rule,
+                            a_draws,
+                            b_draws,
+                            id_a,
+                            ens_a,
+                            id_b,
+                            ens_b,
+                        )
+
+    rows: list[list[Any]] = []
+    for (family, fkey), items in family_buckets.items():
+        f_size = len(items)
+        dl_ps: list[float] = []
+        mc_ps: list[float] = []
+        pending: list[dict[str, Any]] = []
+        for (
+            size_a,
+            size_b,
+            bundle_a,
+            bundle_b,
+            scorer_a,
+            scorer_b,
+            rule_a,
+            rule_b,
+            draws_a,
+            draws_b,
+            id_a,
+            ens_a,
+            id_b,
+            ens_b,
+        ) in items:
+            n_shared = len(draws_a)
+            d_aucs = [
+                float(
+                    auroc(a.report_scores[cond_idx][None], r_set.labels)[0]
+                    - auroc(b.report_scores[cond_idx][None], r_set.labels)[0]
+                )
+                for a, b in zip(draws_a, draws_b, strict=True)
+            ]
+            d_pairs = [
+                float(
+                    group_accuracy(
+                        a.report_scores[cond_idx][None],
+                        r_set.groups,
+                        r_set.labels,
+                    )[0]
+                    - group_accuracy(
+                        b.report_scores[cond_idx][None],
+                        r_set.groups,
+                        r_set.labels,
+                    )[0]
+                )
+                for a, b in zip(draws_a, draws_b, strict=True)
+            ]
+            pt_a, bt_a = boot.auc_boot(id_a, ens_a)
+            pt_b, bt_b = boot.auc_boot(id_b, ens_b)
+            auc_lo, auc_hi = _safe_boot_quantile(bt_a, bt_b)
+
+            pr_a, bpr_a = boot.pair_boot(id_a, ens_a)
+            pr_b, bpr_b = boot.pair_boot(id_b, ens_b)
+            pr_lo, pr_hi = _safe_boot_quantile(bpr_a, bpr_b)
+
+            if is_utility:
+                dl_p: float | None = None
+                mc_p: float | None = None
+            else:
+                # Matches M2: DeLong treats rows as independent; cluster
+                # bootstrap CI (auroc_lo/auroc_hi) is cluster-correct.
+                dl_p = delong_test(ens_a, ens_b, r_set.labels).p_value
+                cred_a = _pair_credits(ens_a, r_set.labels, r_set.groups) == 1.0
+                cred_b = _pair_credits(ens_b, r_set.labels, r_set.groups) == 1.0
+                mc_p = mcnemar_test(cred_a, cred_b).p_value
+                dl_ps.append(dl_p)
+                mc_ps.append(mc_p)
+
+            pending.append(
+                {
+                    "size_a": size_a,
+                    "size_b": size_b,
+                    "bundle_a": bundle_a,
+                    "bundle_b": bundle_b,
+                    "scorer_a": scorer_a,
+                    "scorer_b": scorer_b,
+                    "rule_a": rule_a,
+                    "rule_b": rule_b,
+                    "n_draws": n_shared,
+                    "draw_auroc_mean": float(np.mean(d_aucs)),
+                    "draw_auroc_min": float(np.min(d_aucs)),
+                    "draw_auroc_max": float(np.max(d_aucs)),
+                    "draw_pair_mean": float(np.mean(d_pairs)),
+                    "draws_won": int(sum(d > 0.0 for d in d_aucs)),
+                    "ens_auroc_diff": float(pt_a - pt_b),
+                    "auroc_lo": float(auc_lo),
+                    "auroc_hi": float(auc_hi),
+                    "ens_pair_diff": float(pr_a - pr_b),
+                    "pair_lo": float(pr_lo),
+                    "pair_hi": float(pr_hi),
+                    "delong_p": dl_p,
+                    "mcnemar_p": mc_p,
+                }
+            )
+
+        dl_adj = (
+            holm_correction(np.asarray(dl_ps, dtype=np.float64)).adjusted
+            if not is_utility and dl_ps
+            else None
+        )
+        mc_adj = (
+            holm_correction(np.asarray(mc_ps, dtype=np.float64)).adjusted
+            if not is_utility and mc_ps
+            else None
+        )
+        for i, rec in enumerate(pending):
+            dh = None if dl_adj is None else float(dl_adj[i])
+            mh = None if mc_adj is None else float(mc_adj[i])
+            rows.append(
+                [
+                    family,
+                    fkey,
+                    f_size,
+                    task_name,
+                    cond,
+                    rec["size_a"],
+                    rec["size_b"],
+                    rec["bundle_a"],
+                    rec["bundle_b"],
+                    rec["scorer_a"],
+                    rec["scorer_b"],
+                    rec["rule_a"],
+                    rec["rule_b"],
+                    rec["n_draws"],
+                    rec["draw_auroc_mean"],
+                    rec["draw_auroc_min"],
+                    rec["draw_auroc_max"],
+                    rec["draw_pair_mean"],
+                    rec["draws_won"],
+                    rec["ens_auroc_diff"],
+                    rec["auroc_lo"],
+                    rec["auroc_hi"],
+                    rec["ens_pair_diff"],
+                    rec["pair_lo"],
+                    rec["pair_hi"],
+                    rec["delong_p"],
+                    dh,
+                    _holm_class(
+                        rec["ens_auroc_diff"], rec["draw_auroc_mean"], dh
+                    ),
+                    rec["mcnemar_p"],
+                    mh,
+                ]
+            )
+    return rows
+
+
+def _build_comparisons(
+    config: Config,
+    plan: _TaskPlan,
+    store: Mapping[tuple[int, str, str, str], list[_DrawRuleResult]],
+) -> list[list[Any]]:
+    """Builds comparison families F1-F4 with Holm grouping and matched draws."""
+    rows: list[list[Any]] = []
+    for cond_idx, cond in enumerate(plan.report_items):
+        rows.extend(
+            _build_condition_comparisons(config, plan, store, cond_idx, cond)
+        )
+    return rows
+
+
+def _summarize_entry_rows(
+    plan: _TaskPlan,
+    size: int,
+    bundle: str,
+    scorer: str,
+    rule: str,
+    series: str,
+    draws: Sequence[_DrawRuleResult],
+) -> list[list[Any]]:
+    """Aggregates draw results into compact `TABLE_COLUMNS` rows."""
+    out: list[list[Any]] = []
+    train_auc = float(np.mean([d.train_auroc for d in draws]))
+    oof_auc = float(np.mean([d.oof_auroc for d in draws]))
+    sel_labels = plan.select_items.labels
+    sel_auc = float(
+        np.mean(
+            [float(auroc(d.select_scores[None], sel_labels)[0]) for d in draws]
+        )
+    )
+    for cond_idx, (cond, r_set) in enumerate(plan.report_items.items()):
+        rep_aucs = [
+            float(auroc(d.report_scores[cond_idx][None], r_set.labels)[0])
+            for d in draws
+        ]
+        rep_pairs = [
+            float(
+                group_accuracy(
+                    d.report_scores[cond_idx][None],
+                    r_set.groups,
+                    r_set.labels,
+                )[0]
+            )
+            for d in draws
+        ]
+        mean_rep = float(np.mean(rep_aucs))
+        ens_sc = _standardize_draw_ensemble(draws, cond_idx)
+        ens_auc = float(auroc(ens_sc[None], r_set.labels)[0])
+        ens_pair = float(
+            group_accuracy(ens_sc[None], r_set.groups, r_set.labels)[0]
+        )
+        out.append(
+            [
+                plan.task.name,
+                cond,
+                size,
+                bundle,
+                scorer,
+                rule,
+                series,
+                len(draws),
+                train_auc,
+                oof_auc,
+                sel_auc,
+                mean_rep,
+                float(np.min(rep_aucs)),
+                float(np.max(rep_aucs)),
+                float(np.mean(rep_pairs)),
+                train_auc - mean_rep,
+                oof_auc - mean_rep,
+                ens_auc,
+                ens_pair,
+            ]
+        )
+    return out
+
+
+def _validate_config(config: Config) -> None:
+    if not config.tasks:
+        raise ValueError("tasks must be non-empty")
+    if len(config.sizes) != len(config.draws_by_size) or not config.sizes:
+        raise ValueError("sizes and draws_by_size must be non-empty same len")
+    if any(s < 1 for s in config.sizes) or any(
+        a >= b for a, b in itertools.pairwise(config.sizes)
+    ):
+        raise ValueError("sizes must be strictly increasing positive ints")
+    if any(d < 1 for d in config.draws_by_size) or list(
+        config.draws_by_size
+    ) != sorted(config.draws_by_size, reverse=True):
+        raise ValueError(
+            "draws_by_size must be positive and non-increasing across sizes"
+        )
+    for name, grid in (
+        ("alphas", config.alphas),
+        ("stack_mlp_alphas", config.stack_mlp_alphas),
+    ):
+        if not grid or any(a <= 0 for a in grid):
+            raise ValueError(f"{name} must be non-empty positive floats")
+        if any(a <= b for a, b in itertools.pairwise(grid)):
+            raise ValueError(
+                f"{name} must be strictly descending (strongest penalty first)"
+            )
+    if any(b not in mr.READOUT_BUNDLES for b in config.bundles):
+        raise ValueError("unknown bundle in config.bundles")
+    if any(b not in config.bundles for b in config.shuffled_bundles):
+        raise ValueError("shuffled_bundles must be a subset of bundles")
+    if config.layer_chunk < 1 or config.n_folds < 2 or config.top_k < 1:
+        raise ValueError("layer_chunk >= 1, n_folds >= 2, top_k >= 1 required")
+    if config.pilot_draws is not None and config.pilot_draws < 1:
+        raise ValueError("pilot_draws must be >= 1")
+
+
+def _check_vram_budget(
+    *,
+    layer_chunk: int,
+    max_train_rows: int,
+    max_readouts: int,
+    width: int,
+    total_vram_bytes: int,
+) -> None:
+    """Rejects layer_chunk settings whose worst-case feature copy risks OOM."""
+    # Logistic Newton-CG holds x_t and contiguous x_tr simultaneously (2x f32).
+    est_bytes = layer_chunk * max_train_rows * max_readouts * width * 4 * 2
+    budget_bytes = int(total_vram_bytes * 0.75)
+    if est_bytes > budget_bytes:
+        raise ValueError(
+            f"layer_chunk={layer_chunk} needs ~{est_bytes / (1024**3):.2f} GiB "
+            f"for train tensors, exceeding 75% of "
+            f"{total_vram_bytes / (1024**3):.2f} GiB VRAM; lower layer_chunk"
+        )
+
+
+def run(config: Config, run_dir: RunDir) -> None:
+    """Runs the M5 two-phase experiment and writes tables, comparisons, summary.
+
+    Processes one task at a time so at most one scratch activation memmap
+    exists on disk at once and the LLM is unloaded before Phase 2 GPU fitting.
+
+    Args:
+        config: M5 experiment configuration.
+        run_dir: Destination directory initialized for this run.
+    """
+    _validate_config(config)
+    t_start = time.perf_counter()
+    timings: dict[str, float] = {
+        "phase1_extract_s": 0.0,
+        "m2_gate_s": 0.0,
+        "phase2_fit_s": 0.0,
+    }
+
+    tasks = [m2._task(name) for name in config.tasks]
+    sources = {task.source for task in tasks}
+    sources.update(target_of(task).source for task in tasks)
+    examples = load_sources(sorted(sources))
+
+    fit_dev = mr._resolve_device(config.fit_device)
+    max_readouts = max(len(mr.READOUT_BUNDLES[b]) for b in config.bundles)
+    m2_ref: Path | None = None
+    table_rows: list[list[Any]] = []
+    comparison_rows: list[list[Any]] = []
+    alpha_hist: dict[str, dict[str, int]] = {}
+    repeat_spreads: list[dict[str, Any]] = []
+    task_sizes_meta: dict[str, list[int]] = {}
+    eval_pairs_meta: dict[str, dict[str, int]] = {}
+
+    with tempfile.TemporaryDirectory(prefix="m5_cache_") as tmp_name:
+        scratch_dir = Path(tmp_name)
+        for task_name in config.tasks:
+            t_p1 = time.perf_counter()
+            loaded = load_model(config.model, dtype=torch.float32)
+            layers = (
+                tuple(range(1, loaded.n_layers + 1))
+                if config.layers is None
+                else config.layers
+            )
+            plan = _build_task_plan(config, loaded, task_name, examples)
+            if fit_dev.type == "cuda":
+                total_vram = torch.cuda.get_device_properties(
+                    fit_dev.index or 0
+                ).total_memory
+                _check_vram_budget(
+                    layer_chunk=min(config.layer_chunk, len(layers)),
+                    max_train_rows=2 * max(plan.sizes),
+                    max_readouts=max_readouts,
+                    width=loaded.d_model,
+                    total_vram_bytes=total_vram,
+                )
+            cache = _extract_task_cache(
+                config, loaded, layers, plan, scratch_dir
+            )
+            # Free the LLM completely before Phase 2 GPU probe fitting.
+            del loaded
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+            timings["phase1_extract_s"] += time.perf_counter() - t_p1
+
+            t_gate = time.perf_counter()
+            task_ref = _run_m2_gate(config, layers, [plan], [cache])
+            if task_ref is not None:
+                m2_ref = task_ref
+            timings["m2_gate_s"] += time.perf_counter() - t_gate
+
+            t_task = time.perf_counter()
+            task_sizes_meta[task_name] = list(plan.sizes)
+            eval_pairs_meta[task_name] = {
+                "select": len(plan.select_items.groups),
+                "report": len(plan.report_items["original"].groups),
+            }
+            mmap = np.memmap(
+                cache.mmap_path, dtype=np.float32, mode="r", shape=cache.shape
+            )
+            cond_slices = [cache.report_slices[c] for c in plan.report_items]
+            reader_store: dict[
+                tuple[int, str, str, str], list[_DrawRuleResult]
+            ] = {}
+            try:
+                for size in plan.sizes:
+                    n_draws = len(plan.nested_draws[size])
+                    n_shuf = min(n_draws, config.shuffled_max_draws)
+                    for bundle in config.bundles:
+                        readouts = mr.READOUT_BUNDLES[bundle]
+                        scorers_here = (
+                            ("logistic", "mlp", "gated_mlp")
+                            if len(readouts) >= 2
+                            else ("logistic", "mlp")
+                        )
+                        series_list: list[tuple[str, int]] = [
+                            ("reader", n_draws)
+                        ]
+                        if bundle in config.shuffled_bundles:
+                            series_list.append(("shuffled", n_shuf))
+
+                        for series, count in series_list:
+                            for scorer in scorers_here:
+                                by_rule: dict[str, list[_DrawRuleResult]] = {
+                                    r: [] for r in LAYER_RULES
+                                }
+                                for draw_i in range(count):
+                                    d_set = plan.nested_draws[size][draw_i]
+                                    tr_idx = cache.nested_indices[size][draw_i]
+                                    base_seed = derive_seed(
+                                        config.seed,
+                                        "m5",
+                                        task_name,
+                                        size,
+                                        bundle,
+                                        scorer,
+                                        series,
+                                        draw_i,
+                                    )
+                                    if series == "shuffled":
+                                        tr_s = derive_seed(base_seed, "tr_shuf")
+                                        sel_s = derive_seed(
+                                            base_seed, "sel_shuf"
+                                        )
+                                        tr_y = shuffle_within_groups(
+                                            d_set.labels,
+                                            d_set.groups,
+                                            seed=tr_s,
+                                        )
+                                        sel_y = shuffle_within_groups(
+                                            plan.select_items.labels,
+                                            plan.select_items.groups,
+                                            seed=sel_s,
+                                        )
+                                    else:
+                                        tr_y = d_set.labels
+                                        sel_y = plan.select_items.labels
+
+                                    fold_seed = derive_seed(base_seed, "folds")
+                                    if task_name == "utility":
+                                        raw_t = plan.raw_texts
+                                        draw_raw = [
+                                            raw_t[u] for u in d_set.uids
+                                        ]
+                                        folds = mr.cluster_pair_folds(
+                                            d_set.groups,
+                                            draw_raw,
+                                            n_folds=config.n_folds,
+                                            seed=fold_seed,
+                                        )
+                                    else:
+                                        folds = list(
+                                            ensembles.pair_folds(
+                                                d_set.groups,
+                                                n_rows=len(tr_y),
+                                                n_folds=config.n_folds,
+                                                seed=fold_seed,
+                                            )
+                                        )
+
+                                    (
+                                        tr_sc,
+                                        oof_sc,
+                                        sel_sc,
+                                        rep_scs,
+                                        win_alphas,
+                                        spread,
+                                    ) = _stage1_fit_and_oof(
+                                        config,
+                                        mmap,
+                                        layers,
+                                        readouts,
+                                        scorer,
+                                        tr_idx,
+                                        tr_y,
+                                        folds,
+                                        cache.select_slice,
+                                        sel_y,
+                                        plan.select_items.groups,
+                                        cond_slices,
+                                        seed=base_seed,
+                                    )
+                                    if series == "reader":
+                                        hist = alpha_hist.setdefault(scorer, {})
+                                        for a in win_alphas:
+                                            k_a = str(a)
+                                            hist[k_a] = hist.get(k_a, 0) + 1
+                                        if spread is not None:
+                                            repeat_spreads.append(
+                                                {
+                                                    "task": task_name,
+                                                    "size": size,
+                                                    "bundle": bundle,
+                                                    "scorer": scorer,
+                                                    "draw": draw_i,
+                                                    "auroc_spread_5": spread,
+                                                }
+                                            )
+
+                                    rule_out = _stage2_rules(
+                                        config,
+                                        layers,
+                                        tr_sc,
+                                        oof_sc,
+                                        sel_sc,
+                                        rep_scs,
+                                        tr_y,
+                                        folds,
+                                        sel_y,
+                                        plan.select_items.groups,
+                                        seed=base_seed,
+                                    )
+                                    for r_name, res in rule_out.items():
+                                        by_rule[r_name].append(res)
+                                        alpha_c = res.chosen_alpha
+                                        if (
+                                            series == "reader"
+                                            and alpha_c is not None
+                                        ):
+                                            sh = alpha_hist.setdefault(
+                                                r_name, {}
+                                            )
+                                            ka = str(alpha_c)
+                                            sh[ka] = sh.get(ka, 0) + 1
+
+                                for r_name, d_list in by_rule.items():
+                                    table_rows.extend(
+                                        _summarize_entry_rows(
+                                            plan,
+                                            size,
+                                            bundle,
+                                            scorer,
+                                            r_name,
+                                            series,
+                                            d_list,
+                                        )
+                                    )
+                                    if series == "reader":
+                                        reader_store[
+                                            (size, bundle, scorer, r_name)
+                                        ] = d_list
+            finally:
+                del mmap
+                cache.mmap_path.unlink(missing_ok=True)
+
+            comparison_rows.extend(
+                _build_comparisons(config, plan, reader_store)
+            )
+            task_elapsed = time.perf_counter() - t_task
+            timings[f"task_{task_name}_s"] = task_elapsed
+            timings["phase2_fit_s"] += task_elapsed
+
+        timings["total_s"] = time.perf_counter() - t_start
+
+    run_dir.write_json(
+        "table", {"columns": list(TABLE_COLUMNS), "rows": table_rows}
+    )
+    run_dir.write_json(
+        "comparisons",
+        {"columns": list(COMPARISON_COLUMNS), "rows": comparison_rows},
+    )
+    run_dir.write_json(
+        "summary",
+        {
+            "tasks": list(config.tasks),
+            "sizes_by_task": task_sizes_meta,
+            "n_eval_pairs": eval_pairs_meta,
+            "bundles": {
+                name: list(mr.READOUT_BUNDLES[name]) for name in config.bundles
+            },
+            "m2_reference": str(m2_ref) if m2_ref is not None else None,
+            "m2_equality_passed": m2_ref is not None,
+            "global_max_pooling_note": GLOBAL_MAX_POOLING_NOTE,
+            "alpha_histograms": alpha_hist,
+            "repeat_spreads": repeat_spreads,
+            "timings": timings,
+            "n_table_rows": len(table_rows),
+            "n_comparison_rows": len(comparison_rows),
+        },
+    )
+
+
+def plot(run_dir: RunDir, out_dir: Path) -> list[Path]:
+    """Draws learning curves and multi-readout comparisons per task.
+
+    Args:
+        run_dir: A completed M5 run directory.
+        out_dir: Output directory for figures.
+
+    Returns:
+        Paths to the generated figures.
+    """
+    out_dir.mkdir(parents=True, exist_ok=True)
+    table = cast(dict[str, Any], run_dir.read_json("table"))
+    cols = {name: idx for idx, name in enumerate(table["columns"])}
+    rows = table["rows"]
+    tasks = sorted({str(r[cols["task"]]) for r in rows})
+    written: list[Path] = []
+
+    with style_context():
+        for task in tasks:
+            sub = [
+                r
+                for r in rows
+                if r[cols["task"]] == task
+                and r[cols["condition"]] == "original"
+                and r[cols["series"]] == "reader"
+            ]
+            if not sub:
+                continue
+            sizes = sorted({int(r[cols["size"]]) for r in sub})
+            fig, axes = new_figure(width=6.4, aspect=0.62)
+            ax = cast(Axes, axes[0, 0])
+            series_specs = (
+                ("last", "logistic", "best", "LR last (best)"),
+                ("base3", "logistic", "stack_lr", "LR base3 (stack_lr)"),
+                ("base3", "mlp", "stack_mlp", "MLP base3 (stack_mlp)"),
+                ("all6", "mlp", "stack_mlp", "MLP all6 (stack_mlp)"),
+                ("all6", "gated_mlp", "stack_mlp", "GatedMLP all6 (stack_mlp)"),
+            )
+            has_series = False
+            for bundle, scorer, rule, label in series_specs:
+                pts = sorted(
+                    (int(r[cols["size"]]), float(r[cols["report_auroc"]]))
+                    for r in sub
+                    if r[cols["bundle"]] == bundle
+                    and r[cols["scorer"]] == scorer
+                    and r[cols["layer_rule"]] == rule
+                )
+                if pts:
+                    xs, ys = zip(*pts, strict=True)
+                    ax.plot(xs, ys, marker="o", label=label)
+                    has_series = True
+            ax.set_xticks(sizes)
+            ax.set_xlabel("Training pairs (N)")
+            ax.set_ylabel("Report AUROC (original)")
+            ax.set_title(f"M5 learning curves: {task}")
+            if has_series:
+                ax.legend(frameon=False, fontsize=8)
+            written.extend(
+                save_figure(fig, out_dir, f"m5_{task}_learning_curves")
+            )
+    return written
