@@ -17,7 +17,9 @@ import csv
 from dataclasses import asdict
 from dataclasses import dataclass
 from dataclasses import replace
+import hashlib
 import io
+import json
 import math
 import multiprocessing
 import os
@@ -1807,6 +1809,12 @@ class _DrawResult:
     audit: dict[str, Any]
 
 
+_CLEAN_RENDERINGS = invariance.Renderings(("clean",), ("none",))
+_AGAINST_SCORE_CONDITIONS: tuple[str, ...] = tuple(
+    f"{w.name}/against" for w in SCORE_DECOYS
+)
+
+
 def _draw_set(
     source: _Stage1Features, pairs: Sequence[Sequence[str]]
 ) -> invariance.LabelledSet:
@@ -1821,6 +1829,47 @@ def _draw_set(
         source.pool.renderings,
         source.pool.layers,
     )
+
+
+def _clean_draw_set(
+    source: _Stage1Features, pairs: Sequence[Sequence[str]]
+) -> invariance.LabelledSet:
+    """Builds a clean-only labelled fit set for non-augmented readers."""
+    rows = [source.fit_index[uid] for uid in _pair_uids(pairs)]
+    n_pairs = len(pairs)
+    return invariance.LabelledSet(
+        source.fit_stim[:, rows, :1],
+        source.fit_last[:, rows, :1],
+        np.tile(np.array([1, 0], dtype=np.int64), n_pairs),
+        np.repeat(np.arange(n_pairs, dtype=np.int64), 2),
+        _CLEAN_RENDERINGS,
+        source.pool.layers,
+    )
+
+
+def _score_validation(
+    reader: invariance.LinearReader, source: _Stage1Features
+) -> dict[str, invariance_stats.FloatArray]:
+    """Scores every validation rendering as a (n_pairs, 2) array."""
+    return {
+        condition: reader.score(
+            source.score_stim[:, :, index],
+            source.score_last[:, :, index],
+        ).reshape(-1, 2)
+        for index, condition in enumerate(source.score_renderings.names)
+    }
+
+
+def _validation_aurocs(
+    scores_by_condition: Mapping[str, invariance_stats.FloatArray],
+) -> dict[str, float]:
+    """Computes validation AUROCs via `invariance_stats.resampled_auroc`."""
+    first = next(iter(scores_by_condition.values()))
+    ones = np.ones((1, first.shape[1]), dtype=np.int64)
+    return {
+        condition: float(invariance_stats.resampled_auroc(values, ones)[0])
+        for condition, values in scores_by_condition.items()
+    }
 
 
 def _fit_stage1_draw(job: _Stage1Job) -> _DrawResult:
@@ -1839,13 +1888,7 @@ def _fit_stage1_draw(job: _Stage1Job) -> _DrawResult:
         )
         choices[arm] = tuned.choice
         reader = tuned.reader
-        scores[arm] = {
-            condition: reader.score(
-                source.score_stim[:, :, index],
-                source.score_last[:, :, index],
-            ).reshape(-1, 2)
-            for index, condition in enumerate(source.score_renderings.names)
-        }
+        scores[arm] = _score_validation(reader, source)
         arms[arm] = {
             "layers": {block.position: block.layer for block in reader.blocks},
             "params": reader.params,
@@ -2429,6 +2472,59 @@ def _build_drop_relation(
     return table
 
 
+def _partitions_sha256(partitions: Mapping[str, Any]) -> str:
+    """Returns a stable SHA-256 digest of a partitions.json payload."""
+    canonical = json.dumps(
+        partitions, sort_keys=True, separators=(",", ":"), allow_nan=False
+    )
+    return hashlib.sha256(canonical.encode()).hexdigest()
+
+
+def _summarize_tuned_baseline(
+    spec_name: str,
+    draw_list: list[dict[str, Any]],
+    val_scores_list: list[dict[str, invariance_stats.FloatArray]],
+    score_names: tuple[str, ...],
+) -> dict[str, Any]:
+    """Aggregates per-draw tuned reader metrics into S8/S9 summary fields."""
+    stacked = {
+        cond: np.stack([scores[cond] for scores in val_scores_list])
+        for cond in score_names
+    }
+    auroc_mean = _validation_aurocs(stacked)
+    against_aurocs = [auroc_mean[cond] for cond in _AGAINST_SCORE_CONDITIONS]
+    against_auroc_mean = float(np.mean(against_aurocs))
+    drop_d = float(
+        np.mean([auroc_mean["clean"] - value for value in against_aurocs])
+    )
+    rel_by_wording: dict[str, float] = {}
+    all_rel_vals: list[float] = []
+    total_nan_count = 0
+    for wording in FIT_DECOYS:
+        vals = [
+            entry["relative_shift"][wording.name]
+            for entry in draw_list
+            if math.isfinite(entry["relative_shift"][wording.name])
+        ]
+        total_nan_count += len(draw_list) - len(vals)
+        all_rel_vals.extend(vals)
+        rel_by_wording[wording.name] = (
+            float(np.mean(vals)) if vals else float("nan")
+        )
+    r_value = float(np.mean(all_rel_vals)) if all_rel_vals else float("nan")
+    return {
+        "spec": spec_name,
+        "draws": draw_list,
+        "relative_shift_by_wording": rel_by_wording,
+        "relative_shift_nan_count": total_nan_count,
+        "R": r_value,
+        "auroc": auroc_mean,
+        "against_auroc_mean": against_auroc_mean,
+        "D": drop_d,
+        "flip": bool(against_auroc_mean < 0.5),
+    }
+
+
 def _analyze_mechanism_task(
     cache: Path,
     source: RunDir,
@@ -2444,6 +2540,7 @@ def _analyze_mechanism_task(
     dict[str, dict[str, Any]],
     dict[str, Any],
     dict[str, Any] | None,
+    dict[str, Any],
 ]:
     """Runs section 9.1 analysis for one task and releases its cache arrays."""
     prompt_rows = cast(
@@ -2492,17 +2589,34 @@ def _analyze_mechanism_task(
         pos: {w.name: {b: [] for b in _MECHANISM_BASELINES} for w in FIT_DECOYS}
         for pos in _MECHANISM_POSITIONS
     }
+    tuned_draws: dict[invariance.Position, dict[str, list[dict[str, Any]]]] = {
+        pos: {b: [] for b in _MECHANISM_BASELINES}
+        for pos in _MECHANISM_POSITIONS
+    }
+    tuned_val_scores: dict[
+        invariance.Position,
+        dict[str, list[dict[str, invariance_stats.FloatArray]]],
+    ] = {
+        pos: {b: [] for b in _MECHANISM_BASELINES}
+        for pos in _MECHANISM_POSITIONS
+    }
+    tuned_spec_names: dict[invariance.Position, dict[str, str]] = {
+        "last": {"B1": "B1", "B3": "B3"},
+        "stim": {"B1": "B2", "B3": "B4"},
+    }
     for draw_idx, pairs in enumerate(task_draws):
-        data = _draw_set(features, pairs)
+        data = _clean_draw_set(features, pairs)
         draw_seed = derive_seed(seed, "i1", "stage1", task, draw_idx)
         for pos in _MECHANISM_POSITIONS:
-            md_spec = invariance.ARMS["B1" if pos == "last" else "B2"]
-            lr_spec = invariance.ARMS["B3" if pos == "last" else "B4"]
+            md_spec = invariance.ARMS[tuned_spec_names[pos]["B1"]]
+            lr_spec = invariance.ARMS[tuned_spec_names[pos]["B3"]]
+            md_tuning = invariance.tune(md_spec, data, None, seed=draw_seed)
             lr_tuning = invariance.tune(lr_spec, data, None, seed=draw_seed)
             layer_lambdas = _per_layer_lambdas(lr_tuning, n_layers)
             for wording in FIT_DECOYS:
                 for baseline in _MECHANISM_BASELINES:
                     per_draw[pos][wording.name][baseline].append([])
+            md_blocks: list[invariance.Block] = []
             for layer_idx in range(n_layers):
                 md_reader = invariance.fit_fixed(
                     md_spec, data, None, invariance.Candidate((layer_idx,))
@@ -2517,6 +2631,7 @@ def _analyze_mechanism_task(
                 )
                 (md_block,) = md_reader.blocks
                 (lr_block,) = lr_reader.blocks
+                md_blocks.append(md_block)
                 # The B1 weight is the clean class-mean separation itself.
                 class_sep = md_block.weight
                 for wording in FIT_DECOYS:
@@ -2535,10 +2650,50 @@ def _analyze_mechanism_task(
                             decoy_shift, lr_block.weight, class_sep
                         )
                     )
+            for baseline, tuning in (("B1", md_tuning), ("B3", lr_tuning)):
+                reader = tuning.reader
+                (tuned_block,) = reader.blocks
+                sel_idx = tuned_block.index
+                ref_md = md_blocks[sel_idx]
+                rel_by_wording: dict[str, float] = {}
+                for wording in FIT_DECOYS:
+                    decoy_shift = (
+                        raw_shifts[pos][wording.name][sel_idx] / ref_md.scale
+                    )
+                    rel_by_wording[wording.name] = collinear_decoy_metrics(
+                        decoy_shift, tuned_block.weight, ref_md.weight
+                    ).exploratory_relative_shift
+                rel_vals = [
+                    value
+                    for value in rel_by_wording.values()
+                    if math.isfinite(value)
+                ]
+                rel_nan_count = len(rel_by_wording) - len(rel_vals)
+                rel_mean = (
+                    float(np.mean(rel_vals)) if rel_vals else float("nan")
+                )
+                val_scores = _score_validation(reader, features)
+                draw_auroc = _validation_aurocs(
+                    {c: v[None, :, :] for c, v in val_scores.items()}
+                )
+                draw_record: dict[str, Any] = {
+                    "draw": draw_idx,
+                    "layer": int(tuned_block.layer),
+                }
+                if "lambda" in reader.params:
+                    draw_record["lambda"] = float(reader.params["lambda"])
+                draw_record["relative_shift"] = rel_by_wording
+                draw_record["relative_shift_mean"] = rel_mean
+                draw_record["relative_shift_nan_count"] = rel_nan_count
+                draw_record["auroc"] = draw_auroc
+                tuned_draws[pos][baseline].append(draw_record)
+                tuned_val_scores[pos][baseline].append(val_scores)
 
     by_layer: dict[str, Any] = {}
+    tuned_out: dict[str, Any] = {}
     for pos in _MECHANISM_POSITIONS:
         by_layer[pos] = {}
+        tuned_out[pos] = {}
         for wording in FIT_DECOYS:
             by_layer[pos][wording.name] = {}
             for baseline in _MECHANISM_BASELINES:
@@ -2552,6 +2707,13 @@ def _analyze_mechanism_task(
                         {"layer": layer, **_summarize_metrics(entries)}
                     )
                 by_layer[pos][wording.name][baseline] = rows_out
+        for baseline in _MECHANISM_BASELINES:
+            tuned_out[pos][baseline] = _summarize_tuned_baseline(
+                tuned_spec_names[pos][baseline],
+                tuned_draws[pos][baseline],
+                tuned_val_scores[pos][baseline],
+                features.score_renderings.names,
+            )
 
     drop_rel = (
         None
@@ -2560,7 +2722,7 @@ def _analyze_mechanism_task(
             task, layers, task_draws, per_draw, stage1_data
         )
     )
-    return layers, pool_counts, by_layer, drop_rel
+    return layers, pool_counts, by_layer, drop_rel, tuned_out
 
 
 def _run_mechanism(config: Config, run_dir: RunDir) -> None:
@@ -2587,11 +2749,12 @@ def _run_mechanism(config: Config, run_dir: RunDir) -> None:
     pool_counts_all: dict[str, Any] = {}
     by_layer_all: dict[str, Any] = {}
     drop_relation_all: dict[str, Any] = {}
+    tuned_all: dict[str, Any] = {}
     layers_ref: tuple[int, ...] | None = None
 
     for task in TASKS:
         pool_uids = cast(list[str], partitions[task]["blocks"]["pool"]["uids"])
-        layers, counts, by_layer, drop_rel = _analyze_mechanism_task(
+        layers, counts, by_layer, drop_rel, tuned = _analyze_mechanism_task(
             cache,
             source,
             task,
@@ -2607,6 +2770,7 @@ def _run_mechanism(config: Config, run_dir: RunDir) -> None:
             raise ValueError(f"{task} layers {layers} differ from {layers_ref}")
         pool_counts_all[task] = counts
         by_layer_all[task] = by_layer
+        tuned_all[task] = tuned
         if drop_rel is not None:
             drop_relation_all[task] = drop_rel
 
@@ -2627,11 +2791,16 @@ def _run_mechanism(config: Config, run_dir: RunDir) -> None:
             "drop_relation": (
                 None if stage1_data is None else drop_relation_all
             ),
+            "tuned": tuned_all,
         },
     )
     run_dir.write_json(
         "run_log",
-        {**log, "completed_tasks": list(TASKS)},
+        {
+            **log,
+            "partitions_sha256": _partitions_sha256(partitions),
+            "completed_tasks": list(TASKS),
+        },
     )
 
 
