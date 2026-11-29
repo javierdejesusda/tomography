@@ -195,12 +195,20 @@ def extract_readouts_memmap(
                     mmap[k, 5, first:end, :] = min_np
         mmap.flush()
     except Exception:
+        close_memmap(mmap)
         del mmap
         out_path.unlink(missing_ok=True)
         raise
     return cast(
         "np.memmap[tuple[int, int, int, int], np.dtype[np.float32]]", mmap
     )
+
+
+def close_memmap(arr: np.memmap[Any, Any]) -> None:
+    """Explicitly closes a NumPy memmap handle so Windows can unlink it."""
+    backing = getattr(arr, "_mmap", None)
+    if backing is not None:
+        backing.close()
 
 
 def standardize_blocks(
@@ -647,8 +655,10 @@ def fit_batched_logistic(
             torch.backends.cuda.matmul.allow_tf32 = prev_tf32
 
 
-def _make_batch_size(n_train: int, max_batch: int = 1024) -> int:
-    return min(n_train, min(max_batch, max(32, (n_train + 3) // 4)))
+def _make_batch_size(
+    n_train: int, max_batch: int = 1024, min_batch: int = 64
+) -> int:
+    return min(n_train, min(max_batch, max(min_batch, (n_train + 3) // 4)))
 
 
 def _init_linear(
@@ -701,12 +711,12 @@ def _train_mlp_one_pass(
     lr: float,
     seed: int,
     max_batch: int = 1024,
+    min_batch: int = 64,
 ) -> tuple[NDArray[np.float64], list[NDArray[np.float64]]]:
     """Trains `K * M` 2-layer MLPs simultaneously via fused `torch.bmm`."""
     k_layers, n_train, width = x_tr.shape
     n_models = int(alpha_mat.shape[1])
     dev = x_tr.device
-    use_bf16 = dev.type == "cuda"
     gen = torch.Generator(device=dev)
     gen.manual_seed(seed)
 
@@ -728,17 +738,14 @@ def _train_mlp_one_pass(
     params = (w1, b1, w2, b2)
     m_axes = (2, 1, 1, 1)
     opt = torch.optim.Adam(params, lr=lr, fused=(dev.type == "cuda"))
-    batch_size = _make_batch_size(n_train, max_batch=max_batch)
+    batch_size = _make_batch_size(
+        n_train, max_batch=max_batch, min_batch=min_batch
+    )
     n_steps = max(1, epochs * ((n_train + batch_size - 1) // batch_size))
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=n_steps)
     # Explicit sample-size-invariant L2: (alpha / (2 * n_train)) * sum(W^2).
     l2_scale = alpha_mat / (2.0 * n_train)
     y_exp = y_tr.view(1, 1, n_train, 1)
-    amp_ctx = (
-        torch.amp.autocast("cuda", dtype=torch.bfloat16)
-        if use_bf16
-        else contextlib.nullcontext()
-    )
 
     for _ in range(epochs):
         if batch_size >= n_train:
@@ -757,22 +764,20 @@ def _train_mlp_one_pass(
                 xb = x_tr[:, idx, :]
                 yb = y_exp[:, :, idx, :].expand(k_layers, n_models, -1, 1)
             b_len = xb.shape[1]
-            with amp_ctx:
-                h_lin = (
-                    torch.bmm(xb, w1.view(k_layers, width, n_models * hidden))
-                    .view(k_layers, b_len, n_models, hidden)
-                    .transpose(1, 2)
-                )
-                h = fn.relu(h_lin + b1)
-                if dropout > 0.0:
-                    keep = (
-                        torch.rand(h.shape, generator=gen, device=dev)
-                        >= dropout
-                    ).to(h.dtype)
-                    h = h * keep / (1.0 - dropout)
-                logits = torch.matmul(h, w2) + b2
+            h_lin = (
+                torch.bmm(xb, w1.view(k_layers, width, n_models * hidden))
+                .view(k_layers, b_len, n_models, hidden)
+                .transpose(1, 2)
+            )
+            h = fn.relu(h_lin + b1)
+            if dropout > 0.0:
+                keep = (
+                    torch.rand(h.shape, generator=gen, device=dev) >= dropout
+                ).to(h.dtype)
+                h = h * keep / (1.0 - dropout)
+            logits = torch.matmul(h, w2) + b2
             bce = fn.binary_cross_entropy_with_logits(
-                logits.float(), yb, reduction="none"
+                logits, yb, reduction="none"
             ).mean(dim=(2, 3))
             l2 = l2_scale * (
                 (w1 * w1).sum(dim=(1, 3)) + (w2 * w2).sum(dim=(2, 3))
@@ -814,6 +819,7 @@ def _train_gated_mlp_one_pass(
     lr: float,
     seed: int,
     max_batch: int = 1024,
+    min_batch: int = 64,
 ) -> tuple[NDArray[np.float64], list[NDArray[np.float64]]]:
     """Trains `K * M` multiplicative readout-gated MLPs via fused `bmm`."""
     k_layers, n_train, width = x_tr.shape
@@ -825,7 +831,6 @@ def _train_gated_mlp_one_pass(
     fused_dim = n_readouts * bottleneck
     n_models = int(alpha_mat.shape[1])
     dev = x_tr.device
-    use_bf16 = dev.type == "cuda"
     gen = torch.Generator(device=dev)
     gen.manual_seed(seed)
 
@@ -860,7 +865,9 @@ def _train_gated_mlp_one_pass(
     params = (w_proj, b_proj, w_gate, b_gate, w_out, b_out)
     m_axes = (3, 1, 1, 1, 1, 1)
     opt = torch.optim.Adam(params, lr=lr, fused=(dev.type == "cuda"))
-    batch_size = _make_batch_size(n_train, max_batch=max_batch)
+    batch_size = _make_batch_size(
+        n_train, max_batch=max_batch, min_batch=min_batch
+    )
     n_steps = max(1, epochs * ((n_train + batch_size - 1) // batch_size))
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=n_steps)
     l2_scale = alpha_mat / (2.0 * n_train)
@@ -871,11 +878,6 @@ def _train_gated_mlp_one_pass(
         .contiguous()
     )
     y_exp = y_tr.view(1, 1, n_train, 1)
-    amp_ctx = (
-        torch.amp.autocast("cuda", dtype=torch.bfloat16)
-        if use_bf16
-        else contextlib.nullcontext()
-    )
 
     def forward(x_batch_km: torch.Tensor, *, train_mode: bool) -> torch.Tensor:
         b_len = x_batch_km.shape[2]
@@ -917,10 +919,9 @@ def _train_gated_mlp_one_pass(
             else:
                 xb = x_km[:, :, idx, :]
                 yb = y_exp[:, :, idx, :].expand(k_layers, n_models, -1, 1)
-            with amp_ctx:
-                logits = forward(xb, train_mode=True)
+            logits = forward(xb, train_mode=True)
             bce = fn.binary_cross_entropy_with_logits(
-                logits.float(), yb, reduction="none"
+                logits, yb, reduction="none"
             ).mean(dim=(2, 3))
             w_sq = (
                 (w_proj * w_proj).sum(dim=(1, 2, 4))
@@ -1261,6 +1262,7 @@ def fit_batched_stack_mlp(
             lr=lr,
             seed=seed,
             max_batch=1024,
+            min_batch=32,
         )
     tr_3d = tr_all[0].reshape(n_alphas, n_repeats, -1)
     ev_3ds = [ev[0].reshape(n_alphas, n_repeats, -1) for ev in ev_alls]
