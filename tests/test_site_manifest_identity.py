@@ -28,6 +28,8 @@ M3_STAGE_2 = "stimulus,final,upper"
 SELECTIONS: dict[str, dict[str, str]] = {
     "P1 (all tasks, pca_diff)": {"method": "pca_diff"},
     "P9d concept": {"template": "concept"},
+    "I1 stage 0": {"stage": "0"},
+    "I1 mechanism": {"stage": "mechanism"},
     "R8 CommonsenseQA": {"task": "csqa"},
     "R8 ARC-Easy": {"task": "arc_easy"},
     "R8 ARC-Challenge": {"task": "arc_challenge"},

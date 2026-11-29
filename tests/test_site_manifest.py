@@ -84,6 +84,17 @@ def test_p9d_is_selected_by_template(tmp_path: Path) -> None:
     assert found.run("p9d", "qwen3-1.7b", template="concept") == con
 
 
+def test_i1_is_selected_by_stage(tmp_path: Path) -> None:
+    cache = _run(tmp_path, "i1", "qwen3-0.6b-base", "s0", stage=0)
+    tour = _run(tmp_path, "i1", "qwen3-0.6b-base", "s1", stage=1)
+    mech = _run(tmp_path, "i1", "qwen3-0.6b-base", "me", stage="mechanism")
+    found = manifest_module.Manifest(tmp_path)
+    assert found.run("i1", "qwen3-0.6b-base") == tour
+    assert found.run("i1", "qwen3-0.6b-base", stage="0") == cache
+    assert found.run("i1", "qwen3-0.6b-base", stage="mechanism") == mech
+    assert found.run("i1", "qwen3-0.6b-base", stage="2") is None
+
+
 def test_m2_skips_the_shuffled_only_runs(tmp_path: Path) -> None:
     full = _run(tmp_path, "m2", "qwen3-0.6b", "f1")
     _run(tmp_path, "m2", "qwen3-0.6b", "s1", reader_series=False)

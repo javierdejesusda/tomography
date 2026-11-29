@@ -16,6 +16,7 @@ LATEST = frozenset({"c2", "c4", "c5", "m1", "p7"})
 P1_DEFAULT_METHOD = "logistic"
 P9D_DEFAULT_TEMPLATE = "fewshot"
 R8_DEFAULT_TASK = "obqa"
+I1_DEFAULT_STAGE = "1"
 M3_DEFAULT_CELL_SETS = "prompt"
 M3_DEFAULT_LOGISTIC_C = "0.01,0.1,1,10"
 M3_DEFAULT_CELL_HEAD = "linear"
@@ -161,18 +162,20 @@ class Manifest:
         selected cell sets (`prompt` by default) and then the run of the
         selected task alone or, with no task selected, those with the most
         tasks; the latest run (by start time) is taken for the experiments in
-        `LATEST`; any other cell must hold one run. The `m3` rule first keeps
-        the runs of the selected `logistic_c` grid (the default grid unless
-        another is selected), so a run of a wider grid never stands in for
-        the default one, and of the selected `cell_head` (`linear` unless
-        another is selected; a run with no such field is linear). It keeps
-        the runs of the selected `poolings` or, with none selected, skips
-        the runs whose poolings include `flat`.
+        `LATEST`; `i1` keeps the run of the selected stage (`1` by default,
+        the stage 1 tournament); any other cell must hold one run. The `m3`
+        rule first keeps the runs of the selected `logistic_c` grid (the
+        default grid unless another is selected), so a run of a wider grid
+        never stands in for the default one, and of the selected `cell_head`
+        (`linear` unless another is selected; a run with no such field is
+        linear). It keeps the runs of the selected `poolings` or, with none
+        selected, skips the runs whose poolings include `flat`.
 
         Args:
             exp: Experiment id.
             model: Checkpoint key.
-            **select: `method` for `p1`, `template` for `p9d`, `task` for
+            **select: `method` for `p1`, `template` for `p9d`, `stage` for
+                `i1` (`0`, `1` or `mechanism`), `task` for
                 `r8`, and `cell_sets` (comma separated, in config order),
                 `logistic_c` (comma separated numbers, in config order),
                 `cell_head`, `poolings` (comma separated, in config order)
@@ -195,6 +198,9 @@ class Manifest:
             runs = [r for r in runs if r.config.get("template") == template]
         elif exp == "m2":
             runs = [r for r in runs if r.config.get("reader_series", True)]
+        elif exp == "i1":
+            stage = select.get("stage", I1_DEFAULT_STAGE)
+            runs = [r for r in runs if str(r.config.get("stage")) == stage]
         elif exp == "r8":
             runs = _only_task(runs, select.get("task", R8_DEFAULT_TASK))
         elif exp == "m3":
