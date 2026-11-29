@@ -76,9 +76,10 @@ def extract_readouts_memmap(
 ) -> np.memmap[tuple[int, int, int, int], np.dtype[np.float32]]:
     """Extracts all six atomic readouts in one forward pass into a memmap.
 
-    Reduces `last`, `penult`, `stim_last`, `mean`, `max` and `min` on device
-    per batch inside `torch.inference_mode()` and writes a layer-major float32
-    memmap of shape `(len(layers), 6, len(texts), d_model)`.
+    Extracts `last`, `penult` and `stim_last` on device per batch and pools
+    `mean`, `max` and `min` deterministically via CPU `reduceat` (matching
+    `m2._reduce` bit-for-bit) into a layer-major float32 memmap of shape
+    `(len(layers), 6, len(texts), d_model)`.
 
     Args:
         loaded: The wrapped model (loaded in float32).
@@ -152,7 +153,9 @@ def extract_readouts_memmap(
             stim_last_t = torch.tensor(stim_last_cols, device=device)
             s_rows = torch.tensor(span_rows, device=device)
             s_cols = torch.tensor(span_cols, device=device)
-            counts = torch.bincount(s_rows, minlength=b_size).to(torch.float32)
+            counts_int = np.bincount(span_rows, minlength=b_size)
+            starts_np = np.cumsum(counts_int) - counts_int
+            counts_f32 = counts_int.astype(np.float32)[:, None]
 
             with (
                 torch.inference_mode(),
@@ -165,43 +168,31 @@ def extract_readouts_memmap(
                 )
                 for k, layer in enumerate(layer_tuple):
                     hidden = captured[layer].float()
-                    last_vec = hidden[row_idx, last_t]
-                    penult_vec = hidden[row_idx, penult_t]
-                    stim_last_vec = hidden[row_idx, stim_last_t]
-                    gathered = hidden[s_rows, s_cols]
-                    d_dim = gathered.shape[-1]
-                    scatter_idx = s_rows.view(-1, 1).expand(-1, d_dim)
-
-                    mean_buf = torch.zeros(
-                        b_size, d_dim, device=device, dtype=torch.float32
+                    point = (
+                        torch.stack(
+                            (
+                                hidden[row_idx, last_t],
+                                hidden[row_idx, penult_t],
+                                hidden[row_idx, stim_last_t],
+                            ),
+                            dim=0,
+                        )
+                        .cpu()
+                        .numpy()
                     )
-                    mean_buf.index_add_(0, s_rows, gathered)
-                    mean_vec = mean_buf / counts.view(-1, 1)
-
-                    max_buf = torch.zeros(
-                        b_size, d_dim, device=device, dtype=torch.float32
+                    # Deterministic CPU reduceat matches m2._reduce bit-for-bit
+                    # and avoids non-deterministic CUDA index_add_ summation.
+                    gathered_np = hidden[s_rows, s_cols].cpu().numpy()
+                    mean_np = (
+                        np.add.reduceat(gathered_np, starts_np, axis=0)
+                        / counts_f32
                     )
-                    max_vec = max_buf.scatter_reduce_(
-                        0, scatter_idx, gathered, "amax", include_self=False
-                    )
-                    min_buf = torch.zeros(
-                        b_size, d_dim, device=device, dtype=torch.float32
-                    )
-                    min_vec = min_buf.scatter_reduce_(
-                        0, scatter_idx, gathered, "amin", include_self=False
-                    )
-                    stacked = torch.stack(
-                        (
-                            last_vec,
-                            penult_vec,
-                            stim_last_vec,
-                            mean_vec,
-                            max_vec,
-                            min_vec,
-                        ),
-                        dim=0,
-                    )
-                    mmap[k, :, first:end, :] = stacked.cpu().numpy()
+                    max_np = np.maximum.reduceat(gathered_np, starts_np, axis=0)
+                    min_np = np.minimum.reduceat(gathered_np, starts_np, axis=0)
+                    mmap[k, 0:3, first:end, :] = point
+                    mmap[k, 3, first:end, :] = mean_np
+                    mmap[k, 4, first:end, :] = max_np
+                    mmap[k, 5, first:end, :] = min_np
         mmap.flush()
     except Exception:
         del mmap
