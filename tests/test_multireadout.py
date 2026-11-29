@@ -453,3 +453,17 @@ def test_extract_readouts_memmap_matches_m2_reduce_bit_for_bit(
         )
     finally:
         del mmap
+
+
+def test_standardize_blocks_device_arg_matches_cpu() -> None:
+    rng = np.random.default_rng(13)
+    tr = rng.standard_normal((3, 64, 16)).astype(np.float32) * 3.0 + 1.5
+    ev = rng.standard_normal((3, 20, 16)).astype(np.float32) * 3.0 + 1.5
+    tr_c, [ev_c] = mr.standardize_blocks(
+        tr, [ev], block_widths=(8, 8), device="cpu"
+    )
+    tr_a, [ev_a] = mr.standardize_blocks(
+        tr, [ev], block_widths=(8, 8), device="auto"
+    )
+    np.testing.assert_allclose(tr_a, tr_c, atol=1e-5, rtol=1e-5)
+    np.testing.assert_allclose(ev_a, ev_c, atol=1e-5, rtol=1e-5)
