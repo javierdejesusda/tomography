@@ -323,3 +323,14 @@ Deviations: none at the time of writing. Entries in date order:
   five new checkpoints.
 - 2026-11-29 (step 2 preregistration freeze): this document committed to `main` as
   `cf3d1aad73c7740871d2c1f2e2c4b17c3940948e` (`S_prereg`), with zero forward passes on any of the five new checkpoints.
+- 2026-11-29 (step 3 consistency gate passed): extended mechanism run `i1/qwen3-0.6b-base/3e764bdcf866` ran at
+  `S_frozen` (`1fd6681b25908c1d4a1e77f13841a2eb7a72bec1`, `git_dirty=false`, Windows 11 CPU, `2,623 s`) on cache
+  `c70374f8f7da` with `stage1_run` `d728bffc7bb3`. All 9.1 fields (`layers`, `positions`, `wordings`, `baselines`,
+  `choices`, `pool_counts`, `by_layer`, `drop_relation`) match `d4bca85c7851` bit-identically (0 diffs). Per-draw
+  `layer` and `lambda` match `d728bffc7bb3` 80/80 exactly (`last`/B3 vs A1 and `stim`/B4 vs A2). Task-level AUROCs vs
+  Linux `d728bffc7bb3` show only discrete 1 to 2 pair cross-OS BLAS/L-BFGS solver flips: 7 of 28 conditions on
+  `last`/B3 (`truth S-D1/random` -2.5e-6; `truth_negations S-T1` -2.5e-6 and `S-T2`, `S-D1/random`, `S-D1/against`,
+  `S-D2/random`, `S-D2/against` +2.5e-6 each; max 2.5e-6 = 1 pair of 400,000) and 2 of 28 on `stim`/B4
+  (`truth_negations S-T2` -5.0e-6 = 2 pairs, `S-D1/against` -2.5e-6 = 1 pair; max 5.0e-6). Clean-only vs
+  full-rendering weights match to 0.0 on Windows (`truth S-D1/random` min score gap 6.6e-7). Zero forward passes on
+  any of the five new checkpoints had run at the time of logging.
