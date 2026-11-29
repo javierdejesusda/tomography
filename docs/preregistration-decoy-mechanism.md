@@ -321,3 +321,5 @@ Deviations: none at the time of writing. Entries in date order:
 - 2026-11-29 (step 1 code freeze): PR #273 (`feat/decoy-checkpoints` at `dcc37a0cbc3bb7e11d16e6286fdd59ea3a688e9c`)
   merged to `main` as `f36b92439f938fec2f1e93a9c9ec04c93bd4df7e` (`S_code`), with zero forward passes on any of the
   five new checkpoints.
+- 2026-11-29 (step 2 preregistration freeze): this document committed to `main` as
+  `cf3d1aad73c7740871d2c1f2e2c4b17c3940948e` (`S_prereg`), with zero forward passes on any of the five new checkpoints.
