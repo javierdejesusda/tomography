@@ -269,7 +269,7 @@ def _six_checkpoint_runs(
 def test_summary_known_rho_thresholds_contrasts_and_cli(
     tmp_path: Path,
 ) -> None:
-    runs = _six_checkpoint_runs(tmp_path / "runs", seed=17)
+    runs = _six_checkpoint_runs(tmp_path / "runs", seed=0)
     paths = [str(runs[m].path) for m in i1.STAGE0_MODELS]
     out = tmp_path / "out"
     exit_code = main(
@@ -279,7 +279,7 @@ def test_summary_known_rho_thresholds_contrasts_and_cli(
             "--out",
             str(out),
             "--seed",
-            "17",
+            "0",
             "--set",
             "stage=summary",
             "--set",
@@ -289,7 +289,7 @@ def test_summary_known_rho_thresholds_contrasts_and_cli(
     assert exit_code == 0
 
     cfg = i1.Config.from_dict(
-        {"stage": "summary", "mechanism_runs": paths, "seed": 17}
+        {"stage": "summary", "mechanism_runs": paths, "seed": 0}
     )
     summary_dir = RunDir.open(RunDir.path_for(cfg, out_root=out))
     assert summary_dir.meta["finished_at"] is not None

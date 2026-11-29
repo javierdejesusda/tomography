@@ -1556,6 +1556,7 @@ CHECKPOINT_PAIRS: tuple[tuple[str, str, str], ...] = (
     ("4b", "qwen3-4b-base", "qwen3-4b"),
 )
 SUMMARY_PERMUTATIONS = 10_000
+SUMMARY_PERMUTATION_SEED = 17
 SUMMARY_THRESHOLDS: tuple[float, ...] = (0.5, 1.0)
 _SUMMARY_TOL = 1e-12
 MIN_RELATIVE_DEPTH = 0.4
@@ -3111,7 +3112,7 @@ def _checkpoint_contrasts(
 def summarize_mechanism_runs(
     run_paths: Sequence[str | Path],
     *,
-    permutation_seed: int = 0,
+    permutation_seed: int = SUMMARY_PERMUTATION_SEED,
     expected_seed: int | None = None,
     n_permutations: int = SUMMARY_PERMUTATIONS,
     check_git_sha: bool = True,
@@ -3128,7 +3129,8 @@ def summarize_mechanism_runs(
     Args:
         run_paths: Mechanism run directories (the five confirmatory Qwen3
             checkpoints, optionally together with `qwen3-0.6b-base`).
-        permutation_seed: Fixed seed for the permutation test RNG.
+        permutation_seed: Seed of the permutation test RNG, fixed at 17 by the
+            preregistration and independent of the run seed.
         expected_seed: Optional expected `seed` that every run must match.
         n_permutations: Number of permutations for the one-sided test.
         check_git_sha: Whether to require every run to share the same
@@ -3334,7 +3336,7 @@ def _run_summary(config: Config, run_dir: RunDir) -> None:
             )
     summary = summarize_mechanism_runs(
         config.mechanism_runs,
-        permutation_seed=config.seed,
+        permutation_seed=SUMMARY_PERMUTATION_SEED,
         expected_seed=config.seed,
     )
     run_dir.write_json(
