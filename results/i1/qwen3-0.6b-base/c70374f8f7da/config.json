@@ -1,0 +1,10 @@
+{
+  "experiment": "i1",
+  "model": "qwen3-0.6b-base",
+  "seed": 0,
+  "batch_size": 8,
+  "stage": 0,
+  "input_run": "",
+  "go": "2026-11-28 user go: Stage 0, then stage 1 (after CI green and merge of PR #271)",
+  "workers": 1
+}
