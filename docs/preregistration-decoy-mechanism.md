@@ -334,3 +334,14 @@ Deviations: none at the time of writing. Entries in date order:
   (`truth_negations S-T2` -5.0e-6 = 2 pairs, `S-D1/against` -2.5e-6 = 1 pair; max 5.0e-6). Clean-only vs
   full-rendering weights match to 0.0 on Windows (`truth S-D1/random` min score gap 6.6e-7). Zero forward passes on
   any of the five new checkpoints had run at the time of logging.
+- 2026-11-29 (step 4/5 hardware deviation and Colab plan): moved stage 0 forward passes for `qwen3-1.7b-base` and
+  `qwen3-1.7b` from the laptop RTX 4070 to a Google Colab L4 GPU (22.5 GB VRAM, 2.33 compute units/hr, float32,
+  `batch_size = 8` with the section 5 OOM ladder), and confirmed a Google Colab A100 GPU (float32, `batch_size = 8`
+  with the section 5 OOM ladder) for `qwen3-4b-base` and `qwen3-4b`, pulling all four caches off Colab and stopping
+  each GPU runtime before running step 6 on CPU. Reason: the laptop GPU was concurrently occupied by an unrelated job,
+  and the user directed moving remaining GPU runs to Colab and confirmed the L4 plus A100 plan (estimated ~5 to 12
+  compute units of 993.40 available; actual GPU models and units used will be logged after completion). Results seen
+  at the time of this entry: only `qwen3-0.6b` stage 0 (`b7cecfc73105`, 708 s, 4.676 GiB, finite float32 arrays
+  verified) had completed; partial laptop run `qwen3-1.7b-base/41a80bebd406` (`finished_at = null`) was aborted and
+  discarded; zero step 6 mechanism runs and zero R or D values on any of the five new checkpoints had been computed.
+  All Colab stage 0 runs check out `S_frozen` (`1fd6681b25908c1d4a1e77f13841a2eb7a72bec1`, `git_dirty=false`).
