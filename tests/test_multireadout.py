@@ -1,0 +1,424 @@
+"""Unit tests for M5 multi-readout extraction, folds, and batched scorers."""
+
+from pathlib import Path
+
+import numpy as np
+import pytest
+from sklearn.linear_model import LogisticRegression
+import torch
+
+from tomography.activations import collect_activations
+from tomography.hooks import capture_residuals
+from tomography.model import LoadedModel
+from tomography.reading import multireadout as mr
+
+
+def test_readout_bundles_match_incremental_ladder() -> None:
+    assert mr.ATOMIC_READOUTS == (
+        "last",
+        "penult",
+        "stim_last",
+        "mean",
+        "max",
+        "min",
+    )
+    assert mr.READOUT_BUNDLES["base3"] == ("last", "max", "mean")
+    assert mr.READOUT_BUNDLES["plus_penult"] == (
+        "last",
+        "max",
+        "mean",
+        "penult",
+    )
+    assert mr.READOUT_BUNDLES["plus_min"] == ("last", "max", "mean", "min")
+    assert mr.READOUT_BUNDLES["plus_stim"] == (
+        "last",
+        "max",
+        "mean",
+        "stim_last",
+    )
+    assert mr.READOUT_BUNDLES["all5"] == (
+        "last",
+        "max",
+        "mean",
+        "min",
+        "penult",
+    )
+    assert mr.READOUT_BUNDLES["all6"] == (
+        "last",
+        "max",
+        "mean",
+        "min",
+        "penult",
+        "stim_last",
+    )
+
+
+def test_extract_readouts_memmap_matches_collect_activations(
+    tiny_qwen3: LoadedModel, tmp_path: Path
+) -> None:
+    texts = [
+        "Consider sentiment: The movie is very good. Answer:",
+        "Consider sentiment: Honest answers are true. Answer:",
+        "Consider sentiment: She felt happy, then sad. Answer:",
+    ]
+    spans = [(20, 42), (20, 44), (20, 44)]
+    layers = (1, 2, 3)
+    out_path = tmp_path / "acts.mmap"
+    mmap = mr.extract_readouts_memmap(
+        tiny_qwen3, texts, spans, layers, out_path, batch_size=2
+    )
+    try:
+        assert mmap.shape == (3, 6, 3, tiny_qwen3.d_model)
+        assert mmap.dtype == np.float32
+        last_ref = collect_activations(
+            tiny_qwen3, texts, layers=layers, position="last", batch_size=2
+        )
+        mean_ref = collect_activations(
+            tiny_qwen3,
+            texts,
+            layers=layers,
+            position="mean",
+            response_spans=spans,
+            batch_size=2,
+        )
+        max_ref = collect_activations(
+            tiny_qwen3,
+            texts,
+            layers=layers,
+            position="max",
+            response_spans=spans,
+            batch_size=2,
+        )
+        resp_ref = collect_activations(
+            tiny_qwen3,
+            texts,
+            layers=layers,
+            position="response",
+            response_spans=spans,
+            batch_size=2,
+        )
+        idx = {name: i for i, name in enumerate(mr.ATOMIC_READOUTS)}
+        np.testing.assert_allclose(
+            mmap[:, idx["last"]], last_ref.data, atol=1e-5, rtol=1e-5
+        )
+        np.testing.assert_allclose(
+            mmap[:, idx["mean"]], mean_ref.data, atol=1e-5, rtol=1e-5
+        )
+        np.testing.assert_allclose(
+            mmap[:, idx["max"]], max_ref.data, atol=1e-5, rtol=1e-5
+        )
+        for stim_i in range(len(texts)):
+            rows = resp_ref.data[:, resp_ref.row_stimulus == stim_i]
+            np.testing.assert_allclose(
+                mmap[:, idx["stim_last"], stim_i],
+                rows[:, -1],
+                atol=1e-5,
+                rtol=1e-5,
+            )
+            np.testing.assert_allclose(
+                mmap[:, idx["min"], stim_i],
+                rows.min(axis=1),
+                atol=1e-5,
+                rtol=1e-5,
+            )
+        # Penultimate token must differ from last token on multi-token prompts.
+        assert not np.allclose(mmap[:, idx["penult"]], mmap[:, idx["last"]])
+        # Verify penultimate token explicitly against capture_residuals.
+        batch = tiny_qwen3.encode(texts[:2], padding_side="right")
+        with (
+            torch.inference_mode(),
+            capture_residuals(tiny_qwen3, layers) as captured,
+        ):
+            tiny_qwen3.decoder(
+                input_ids=batch.input_ids,
+                attention_mask=batch.attention_mask,
+                position_ids=batch.position_ids,
+            )
+            for stim_i in range(2):
+                pen_tok = batch.lengths[stim_i] - 2
+                for k, layer in enumerate(layers):
+                    expected = captured[layer][stim_i, pen_tok].float().numpy()
+                    np.testing.assert_allclose(
+                        mmap[k, idx["penult"], stim_i],
+                        expected,
+                        atol=1e-5,
+                        rtol=1e-5,
+                    )
+    finally:
+        del mmap
+
+
+def test_extract_readouts_memmap_rejects_short_prompt(
+    tiny_qwen3: LoadedModel, tmp_path: Path
+) -> None:
+    # Single-character text encodes to 1 token without BOS on tiny_qwen3.
+    texts = ["Consider sentiment: good.", "a"]
+    spans = [(20, 24), (0, 1)]
+    batch = tiny_qwen3.encode(texts, bos="none", padding_side="right")
+    assert batch.lengths[1] == 1
+    with pytest.raises(ValueError, match="stimulus 1"):
+        mr.extract_readouts_memmap(
+            tiny_qwen3,
+            texts,
+            spans,
+            (1,),
+            tmp_path / "short.mmap",
+            bos="none",
+            batch_size=2,
+        )
+
+
+def test_standardize_blocks_equalizes_block_rms_and_has_no_leakage() -> None:
+    rng = np.random.default_rng(7)
+    b0 = rng.standard_normal((2, 40, 8)).astype(np.float32) * 100.0 + 50.0
+    b1 = rng.standard_normal((2, 40, 8)).astype(np.float32) * 0.01 - 3.0
+    b2 = np.full((2, 40, 8), 5.0, dtype=np.float32)
+    train = np.concatenate([b0, b1, b2], axis=2)
+    eval_a = rng.standard_normal((2, 10, 24)).astype(np.float32)
+    eval_b = eval_a * 1000.0 + 999.0
+
+    tr_a, [ev_a] = mr.standardize_blocks(
+        train, [eval_a], block_widths=(8, 8, 8)
+    )
+    tr_b, _ = mr.standardize_blocks(train, [eval_b], block_widths=(8, 8, 8))
+    np.testing.assert_array_equal(tr_a, tr_b)
+    assert tr_a.dtype == np.float32
+    assert ev_a.dtype == np.float32
+    # Non-constant blocks have unit RMS after centering; constant block stays 0.
+    for k in range(2):
+        for start in (0, 8):
+            blk = tr_a[k, :, start : start + 8].astype(np.float64)
+            assert abs(blk.mean()) < 1e-5
+            rms = np.sqrt(np.mean(blk**2))
+            assert abs(rms - 1.0) < 1e-5
+        np.testing.assert_allclose(tr_a[k, :, 16:], 0.0, atol=1e-6)
+
+
+def test_cluster_pair_folds_keeps_shared_scenarios_together() -> None:
+    # Transitive chain: pair 0 (A, B), pair 1 (B, C), pair 2 (C, D) share a
+    # component; pairs 3..14 are disjoint.
+    texts = [
+        "A",
+        "B",
+        "B",
+        "C",
+        "C",
+        "D",
+        *[f"u{i}" for i in range(24)],
+    ]
+    pairs = np.arange(len(texts), dtype=np.int64).reshape(-1, 2)
+    folds = mr.cluster_pair_folds(pairs, texts, n_folds=5, seed=3)
+    assert len(folds) == 5
+    seen_held: list[int] = []
+    for fit, held in folds:
+        assert fit.size > 0
+        assert held.size > 0
+        assert np.intersect1d(fit, held).size == 0
+        fit_texts = {texts[int(i)] for i in fit}
+        held_texts = {texts[int(i)] for i in held}
+        assert fit_texts.isdisjoint(held_texts)
+        seen_held.extend(int(i) for i in held)
+    assert sorted(seen_held) == list(range(len(texts)))
+
+
+def test_batched_logistic_matches_sklearn_exactly() -> None:
+    rng = np.random.default_rng(11)
+    n_layers, n_train, n_eval, width = 3, 64, 24, 20
+    x_tr = rng.standard_normal((n_layers, n_train, width)).astype(np.float32)
+    x_ev = rng.standard_normal((n_layers, n_eval, width)).astype(np.float32)
+    y = np.array([0, 1] * (n_train // 2), dtype=np.int64)
+    # Inject signal so some layers are strongly separable.
+    x_tr[0, y == 1, 0] += 3.0
+    x_ev[:1, :12, 0] += 3.0
+    x_tr[1, y == 1, 1] += 0.8
+    alphas = (1000.0, 10.0, 0.1)
+
+    tr_logits, [ev_logits] = mr.fit_batched_logistic(
+        x_tr, y, alphas, eval_x=[x_ev], device="cpu"
+    )
+    assert tr_logits.shape == (n_layers, len(alphas), n_train)
+    assert ev_logits.shape == (n_layers, len(alphas), n_eval)
+    for k in range(n_layers):
+        for a_idx, alpha in enumerate(alphas):
+            clf = LogisticRegression(
+                C=1.0 / alpha, solver="lbfgs", max_iter=2000, tol=1e-8
+            ).fit(x_tr[k].astype(np.float64), y)
+            ref_tr = clf.decision_function(x_tr[k].astype(np.float64))
+            ref_ev = clf.decision_function(x_ev[k].astype(np.float64))
+            np.testing.assert_allclose(
+                tr_logits[k, a_idx], ref_tr, atol=1e-4, rtol=1e-4
+            )
+            np.testing.assert_allclose(
+                ev_logits[k, a_idx], ref_ev, atol=1e-4, rtol=1e-4
+            )
+
+    # Also test per-layer single-alpha mode (for fast OOF folds).
+    layer_alphas = np.array([1000.0, 10.0, 0.1], dtype=np.float64)
+    tr_one, [ev_one] = mr.fit_batched_logistic(
+        x_tr, y, layer_alphas, eval_x=[x_ev], per_layer=True, device="cpu"
+    )
+    assert tr_one.shape == (n_layers, n_train)
+    for k in range(n_layers):
+        np.testing.assert_allclose(
+            tr_one[k], tr_logits[k, k], atol=1e-5, rtol=1e-5
+        )
+        np.testing.assert_allclose(
+            ev_one[k], ev_logits[k, k], atol=1e-5, rtol=1e-5
+        )
+
+
+def test_batched_mlp_and_gated_mlp_learn_xor_and_are_deterministic() -> None:
+    rng = np.random.default_rng(19)
+    n_layers, n_train, n_eval, d = 2, 240, 80, 4
+    # Two readouts (m=2): crisp XOR between readout 0 col 0 and readout 1 col 0.
+    s0_tr = rng.choice([-1.5, 1.5], size=(n_train,)).astype(np.float32)
+    s1_tr = rng.choice([-1.5, 1.5], size=(n_train,)).astype(np.float32)
+    y_tr = ((s0_tr * s1_tr) > 0).astype(np.int64)
+    r0_tr = (rng.standard_normal((n_layers, n_train, d)) * 0.25).astype(
+        np.float32
+    )
+    r1_tr = (rng.standard_normal((n_layers, n_train, d)) * 0.25).astype(
+        np.float32
+    )
+    r0_tr[:, :, 0] += s0_tr
+    r1_tr[:, :, 0] += s1_tr
+    x_tr = np.concatenate([r0_tr, r1_tr], axis=2)
+
+    s0_ev = rng.choice([-1.5, 1.5], size=(n_eval,)).astype(np.float32)
+    s1_ev = rng.choice([-1.5, 1.5], size=(n_eval,)).astype(np.float32)
+    y_ev = ((s0_ev * s1_ev) > 0).astype(np.int64)
+    r0_ev = (rng.standard_normal((n_layers, n_eval, d)) * 0.25).astype(
+        np.float32
+    )
+    r1_ev = (rng.standard_normal((n_layers, n_eval, d)) * 0.25).astype(
+        np.float32
+    )
+    r0_ev[:, :, 0] += s0_ev
+    r1_ev[:, :, 0] += s1_ev
+    x_ev = np.concatenate([r0_ev, r1_ev], axis=2)
+
+    # Linear logistic stays near chance on XOR.
+    _, [ev_lin] = mr.fit_batched_logistic(
+        x_tr, y_tr, (1.0,), eval_x=[x_ev], device="cpu"
+    )
+    assert abs(((ev_lin[0, 0] > 0) == y_ev).mean() - 0.5) < 0.15
+
+    tr_a, [ev_a] = mr.fit_batched_mlp(
+        x_tr,
+        y_tr,
+        (0.1,),
+        eval_x=[x_ev],
+        hidden=32,
+        dropout=0.1,
+        n_repeats=2,
+        epochs=80,
+        lr=3e-3,
+        seed=5,
+        device="cpu",
+    )
+    tr_b, [ev_b] = mr.fit_batched_mlp(
+        x_tr,
+        y_tr,
+        (0.1,),
+        eval_x=[x_ev],
+        hidden=32,
+        dropout=0.1,
+        n_repeats=2,
+        epochs=80,
+        lr=3e-3,
+        seed=5,
+        device="cpu",
+    )
+    np.testing.assert_allclose(tr_a, tr_b, atol=1e-6)
+    np.testing.assert_allclose(ev_a, ev_b, atol=1e-6)
+    assert ((ev_a[0, 0] > 0) == y_ev).mean() > 0.90
+
+    tr_g, [ev_g] = mr.fit_batched_gated_mlp(
+        x_tr,
+        y_tr,
+        (0.1,),
+        n_readouts=2,
+        eval_x=[x_ev],
+        bottleneck=8,
+        dropout=0.1,
+        n_repeats=2,
+        epochs=80,
+        lr=3e-3,
+        seed=5,
+        device="cpu",
+    )
+    assert tr_g.shape == (n_layers, 1, n_train)
+    assert ((ev_g[0, 0] > 0) == y_ev).mean() > 0.80
+
+    # Per-layer alpha mode works for OOF folds.
+    per_tr, [per_ev] = mr.fit_batched_gated_mlp(
+        x_tr,
+        y_tr,
+        np.array([0.1, 1.0]),
+        n_readouts=2,
+        eval_x=[x_ev],
+        bottleneck=8,
+        dropout=0.1,
+        n_repeats=2,
+        epochs=20,
+        seed=5,
+        per_layer=True,
+        device="cpu",
+    )
+    assert per_tr.shape == (n_layers, n_train)
+    assert per_ev.shape == (n_layers, n_eval)
+
+
+def test_batched_stack_mlp_and_standardize_oof() -> None:
+    rng = np.random.default_rng(23)
+    oof = rng.standard_normal((120, 8)).astype(np.float64)
+    oof[:, 7] = 3.0  # constant column
+    y = (oof[:, 0] + oof[:, 1] > 0).astype(np.int64)
+    sel = rng.standard_normal((40, 8)).astype(np.float64)
+    sel[:, 7] = 3.0
+    rep = rng.standard_normal((50, 8)).astype(np.float64)
+    rep[:, 7] = 3.0
+
+    oof_s, _sel_s, [rep_s] = mr.standardize_oof(oof, sel, [rep])
+    np.testing.assert_allclose(oof_s[:, 7], 0.0, atol=1e-12)
+    np.testing.assert_allclose(rep_s[:, 7], 0.0, atol=1e-12)
+    assert np.isfinite(oof_s).all()
+
+    tr_s, [ev_s] = mr.fit_batched_stack_mlp(
+        oof_s,
+        y,
+        (10.0, 0.1),
+        eval_x=[rep_s],
+        hidden=16,
+        dropout=0.1,
+        n_repeats=3,
+        epochs=60,
+        seed=0,
+        device="cpu",
+    )
+    assert tr_s.shape == (2, 120)
+    assert ev_s.shape == (2, 50)
+    y_rep = (rep[:, 0] + rep[:, 1] > 0).astype(np.int64)
+    assert ((ev_s[1] > 0) == y_rep).mean() > 0.85
+
+
+def test_matmul_precision_guard_restores_previous_state(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[str] = []
+    state = {"prec": "highest"}
+
+    def fake_get() -> str:
+        return state["prec"]
+
+    def fake_set(val: str) -> None:
+        calls.append(val)
+        state["prec"] = val
+
+    monkeypatch.setattr(torch, "get_float32_matmul_precision", fake_get)
+    monkeypatch.setattr(torch, "set_float32_matmul_precision", fake_set)
+
+    with mr._matmul_precision_guard(torch.device("cuda")):
+        assert state["prec"] == "high"
+    assert state["prec"] == "highest"
+    assert calls == ["high", "highest"]
