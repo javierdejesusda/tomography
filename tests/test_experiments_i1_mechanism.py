@@ -229,13 +229,23 @@ def _synthetic_stage0_cache(
 
 
 def _synthetic_stage1_run(
-    root: Path, cache: RunDir, *, seed: int = 17
+    root: Path, cache: RunDir, *, seed: int = 17, input_run: str = ""
 ) -> RunDir:
-    """Writes a minimal valid I1 stage 1 run matching `cache`."""
+    """Writes a minimal valid I1 stage 1 run matching `cache`.
+
+    Args:
+        root: Output root of the stage 1 run.
+        cache: The stage 0 cache the run is built from.
+        seed: The run seed.
+        input_run: The recorded `input_run`; the absolute cache path if empty.
+
+    Returns:
+        The stage 1 run.
+    """
     config = i1.Config.from_dict(
         {
             "stage": 1,
-            "input_run": str(cache.path),
+            "input_run": input_run or str(cache.path),
             "go": "synthetic stage1",
             "seed": seed,
         }
@@ -308,6 +318,19 @@ def _synthetic_stage1_run(
     return run_dir
 
 
+def _mechanism_config(input_run: Path, **overrides: Any) -> i1.Config:
+    """Returns a mechanism-stage config reading `input_run`."""
+    return i1.Config.from_dict(
+        {
+            "stage": "mechanism",
+            "input_run": str(input_run),
+            "go": "test",
+            "seed": 17,
+        }
+        | overrides
+    )
+
+
 def test_collinear_decoy_metrics_parallel_antiparallel_and_orthogonal() -> None:
     label_dir = np.array([3.0, 4.0, 0.0], dtype=np.float64)
     class_sep = np.array([6.0, 8.0, 0.0], dtype=np.float64)
@@ -347,12 +370,9 @@ def test_pool_decoy_shift_uses_stated_levels_and_rejects_bad_levels() -> None:
         [[10.0, 0.0], [14.0, 2.0], [2.0, 0.0], [4.0, 2.0]], dtype=np.float32
     )
     levels = {"u0": "strong", "u1": "strong", "u2": "weak", "u3": "weak"}
-    scale = np.array([2.0, 4.0], dtype=np.float64)
 
-    shift, n_high, n_low = i1.pool_decoy_shift(
-        features, uids, levels, wording, scale
-    )
-    np.testing.assert_allclose(shift, [4.5, 0.0])
+    shift, n_high, n_low = i1.pool_decoy_shift(features, uids, levels, wording)
+    np.testing.assert_allclose(shift, [9.0, 0.0])
     assert (n_high, n_low) == (2, 2)
 
     with pytest.raises(ValueError, match="level"):
@@ -361,16 +381,11 @@ def test_pool_decoy_shift_uses_stated_levels_and_rejects_bad_levels() -> None:
             uids,
             {"u0": "high", "u1": "strong", "u2": "weak", "u3": "weak"},
             wording,
-            scale,
         )
 
     with pytest.raises(ValueError, match=r"empty|both"):
         i1.pool_decoy_shift(
-            features,
-            uids,
-            dict.fromkeys(uids, "strong"),
-            wording,
-            scale,
+            features, uids, dict.fromkeys(uids, "strong"), wording
         )
 
 
@@ -444,35 +459,23 @@ def test_mechanism_stage_exact_geometry_pool_only_and_drop_relation(
             "n_low": 5,
             "n_high": 7,
         }
+        layer12_expected = (
+            ("F-D1", 1.0, 1.0, 1.5),
+            ("F-D2", -1.0, 1.0, -1.0),
+            ("F-D3", 0.0, 0.0, 0.0),
+        )
         for pos in ("last", "stim"):
             for baseline in ("B1", "B3"):
-                d1_l12 = result["by_layer"][task][pos]["F-D1"][baseline][0]
-                assert d1_l12["layer"] == 12
-                assert d1_l12["cosine_mean"] == pytest.approx(1.0, abs=1e-6)
-                assert d1_l12["share_collinear_mean"] == pytest.approx(
-                    1.0, abs=1e-6
-                )
-                assert d1_l12["exploratory"][
-                    "relative_shift_mean"
-                ] == pytest.approx(1.5, abs=1e-6)
-
-                d2_l12 = result["by_layer"][task][pos]["F-D2"][baseline][0]
-                assert d2_l12["cosine_mean"] == pytest.approx(-1.0, abs=1e-6)
-                assert d2_l12["share_collinear_mean"] == pytest.approx(
-                    1.0, abs=1e-6
-                )
-                assert d2_l12["exploratory"][
-                    "relative_shift_mean"
-                ] == pytest.approx(-1.0, abs=1e-6)
-
-                d3_l12 = result["by_layer"][task][pos]["F-D3"][baseline][0]
-                assert d3_l12["cosine_mean"] == pytest.approx(0.0, abs=1e-6)
-                assert d3_l12["share_collinear_mean"] == pytest.approx(
-                    0.0, abs=1e-6
-                )
-                assert d3_l12["exploratory"][
-                    "relative_shift_mean"
-                ] == pytest.approx(0.0, abs=1e-6)
+                for wording, cosine, share, rel_shift in layer12_expected:
+                    row = result["by_layer"][task][pos][wording][baseline][0]
+                    assert row["layer"] == 12
+                    assert row["cosine_mean"] == pytest.approx(cosine, abs=1e-6)
+                    assert row["share_collinear_mean"] == pytest.approx(
+                        share, abs=1e-6
+                    )
+                    assert row["exploratory"][
+                        "relative_shift_mean"
+                    ] == pytest.approx(rel_shift, abs=1e-6)
 
             d1_l13_last = result["by_layer"][task]["last"]["F-D1"]["B3"][1]
             assert d1_l13_last["layer"] == 13
@@ -520,14 +523,7 @@ def test_mechanism_is_class_free_with_respect_to_pool_labels(
     cache_b = _synthetic_stage0_cache(tmp_path / "b", flip_pool_labels=True)
     outputs = []
     for name, cache in (("a", cache_a), ("b", cache_b)):
-        config = i1.Config.from_dict(
-            {
-                "stage": "mechanism",
-                "input_run": str(cache.path),
-                "go": "class-free check",
-                "seed": 17,
-            }
-        )
+        config = _mechanism_config(cache.path, go="class-free check")
         run_dir = RunDir.create(config, out_root=tmp_path / f"out-{name}")
         i1.run(config, run_dir)
         data = run_dir.read_json("mechanism")
@@ -543,14 +539,7 @@ def test_mechanism_refuses_non_stage0_or_mismatched_input_run(
     stage1 = _synthetic_stage1_run(tmp_path / "stage1", cache)
 
     # Wrong stage passed as input_run.
-    wrong_stage = i1.Config.from_dict(
-        {
-            "stage": "mechanism",
-            "input_run": str(stage1.path),
-            "go": "test",
-            "seed": 17,
-        }
-    )
+    wrong_stage = _mechanism_config(stage1.path)
     out_wrong = RunDir.create(wrong_stage, out_root=tmp_path / "wrong-stage")
     with pytest.raises(ValueError, match="stage 0"):
         i1.run(wrong_stage, out_wrong)
@@ -561,14 +550,7 @@ def test_mechanism_refuses_non_stage0_or_mismatched_input_run(
         i1.Config.from_dict({"experiment": "m2", "seed": 17}),
         out_root=tmp_path / "other-exp",
     )
-    wrong_exp = i1.Config.from_dict(
-        {
-            "stage": "mechanism",
-            "input_run": str(other_exp.path),
-            "go": "test",
-            "seed": 17,
-        }
-    )
+    wrong_exp = _mechanism_config(other_exp.path)
     out_exp = RunDir.create(wrong_exp, out_root=tmp_path / "wrong-exp")
     with pytest.raises(ValueError, match="stage 0"):
         i1.run(wrong_exp, out_exp)
@@ -576,15 +558,7 @@ def test_mechanism_refuses_non_stage0_or_mismatched_input_run(
     # Mismatched seed or model.
     for override in ({"seed": 3}, {"model": "qwen3-0.6b"}):
         key = next(iter(override))
-        bad = i1.Config.from_dict(
-            {
-                "stage": "mechanism",
-                "input_run": str(cache.path),
-                "go": "test",
-                "seed": 17,
-            }
-            | override
-        )
+        bad = _mechanism_config(cache.path, **override)
         out_bad = RunDir.create(bad, out_root=tmp_path / f"bad-{key}")
         with pytest.raises(ValueError, match=key):
             i1.run(bad, out_bad)
@@ -599,18 +573,27 @@ def test_mechanism_refuses_non_stage0_or_mismatched_input_run(
     assert not (out_go.path / "run_log.json").exists()
 
     # Stage 0 passed as stage1_run is refused.
-    bad_s1 = i1.Config.from_dict(
-        {
-            "stage": "mechanism",
-            "input_run": str(cache.path),
-            "stage1_run": str(cache.path),
-            "go": "test",
-            "seed": 17,
-        }
-    )
+    bad_s1 = _mechanism_config(cache.path, stage1_run=str(cache.path))
     out_s1 = RunDir.create(bad_s1, out_root=tmp_path / "bad-s1")
     with pytest.raises(ValueError, match="stage 1"):
         i1.run(bad_s1, out_s1)
+
+
+def test_mechanism_accepts_stage1_run_recording_a_relative_input_run(
+    tmp_path: Path,
+) -> None:
+    cache = _synthetic_stage0_cache(tmp_path / "cache")
+    relative = f"i1/i1/{cache.path.parent.name}/{cache.path.name}"
+    stage1 = _synthetic_stage1_run(
+        tmp_path / "stage1", cache, input_run=relative
+    )
+    assert stage1.config["input_run"] == relative
+    config = _mechanism_config(cache.path, stage1_run=str(stage1.path))
+    out = RunDir.create(config, out_root=tmp_path / "relative")
+    i1.run(config, out)
+    result = out.read_json("mechanism")
+    assert isinstance(result, dict)
+    assert set(result["drop_relation"]) == set(i1.TASKS)
 
 
 def test_mechanism_refuses_stage1_run_built_from_another_stage0_cache(
@@ -620,15 +603,7 @@ def test_mechanism_refuses_stage1_run_built_from_another_stage0_cache(
     other = _synthetic_stage0_cache(tmp_path / "other", batch_size=4)
     assert other.path.name != cache.path.name
     stage1 = _synthetic_stage1_run(tmp_path / "stage1", other)
-    config = i1.Config.from_dict(
-        {
-            "stage": "mechanism",
-            "input_run": str(cache.path),
-            "stage1_run": str(stage1.path),
-            "go": "test",
-            "seed": 17,
-        }
-    )
+    config = _mechanism_config(cache.path, stage1_run=str(stage1.path))
     out = RunDir.create(config, out_root=tmp_path / "mismatched-cache")
     with pytest.raises(ValueError, match="different stage 0 run"):
         i1.run(config, out)
@@ -647,14 +622,7 @@ def test_mechanism_rejects_invalid_pool_levels_or_against_leak(
     tmp_path: Path, flag: str, pattern: str
 ) -> None:
     cache = _synthetic_stage0_cache(tmp_path / "cache", **{flag: True})
-    config = i1.Config.from_dict(
-        {
-            "stage": "mechanism",
-            "input_run": str(cache.path),
-            "go": "test",
-            "seed": 17,
-        }
-    )
+    config = _mechanism_config(cache.path)
     out = RunDir.create(config, out_root=tmp_path / "out")
     with pytest.raises(ValueError, match=pattern):
         i1.run(config, out)

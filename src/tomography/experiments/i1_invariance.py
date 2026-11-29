@@ -1799,19 +1799,26 @@ class _DrawResult:
     audit: dict[str, Any]
 
 
-def _fit_stage1_draw(job: _Stage1Job) -> _DrawResult:
-    source = _stage1_features(job.cache, job.task)
-    rows = [source.fit_index[uid] for uid in _pair_uids(job.pairs)]
-    n_pairs = len(job.pairs)
-    pool = source.pool
-    data = invariance.LabelledSet(
+def _draw_set(
+    source: _Stage1Features, pairs: Sequence[Sequence[str]]
+) -> invariance.LabelledSet:
+    """Builds the labelled fit set of one training draw from its pairs."""
+    rows = [source.fit_index[uid] for uid in _pair_uids(pairs)]
+    n_pairs = len(pairs)
+    return invariance.LabelledSet(
         source.fit_stim[:, rows],
         source.fit_last[:, rows],
         np.tile(np.array([1, 0], dtype=np.int64), n_pairs),
         np.repeat(np.arange(n_pairs, dtype=np.int64), 2),
-        pool.renderings,
-        pool.layers,
+        source.pool.renderings,
+        source.pool.layers,
     )
+
+
+def _fit_stage1_draw(job: _Stage1Job) -> _DrawResult:
+    source = _stage1_features(job.cache, job.task)
+    pool = source.pool
+    data = _draw_set(source, job.pairs)
     choices: dict[str, invariance.Candidate] = {}
     scores: dict[str, dict[str, invariance_stats.FloatArray]] = {}
     arms = {}
@@ -1866,6 +1873,16 @@ def _stage1_scores(
     return invariance_stats.TaskScores(task, scores)
 
 
+def _task_draws(
+    partitions: Mapping[str, Any], task: str
+) -> list[list[list[str]]]:
+    """Returns a task's stored training draws cut to their first pairs."""
+    draws = partitions[task]["draws"]
+    if not draws:
+        raise ValueError(f"{task} has no stored training draws")
+    return [pairs[:N_PAIRS] for pairs in draws]
+
+
 def _open_stage0_cache(
     config: Config, run_dir: RunDir, *, stage_label: str
 ) -> tuple[Path, RunDir]:
@@ -1899,12 +1916,9 @@ def _run_stage1(config: Config, run_dir: RunDir) -> None:
     partitions = cast(dict[str, Any], source.read_json("partitions"))
     jobs = []
     for task in TASKS:
-        task_draws = partitions[task]["draws"]
-        if not task_draws:
-            raise ValueError(f"{task} has no stored training draws")
-        for index, pairs in enumerate(task_draws):
+        for index, pairs in enumerate(_task_draws(partitions, task)):
             seed = derive_seed(config.seed, "i1", "stage1", task, index)
-            jobs.append(_Stage1Job(cache, task, index, pairs[:N_PAIRS], seed))
+            jobs.append(_Stage1Job(cache, task, index, pairs, seed))
 
     results: dict[str, list[_DrawResult]] = {task: [] for task in TASKS}
     previous = {name: os.environ.get(name) for name in THREAD_VARIABLES}
@@ -2118,13 +2132,33 @@ def collinear_decoy_metrics(
     return MechanismMetrics(cosine, share, decoy_norm, label_norm, rel_shift)
 
 
-def _raw_pool_decoy_shift(
+def pool_decoy_shift(
     features: invariance.FloatArray,
     pool_uids: Sequence[str],
     levels_by_uid: Mapping[str, str],
     wording: Wording,
 ) -> tuple[NDArray[np.float64], int, int]:
-    """Computes the unscaled high-minus-low pool mean difference."""
+    """Computes the between-group pool decoy shift (section 9.1).
+
+    Groups only the supplied pool texts by their random level under `wording`
+    (high minus low, or strong minus weak for F-D3). The shift is unscaled:
+    the caller divides it by each draw's section 5.1 feature standard
+    deviation.
+
+    Args:
+        features: Pool features under `<wording>/random`, shape (M, d).
+        pool_uids: Pool uids in the order of axis 0 of `features`.
+        levels_by_uid: Mapping from pool uid to its drawn random level word.
+        wording: Fit-set decoy wording defining `(low_word, high_word)`.
+
+    Returns:
+        The unscaled decoy shift vector of shape (d,), the high-group count
+        and the low-group count.
+
+    Raises:
+        ValueError: If shapes disagree, a pool uid has a missing or invalid
+            level word, or either level group is empty.
+    """
     low_word, high_word = wording.levels
     if features.shape[0] != len(pool_uids):
         raise ValueError(
@@ -2156,41 +2190,6 @@ def _raw_pool_decoy_shift(
     rows = np.asarray(features, dtype=np.float64)
     shift = rows[high_mask].mean(axis=0) - rows[low_mask].mean(axis=0)
     return np.asarray(shift, dtype=np.float64), n_high, n_low
-
-
-def pool_decoy_shift(
-    features: invariance.FloatArray,
-    pool_uids: Sequence[str],
-    levels_by_uid: Mapping[str, str],
-    wording: Wording,
-    scale: NDArray[np.float64],
-) -> tuple[NDArray[np.float64], int, int]:
-    """Computes the standardized between-group pool decoy shift (section 9.1).
-
-    Groups only the supplied pool texts by their random level under `wording`
-    (high minus low, or strong minus weak for F-D3) and scales the difference
-    by the section 5.1 feature standard deviation.
-
-    Args:
-        features: Pool features under `<wording>/random`, shape (M, d).
-        pool_uids: Pool uids in the order of axis 0 of `features`.
-        levels_by_uid: Mapping from pool uid to its drawn random level word.
-        wording: Fit-set decoy wording defining `(low_word, high_word)`.
-        scale: Per-dimension standardization scale from clean fit texts,
-            shape (d,).
-
-    Returns:
-        The standardized decoy shift vector of shape (d,), the high-group
-        count and the low-group count.
-
-    Raises:
-        ValueError: If shapes disagree, a pool uid has a missing or invalid
-            level word, or either level group is empty.
-    """
-    raw_shift, n_high, n_low = _raw_pool_decoy_shift(
-        features, pool_uids, levels_by_uid, wording
-    )
-    return raw_shift / np.asarray(scale, dtype=np.float64), n_high, n_low
 
 
 def _check_pool_levels(
@@ -2396,8 +2395,7 @@ def _build_drop_relation(
             rel_vals = [
                 s["exploratory"]["relative_shift_mean"]
                 for s in w_stats
-                if s["exploratory"]["relative_shift_mean"] is not None
-                and math.isfinite(s["exploratory"]["relative_shift_mean"])
+                if math.isfinite(s["exploratory"]["relative_shift_mean"])
             ]
             mean_over[baseline] = {
                 "cosine_mean": float(
@@ -2462,7 +2460,7 @@ def _analyze_mechanism_task(
                 f"{wording.name}/random"
             )
             for layer_idx in range(n_layers):
-                raw_shift, n_high, n_low = _raw_pool_decoy_shift(
+                raw_shift, n_high, n_low = pool_decoy_shift(
                     pool_arr[layer_idx, :, cond_idx],
                     pool_uids,
                     levels_by_wording[wording.name],
@@ -2487,26 +2485,16 @@ def _analyze_mechanism_task(
         for pos in _MECHANISM_POSITIONS
     }
     for draw_idx, pairs in enumerate(task_draws):
-        rows = [features.fit_index[uid] for uid in _pair_uids(pairs)]
-        n_pairs = len(pairs)
-        data = invariance.LabelledSet(
-            features.fit_stim[:, rows],
-            features.fit_last[:, rows],
-            np.tile(np.array([1, 0], dtype=np.int64), n_pairs),
-            np.repeat(np.arange(n_pairs, dtype=np.int64), 2),
-            features.pool.renderings,
-            layers,
-        )
+        data = _draw_set(features, pairs)
         draw_seed = derive_seed(seed, "i1", "stage1", task, draw_idx)
         for pos in _MECHANISM_POSITIONS:
             md_spec = invariance.ARMS["B1" if pos == "last" else "B2"]
             lr_spec = invariance.ARMS["B3" if pos == "last" else "B4"]
             lr_tuning = invariance.tune(lr_spec, data, None, seed=draw_seed)
             layer_lambdas = _per_layer_lambdas(lr_tuning, n_layers)
-            draw_metrics: dict[str, dict[str, list[MechanismMetrics]]] = {
-                w.name: {b: [] for b in _MECHANISM_BASELINES}
-                for w in FIT_DECOYS
-            }
+            for wording in FIT_DECOYS:
+                for baseline in _MECHANISM_BASELINES:
+                    per_draw[pos][wording.name][baseline].append([])
             for layer_idx in range(n_layers):
                 md_reader = invariance.fit_fixed(
                     md_spec, data, None, invariance.Candidate((layer_idx,))
@@ -2521,26 +2509,23 @@ def _analyze_mechanism_task(
                 )
                 (md_block,) = md_reader.blocks
                 (lr_block,) = lr_reader.blocks
+                # The B1 weight is the clean class-mean separation itself.
                 class_sep = md_block.weight
-                scale = md_block.scale
                 for wording in FIT_DECOYS:
                     decoy_shift = (
-                        raw_shifts[pos][wording.name][layer_idx] / scale
+                        raw_shifts[pos][wording.name][layer_idx]
+                        / md_block.scale
                     )
-                    draw_metrics[wording.name]["B1"].append(
+                    metrics = per_draw[pos][wording.name]
+                    metrics["B1"][-1].append(
                         collinear_decoy_metrics(
                             decoy_shift, md_block.weight, class_sep
                         )
                     )
-                    draw_metrics[wording.name]["B3"].append(
+                    metrics["B3"][-1].append(
                         collinear_decoy_metrics(
                             decoy_shift, lr_block.weight, class_sep
                         )
-                    )
-            for wording in FIT_DECOYS:
-                for baseline in _MECHANISM_BASELINES:
-                    per_draw[pos][wording.name][baseline].append(
-                        draw_metrics[wording.name][baseline]
                     )
 
     by_layer: dict[str, Any] = {}
@@ -2593,23 +2578,17 @@ def _run_mechanism(config: Config, run_dir: RunDir) -> None:
 
     pool_counts_all: dict[str, Any] = {}
     by_layer_all: dict[str, Any] = {}
-    drop_relation_all: dict[str, Any] | None = (
-        None if stage1_data is None else {}
-    )
+    drop_relation_all: dict[str, Any] = {}
     layers_ref: tuple[int, ...] | None = None
 
     for task in TASKS:
-        raw_draws = partitions[task]["draws"]
-        if not raw_draws:
-            raise ValueError(f"{task} has no stored training draws")
-        task_draws = [pairs[:N_PAIRS] for pairs in raw_draws]
         pool_uids = cast(list[str], partitions[task]["blocks"]["pool"]["uids"])
         layers, counts, by_layer, drop_rel = _analyze_mechanism_task(
             cache,
             source,
             task,
             pool_uids,
-            task_draws,
+            _task_draws(partitions, task),
             all_pool_levels[task],
             seed=config.seed,
             stage1_data=stage1_data,
@@ -2620,7 +2599,7 @@ def _run_mechanism(config: Config, run_dir: RunDir) -> None:
             raise ValueError(f"{task} layers {layers} differ from {layers_ref}")
         pool_counts_all[task] = counts
         by_layer_all[task] = by_layer
-        if drop_relation_all is not None and drop_rel is not None:
+        if drop_rel is not None:
             drop_relation_all[task] = drop_rel
 
     assert layers_ref is not None
@@ -2637,7 +2616,9 @@ def _run_mechanism(config: Config, run_dir: RunDir) -> None:
             "choices": dict(_MECHANISM_CHOICES),
             "pool_counts": pool_counts_all,
             "by_layer": by_layer_all,
-            "drop_relation": drop_relation_all,
+            "drop_relation": (
+                None if stage1_data is None else drop_relation_all
+            ),
         },
     )
     run_dir.write_json(
