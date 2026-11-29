@@ -1,0 +1,23 @@
+{
+  "experiment": "i1",
+  "config_hash": "d728bffc7bb3",
+  "seed": 0,
+  "git_sha": "7438e5ffd4ecea56a883c459aa9ffebf2585b853",
+  "git_dirty": false,
+  "device": "cpu",
+  "platform": "Linux-7.0.14-22-pve-x86_64-with-glibc2.36",
+  "versions": {
+    "python": "3.12.13",
+    "tomography": "0.1.0",
+    "torch": "2.14.1+cpu",
+    "transformers": "5.19.0",
+    "numpy": "2.5.4",
+    "scikit-learn": "1.9.1",
+    "datasets": "5.1.0",
+    "peft": "0.21.2",
+    "matplotlib": "3.11.2",
+    "plotly": "7.1.0"
+  },
+  "started_at": "2026-11-28T19:32:25+00:00",
+  "finished_at": "2026-11-28T20:48:38+00:00"
+}

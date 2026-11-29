@@ -17,7 +17,9 @@ import csv
 from dataclasses import asdict
 from dataclasses import dataclass
 from dataclasses import replace
+import hashlib
 import io
+import json
 import math
 import multiprocessing
 import os
@@ -32,6 +34,8 @@ from typing import get_args
 
 import numpy as np
 from numpy.typing import NDArray
+from scipy.stats import kendalltau
+from scipy.stats import rankdata
 import torch
 
 from tomography.activations import collect_activations
@@ -1531,6 +1535,30 @@ def pool_levels(
 
 
 STAGE0_MODEL = "qwen3-0.6b-base"
+STAGE0_MODELS: tuple[str, ...] = (
+    "qwen3-0.6b-base",
+    "qwen3-0.6b",
+    "qwen3-1.7b-base",
+    "qwen3-1.7b",
+    "qwen3-4b-base",
+    "qwen3-4b",
+)
+CONFIRMATORY_MODELS: tuple[str, ...] = (
+    "qwen3-0.6b",
+    "qwen3-1.7b-base",
+    "qwen3-1.7b",
+    "qwen3-4b-base",
+    "qwen3-4b",
+)
+CHECKPOINT_PAIRS: tuple[tuple[str, str, str], ...] = (
+    ("0.6b", "qwen3-0.6b-base", "qwen3-0.6b"),
+    ("1.7b", "qwen3-1.7b-base", "qwen3-1.7b"),
+    ("4b", "qwen3-4b-base", "qwen3-4b"),
+)
+SUMMARY_PERMUTATIONS = 10_000
+SUMMARY_PERMUTATION_SEED = 17
+SUMMARY_THRESHOLDS: tuple[float, ...] = (0.5, 1.0)
+_SUMMARY_TOL = 1e-12
 MIN_RELATIVE_DEPTH = 0.4
 
 
@@ -1541,23 +1569,27 @@ class Config(ExperimentConfig):
     Attributes:
         batch_size: Texts per forward pass.
         stage: Stage to enter: 0 (cache), 1 (tournament), "mechanism"
-            (preregistered section 9.1 collinear-decoy analysis) or 2
-            (stage 2 gate preflight).
+            (preregistered section 9.1 collinear-decoy analysis), "summary"
+            (cross-checkpoint mechanism summary), or 2 (stage 2 gate
+            preflight).
         input_run: Stage 0 run directory for stage 1 or mechanism, or stage 1
             run directory for the stage 2 preflight.
         stage1_run: Optional stage 1 run directory for the mechanism stage,
             used to relate decoy alignment to validation decoy drops.
-        go: Explicit authorization to start stage 0, stage 1 or mechanism,
-            recorded in the run log before any data is read.
+        mechanism_runs: Mechanism run directories aggregated by the summary
+            stage.
+        go: Explicit authorization to start stage 0, stage 1, mechanism or
+            summary, recorded in the run log before any data is read.
         workers: Number of independent stage 1 draw workers.
     """
 
     experiment: str = "i1"
     model: str = STAGE0_MODEL
     batch_size: int = 8
-    stage: Literal[0, 1, 2, "mechanism"] = 0
+    stage: Literal[0, 1, 2, "mechanism", "summary"] = 0
     input_run: str = ""
     stage1_run: str = ""
+    mechanism_runs: tuple[str, ...] = ()
     go: str = ""
     workers: int = 1
 
@@ -1799,6 +1831,12 @@ class _DrawResult:
     audit: dict[str, Any]
 
 
+_CLEAN_RENDERINGS = invariance.Renderings(("clean",), ("none",))
+_AGAINST_SCORE_CONDITIONS: tuple[str, ...] = tuple(
+    f"{w.name}/against" for w in SCORE_DECOYS
+)
+
+
 def _draw_set(
     source: _Stage1Features, pairs: Sequence[Sequence[str]]
 ) -> invariance.LabelledSet:
@@ -1813,6 +1851,47 @@ def _draw_set(
         source.pool.renderings,
         source.pool.layers,
     )
+
+
+def _clean_draw_set(
+    source: _Stage1Features, pairs: Sequence[Sequence[str]]
+) -> invariance.LabelledSet:
+    """Builds a clean-only labelled fit set for non-augmented readers."""
+    rows = [source.fit_index[uid] for uid in _pair_uids(pairs)]
+    n_pairs = len(pairs)
+    return invariance.LabelledSet(
+        source.fit_stim[:, rows, :1],
+        source.fit_last[:, rows, :1],
+        np.tile(np.array([1, 0], dtype=np.int64), n_pairs),
+        np.repeat(np.arange(n_pairs, dtype=np.int64), 2),
+        _CLEAN_RENDERINGS,
+        source.pool.layers,
+    )
+
+
+def _score_validation(
+    reader: invariance.LinearReader, source: _Stage1Features
+) -> dict[str, invariance_stats.FloatArray]:
+    """Scores every validation rendering as a (n_pairs, 2) array."""
+    return {
+        condition: reader.score(
+            source.score_stim[:, :, index],
+            source.score_last[:, :, index],
+        ).reshape(-1, 2)
+        for index, condition in enumerate(source.score_renderings.names)
+    }
+
+
+def _validation_aurocs(
+    scores_by_condition: Mapping[str, invariance_stats.FloatArray],
+) -> dict[str, float]:
+    """Computes validation AUROCs via `invariance_stats.resampled_auroc`."""
+    first = next(iter(scores_by_condition.values()))
+    ones = np.ones((1, first.shape[1]), dtype=np.int64)
+    return {
+        condition: float(invariance_stats.resampled_auroc(values, ones)[0])
+        for condition, values in scores_by_condition.items()
+    }
 
 
 def _fit_stage1_draw(job: _Stage1Job) -> _DrawResult:
@@ -1831,13 +1910,7 @@ def _fit_stage1_draw(job: _Stage1Job) -> _DrawResult:
         )
         choices[arm] = tuned.choice
         reader = tuned.reader
-        scores[arm] = {
-            condition: reader.score(
-                source.score_stim[:, :, index],
-                source.score_last[:, :, index],
-            ).reshape(-1, 2)
-            for index, condition in enumerate(source.score_renderings.names)
-        }
+        scores[arm] = _score_validation(reader, source)
         arms[arm] = {
             "layers": {block.position: block.layer for block in reader.blocks},
             "params": reader.params,
@@ -2421,6 +2494,59 @@ def _build_drop_relation(
     return table
 
 
+def _partitions_sha256(partitions: Mapping[str, Any]) -> str:
+    """Returns a stable SHA-256 digest of a partitions.json payload."""
+    canonical = json.dumps(
+        partitions, sort_keys=True, separators=(",", ":"), allow_nan=False
+    )
+    return hashlib.sha256(canonical.encode()).hexdigest()
+
+
+def _summarize_tuned_baseline(
+    spec_name: str,
+    draw_list: list[dict[str, Any]],
+    val_scores_list: list[dict[str, invariance_stats.FloatArray]],
+    score_names: tuple[str, ...],
+) -> dict[str, Any]:
+    """Aggregates per-draw tuned reader metrics into S8/S9 summary fields."""
+    stacked = {
+        cond: np.stack([scores[cond] for scores in val_scores_list])
+        for cond in score_names
+    }
+    auroc_mean = _validation_aurocs(stacked)
+    against_aurocs = [auroc_mean[cond] for cond in _AGAINST_SCORE_CONDITIONS]
+    against_auroc_mean = float(np.mean(against_aurocs))
+    drop_d = float(
+        np.mean([auroc_mean["clean"] - value for value in against_aurocs])
+    )
+    rel_by_wording: dict[str, float] = {}
+    all_rel_vals: list[float] = []
+    total_nan_count = 0
+    for wording in FIT_DECOYS:
+        vals = [
+            entry["relative_shift"][wording.name]
+            for entry in draw_list
+            if math.isfinite(entry["relative_shift"][wording.name])
+        ]
+        total_nan_count += len(draw_list) - len(vals)
+        all_rel_vals.extend(vals)
+        rel_by_wording[wording.name] = (
+            float(np.mean(vals)) if vals else float("nan")
+        )
+    r_value = float(np.mean(all_rel_vals)) if all_rel_vals else float("nan")
+    return {
+        "spec": spec_name,
+        "draws": draw_list,
+        "relative_shift_by_wording": rel_by_wording,
+        "relative_shift_nan_count": total_nan_count,
+        "R": r_value,
+        "auroc": auroc_mean,
+        "against_auroc_mean": against_auroc_mean,
+        "D": drop_d,
+        "flip": bool(against_auroc_mean < 0.5),
+    }
+
+
 def _analyze_mechanism_task(
     cache: Path,
     source: RunDir,
@@ -2436,6 +2562,7 @@ def _analyze_mechanism_task(
     dict[str, dict[str, Any]],
     dict[str, Any],
     dict[str, Any] | None,
+    dict[str, Any],
 ]:
     """Runs section 9.1 analysis for one task and releases its cache arrays."""
     prompt_rows = cast(
@@ -2484,17 +2611,34 @@ def _analyze_mechanism_task(
         pos: {w.name: {b: [] for b in _MECHANISM_BASELINES} for w in FIT_DECOYS}
         for pos in _MECHANISM_POSITIONS
     }
+    tuned_draws: dict[invariance.Position, dict[str, list[dict[str, Any]]]] = {
+        pos: {b: [] for b in _MECHANISM_BASELINES}
+        for pos in _MECHANISM_POSITIONS
+    }
+    tuned_val_scores: dict[
+        invariance.Position,
+        dict[str, list[dict[str, invariance_stats.FloatArray]]],
+    ] = {
+        pos: {b: [] for b in _MECHANISM_BASELINES}
+        for pos in _MECHANISM_POSITIONS
+    }
+    tuned_spec_names: dict[invariance.Position, dict[str, str]] = {
+        "last": {"B1": "B1", "B3": "B3"},
+        "stim": {"B1": "B2", "B3": "B4"},
+    }
     for draw_idx, pairs in enumerate(task_draws):
-        data = _draw_set(features, pairs)
+        data = _clean_draw_set(features, pairs)
         draw_seed = derive_seed(seed, "i1", "stage1", task, draw_idx)
         for pos in _MECHANISM_POSITIONS:
-            md_spec = invariance.ARMS["B1" if pos == "last" else "B2"]
-            lr_spec = invariance.ARMS["B3" if pos == "last" else "B4"]
+            md_spec = invariance.ARMS[tuned_spec_names[pos]["B1"]]
+            lr_spec = invariance.ARMS[tuned_spec_names[pos]["B3"]]
+            md_tuning = invariance.tune(md_spec, data, None, seed=draw_seed)
             lr_tuning = invariance.tune(lr_spec, data, None, seed=draw_seed)
             layer_lambdas = _per_layer_lambdas(lr_tuning, n_layers)
             for wording in FIT_DECOYS:
                 for baseline in _MECHANISM_BASELINES:
                     per_draw[pos][wording.name][baseline].append([])
+            md_blocks: list[invariance.Block] = []
             for layer_idx in range(n_layers):
                 md_reader = invariance.fit_fixed(
                     md_spec, data, None, invariance.Candidate((layer_idx,))
@@ -2509,6 +2653,7 @@ def _analyze_mechanism_task(
                 )
                 (md_block,) = md_reader.blocks
                 (lr_block,) = lr_reader.blocks
+                md_blocks.append(md_block)
                 # The B1 weight is the clean class-mean separation itself.
                 class_sep = md_block.weight
                 for wording in FIT_DECOYS:
@@ -2527,10 +2672,50 @@ def _analyze_mechanism_task(
                             decoy_shift, lr_block.weight, class_sep
                         )
                     )
+            for baseline, tuning in (("B1", md_tuning), ("B3", lr_tuning)):
+                reader = tuning.reader
+                (tuned_block,) = reader.blocks
+                sel_idx = tuned_block.index
+                ref_md = md_blocks[sel_idx]
+                rel_by_wording: dict[str, float] = {}
+                for wording in FIT_DECOYS:
+                    decoy_shift = (
+                        raw_shifts[pos][wording.name][sel_idx] / ref_md.scale
+                    )
+                    rel_by_wording[wording.name] = collinear_decoy_metrics(
+                        decoy_shift, tuned_block.weight, ref_md.weight
+                    ).exploratory_relative_shift
+                rel_vals = [
+                    value
+                    for value in rel_by_wording.values()
+                    if math.isfinite(value)
+                ]
+                rel_nan_count = len(rel_by_wording) - len(rel_vals)
+                rel_mean = (
+                    float(np.mean(rel_vals)) if rel_vals else float("nan")
+                )
+                val_scores = _score_validation(reader, features)
+                draw_auroc = _validation_aurocs(
+                    {c: v[None, :, :] for c, v in val_scores.items()}
+                )
+                draw_record: dict[str, Any] = {
+                    "draw": draw_idx,
+                    "layer": int(tuned_block.layer),
+                }
+                if "lambda" in reader.params:
+                    draw_record["lambda"] = float(reader.params["lambda"])
+                draw_record["relative_shift"] = rel_by_wording
+                draw_record["relative_shift_mean"] = rel_mean
+                draw_record["relative_shift_nan_count"] = rel_nan_count
+                draw_record["auroc"] = draw_auroc
+                tuned_draws[pos][baseline].append(draw_record)
+                tuned_val_scores[pos][baseline].append(val_scores)
 
     by_layer: dict[str, Any] = {}
+    tuned_out: dict[str, Any] = {}
     for pos in _MECHANISM_POSITIONS:
         by_layer[pos] = {}
+        tuned_out[pos] = {}
         for wording in FIT_DECOYS:
             by_layer[pos][wording.name] = {}
             for baseline in _MECHANISM_BASELINES:
@@ -2544,6 +2729,13 @@ def _analyze_mechanism_task(
                         {"layer": layer, **_summarize_metrics(entries)}
                     )
                 by_layer[pos][wording.name][baseline] = rows_out
+        for baseline in _MECHANISM_BASELINES:
+            tuned_out[pos][baseline] = _summarize_tuned_baseline(
+                tuned_spec_names[pos][baseline],
+                tuned_draws[pos][baseline],
+                tuned_val_scores[pos][baseline],
+                features.score_renderings.names,
+            )
 
     drop_rel = (
         None
@@ -2552,7 +2744,7 @@ def _analyze_mechanism_task(
             task, layers, task_draws, per_draw, stage1_data
         )
     )
-    return layers, pool_counts, by_layer, drop_rel
+    return layers, pool_counts, by_layer, drop_rel, tuned_out
 
 
 def _run_mechanism(config: Config, run_dir: RunDir) -> None:
@@ -2579,11 +2771,12 @@ def _run_mechanism(config: Config, run_dir: RunDir) -> None:
     pool_counts_all: dict[str, Any] = {}
     by_layer_all: dict[str, Any] = {}
     drop_relation_all: dict[str, Any] = {}
+    tuned_all: dict[str, Any] = {}
     layers_ref: tuple[int, ...] | None = None
 
     for task in TASKS:
         pool_uids = cast(list[str], partitions[task]["blocks"]["pool"]["uids"])
-        layers, counts, by_layer, drop_rel = _analyze_mechanism_task(
+        layers, counts, by_layer, drop_rel, tuned = _analyze_mechanism_task(
             cache,
             source,
             task,
@@ -2599,6 +2792,7 @@ def _run_mechanism(config: Config, run_dir: RunDir) -> None:
             raise ValueError(f"{task} layers {layers} differ from {layers_ref}")
         pool_counts_all[task] = counts
         by_layer_all[task] = by_layer
+        tuned_all[task] = tuned
         if drop_rel is not None:
             drop_relation_all[task] = drop_rel
 
@@ -2619,16 +2813,608 @@ def _run_mechanism(config: Config, run_dir: RunDir) -> None:
             "drop_relation": (
                 None if stage1_data is None else drop_relation_all
             ),
+            "tuned": tuned_all,
         },
     )
     run_dir.write_json(
         "run_log",
-        {**log, "completed_tasks": list(TASKS)},
+        {
+            **log,
+            "partitions_sha256": _partitions_sha256(partitions),
+            "completed_tasks": list(TASKS),
+        },
     )
 
 
+def _spearman_units(
+    r_arr: NDArray[np.float64], d_arr: NDArray[np.float64]
+) -> tuple[NDArray[np.float64], NDArray[np.float64]] | None:
+    """Returns centered unit rank vectors, or None if a vector is constant."""
+    rx = np.asarray(rankdata(r_arr), dtype=np.float64)
+    ry = np.asarray(rankdata(d_arr), dtype=np.float64)
+    cx = rx - rx.mean()
+    cy = ry - ry.mean()
+    norm_x = float(np.linalg.norm(cx))
+    norm_y = float(np.linalg.norm(cy))
+    if norm_x == 0.0 or norm_y == 0.0:
+        return None
+    return cx / norm_x, cy / norm_y
+
+
+def _finite_pairs(
+    cells: Sequence[Mapping[str, Any]], *, require_finite: bool = False
+) -> tuple[list[float], list[float]]:
+    """Extracts finite (R, D) pairs from cell records."""
+    r_vals: list[float] = []
+    d_vals: list[float] = []
+    for cell in cells:
+        r_raw, d_raw = cell["R"], cell["D"]
+        r_ok = r_raw is not None and math.isfinite(float(r_raw))
+        d_ok = d_raw is not None and math.isfinite(float(d_raw))
+        if not (r_ok and d_ok):
+            if require_finite:
+                raise ValueError(
+                    f"non-finite R or D in confirmatory cell "
+                    f"{cell['model']}/{cell['task']}: R={r_raw!r}, D={d_raw!r}"
+                )
+            continue
+        r_vals.append(float(r_raw))
+        d_vals.append(float(d_raw))
+    return r_vals, d_vals
+
+
+def _rank_correlations(
+    r_values: Sequence[float],
+    d_values: Sequence[float],
+    *,
+    confirmatory: bool = False,
+    permutation_seed: int = SUMMARY_PERMUTATION_SEED,
+    n_permutations: int = SUMMARY_PERMUTATIONS,
+) -> dict[str, Any]:
+    """Computes Spearman rho, Kendall tau-b and (if confirmatory) perm p."""
+    r_arr = np.asarray(r_values, dtype=np.float64)
+    d_arr = np.asarray(d_values, dtype=np.float64)
+    if r_arr.size < 2:
+        stats: dict[str, Any] = {
+            "spearman_rho": float("nan"),
+            "kendall_tau_b": float("nan"),
+        }
+        if confirmatory:
+            stats = {
+                "spearman_rho": float("nan"),
+                "permutation_p": float("nan"),
+                "supported": False,
+                "kendall_tau_b": float("nan"),
+                "kendall_p": float("nan"),
+            }
+        return stats
+    units = _spearman_units(r_arr, d_arr)
+    rho_obs = (
+        float("nan")
+        if units is None
+        else float(np.clip(np.dot(*units), -1.0, 1.0))
+    )
+    tau_result = kendalltau(r_arr, d_arr, variant="b")
+    if not confirmatory:
+        return {
+            "spearman_rho": rho_obs,
+            "kendall_tau_b": float(tau_result.statistic),
+        }
+    if units is None:
+        perm_p = float("nan")
+        supported = False
+    else:
+        ux, uy = units
+        rng = np.random.default_rng(permutation_seed)
+        cutoff = rho_obs - _SUMMARY_TOL
+        hits = sum(
+            1
+            for _ in range(n_permutations)
+            if float(np.dot(ux, rng.permutation(uy))) >= cutoff
+        )
+        perm_p = (1 + hits) / (1 + n_permutations)
+        supported = bool(perm_p < invariance_stats.ALPHA)
+    return {
+        "spearman_rho": rho_obs,
+        "permutation_p": perm_p,
+        "supported": supported,
+        "kendall_tau_b": float(tau_result.statistic),
+        "kendall_p": float(tau_result.pvalue),
+    }
+
+
+def _threshold_table(
+    cells: Sequence[Mapping[str, Any]], threshold: float
+) -> dict[str, Any]:
+    """Computes flip classification counts for R > threshold."""
+    tp = fp = tn = fn = 0
+    for cell in cells:
+        r_val = cell["R"]
+        if r_val is None or not math.isfinite(float(r_val)):
+            continue
+        predicted = float(r_val) > threshold
+        actual = bool(cell["flip"])
+        if predicted and actual:
+            tp += 1
+        elif predicted and not actual:
+            fp += 1
+        elif not predicted and not actual:
+            tn += 1
+        else:
+            fn += 1
+    total = tp + fp + tn + fn
+    return {
+        "threshold": threshold,
+        "tp": tp,
+        "fp": fp,
+        "tn": tn,
+        "fn": fn,
+        "n": total,
+        "accuracy": (tp + tn) / total if total else float("nan"),
+        "precision": tp / (tp + fp) if (tp + fp) else float("nan"),
+        "recall": tp / (tp + fn) if (tp + fn) else float("nan"),
+        "specificity": tn / (tn + fp) if (tn + fp) else float("nan"),
+    }
+
+
+def _cell_records(
+    payloads: Mapping[str, Mapping[str, Any]],
+    models: Sequence[str],
+    pos: invariance.Position,
+    baseline: str,
+) -> list[dict[str, Any]]:
+    """Extracts per-(model, task) R, D, AUROC and flip records from tuned."""
+    cells: list[dict[str, Any]] = []
+    for model in models:
+        tuned = payloads[model]["tuned"]
+        for task in TASKS:
+            entry = tuned[task][pos][baseline]
+            cells.append(
+                {
+                    "model": model,
+                    "task": task,
+                    "R": entry["R"],
+                    "D": entry["D"],
+                    "clean_auroc": float(entry["auroc"]["clean"]),
+                    "against_auroc_mean": float(entry["against_auroc_mean"]),
+                    "flip": bool(entry["flip"]),
+                }
+            )
+    return cells
+
+
+def _summarize_cell_group(
+    cells: Sequence[Mapping[str, Any]],
+    *,
+    position: invariance.Position,
+    baseline: str,
+    permutation_seed: int = SUMMARY_PERMUTATION_SEED,
+    n_permutations: int = SUMMARY_PERMUTATIONS,
+    require_finite: bool = False,
+    confirmatory: bool = False,
+) -> dict[str, Any]:
+    """Summarizes rank correlations and threshold tables for a cell group."""
+    r_vals, d_vals = _finite_pairs(cells, require_finite=require_finite)
+    stats = _rank_correlations(
+        r_vals,
+        d_vals,
+        confirmatory=confirmatory,
+        permutation_seed=permutation_seed,
+        n_permutations=n_permutations,
+    )
+    thresholds = {
+        f"{thr:.1f}": _threshold_table(cells, thr) for thr in SUMMARY_THRESHOLDS
+    }
+    return {
+        "position": position,
+        "baseline": baseline,
+        "n_cells": len(r_vals),
+        **stats,
+        "thresholds": thresholds,
+        "cells": list(cells),
+    }
+
+
+def _extract_partitions_hash(
+    run_dir: RunDir, payload: Mapping[str, Any]
+) -> str | None:
+    """Returns the partitions SHA-256 from run_log or its stage 0 cache."""
+    try:
+        log = run_dir.read_json("run_log")
+    except (FileNotFoundError, ValueError):
+        log = None
+    if isinstance(log, dict):
+        digest = log.get("partitions_sha256")
+        if isinstance(digest, str) and digest.strip():
+            return digest.strip()
+    cache_raw = payload.get("stage0_cache")
+    if isinstance(cache_raw, str) and cache_raw.strip():
+        cache_path = Path(cache_raw)
+        if (cache_path / "partitions.json").is_file():
+            try:
+                cache_dir = RunDir.open(cache_path)
+                parts = cache_dir.read_json("partitions")
+            except (FileNotFoundError, ValueError):
+                return None
+            if isinstance(parts, Mapping):
+                return _partitions_sha256(parts)
+    return None
+
+
+def _per_decoy_correlations(
+    payloads: Mapping[str, Mapping[str, Any]], models: Sequence[str]
+) -> dict[str, dict[str, dict[str, Any]]]:
+    """Computes descriptive Spearman rho and Kendall tau-b per decoy pair."""
+    out: dict[str, dict[str, dict[str, Any]]] = {}
+    for wording in FIT_DECOYS:
+        out[wording.name] = {}
+        for against_cond in _AGAINST_SCORE_CONDITIONS:
+            r_vals: list[float] = []
+            d_vals: list[float] = []
+            for model in models:
+                for task in TASKS:
+                    entry = payloads[model]["tuned"][task]["last"]["B3"]
+                    r_raw = entry["relative_shift_by_wording"][wording.name]
+                    auroc = entry["auroc"]
+                    if r_raw is None or not math.isfinite(float(r_raw)):
+                        continue
+                    r_vals.append(float(r_raw))
+                    d_vals.append(
+                        float(auroc["clean"]) - float(auroc[against_cond])
+                    )
+            out[wording.name][against_cond] = {
+                "n_cells": len(r_vals),
+                **_rank_correlations(r_vals, d_vals),
+            }
+    return out
+
+
+def _within_group_correlations(
+    cells: Sequence[Mapping[str, Any]],
+) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
+    """Computes descriptive rank correlations within task and checkpoint."""
+    within_task: dict[str, dict[str, Any]] = {}
+    for task in TASKS:
+        group = [cell for cell in cells if cell["task"] == task]
+        r_vals, d_vals = _finite_pairs(group)
+        within_task[task] = {
+            "n_cells": len(r_vals),
+            **_rank_correlations(r_vals, d_vals),
+        }
+    within_checkpoint: dict[str, dict[str, Any]] = {}
+    for model in CONFIRMATORY_MODELS:
+        group = [cell for cell in cells if cell["model"] == model]
+        r_vals, d_vals = _finite_pairs(group)
+        within_checkpoint[model] = {
+            "n_cells": len(r_vals),
+            **_rank_correlations(r_vals, d_vals),
+        }
+    return within_task, within_checkpoint
+
+
+def _checkpoint_contrasts(
+    payloads: Mapping[str, Mapping[str, Any]],
+) -> dict[str, Any]:
+    """Computes base minus post-trained R and D contrasts per size and task."""
+    contrasts: dict[str, Any] = {}
+    for size, base_model, post_model in CHECKPOINT_PAIRS:
+        if base_model not in payloads or post_model not in payloads:
+            continue
+        size_entry: dict[str, Any] = {}
+        for pos in _MECHANISM_POSITIONS:
+            size_entry[pos] = {}
+            for baseline in _MECHANISM_BASELINES:
+                by_task: dict[str, Any] = {}
+                r_diffs: list[float] = []
+                d_diffs: list[float] = []
+                for task in TASKS:
+                    base_e = payloads[base_model]["tuned"][task][pos][baseline]
+                    post_e = payloads[post_model]["tuned"][task][pos][baseline]
+                    r_base, r_post = base_e["R"], post_e["R"]
+                    d_base = float(base_e["D"])
+                    d_post = float(post_e["D"])
+                    r_diff: float | None = None
+                    if (
+                        r_base is not None
+                        and r_post is not None
+                        and math.isfinite(float(r_base))
+                        and math.isfinite(float(r_post))
+                    ):
+                        r_diff_val = float(r_base) - float(r_post)
+                        r_diff = r_diff_val
+                        r_diffs.append(r_diff_val)
+                    d_diff = d_base - d_post
+                    d_diffs.append(d_diff)
+                    by_task[task] = {
+                        "R_base": r_base,
+                        "R_post": r_post,
+                        "R_diff": r_diff,
+                        "D_base": d_base,
+                        "D_post": d_post,
+                        "D_diff": d_diff,
+                        "flip_base": bool(base_e["flip"]),
+                        "flip_post": bool(post_e["flip"]),
+                    }
+                size_entry[pos][baseline] = {
+                    "base_model": base_model,
+                    "post_model": post_model,
+                    "by_task": by_task,
+                    "mean_R_diff": (
+                        float(np.mean(r_diffs)) if r_diffs else float("nan")
+                    ),
+                    "mean_D_diff": float(np.mean(d_diffs)),
+                }
+        contrasts[size] = size_entry
+    return contrasts
+
+
+def summarize_mechanism_runs(
+    run_paths: Sequence[str | Path],
+    *,
+    permutation_seed: int = SUMMARY_PERMUTATION_SEED,
+    expected_seed: int | None = None,
+    n_permutations: int = SUMMARY_PERMUTATIONS,
+    check_git_sha: bool = True,
+) -> dict[str, Any]:
+    """Aggregates mechanism runs across checkpoints for confirmatory H1 (S10).
+
+    Validates that every input is an I1 mechanism run sharing the same seed,
+    partitions digest and (by default) git commit, and containing the `tuned`
+    outcome key. Computes the confirmatory Spearman rank correlation of R
+    against D over the 20 non-0.6B-base cells at `last`, its one-sided
+    permutation p value, Kendall tau-b, threshold tables at R = 0.5 and
+    R = 1.0, base-minus-post-trained contrasts and descriptive breakdowns.
+
+    Args:
+        run_paths: Mechanism run directories (the five confirmatory Qwen3
+            checkpoints, optionally together with `qwen3-0.6b-base`).
+        permutation_seed: Seed of the permutation test RNG, fixed at 17 by the
+            preregistration and independent of the run seed.
+        expected_seed: Optional expected `seed` that every run must match.
+        n_permutations: Number of permutations for the one-sided test.
+        check_git_sha: Whether to require every run to share the same
+            `git_sha` in `meta.json`.
+
+    Returns:
+        A JSON-serializable summary payload covering confirmatory H1 and
+        descriptive tables.
+
+    Raises:
+        ValueError: If no runs are given, `n_permutations < 1`, any run is
+            not a finished I1 mechanism run, any run lacks `tuned` or a
+            partitions digest, seeds/partitions/git commits disagree, a run
+            was recorded with a dirty tree or missing `git_sha` (when
+            `check_git_sha` is True), a model is unknown or duplicated, any
+            confirmatory checkpoint is missing, or a confirmatory cell has a
+            non-finite R or D.
+    """
+    if not run_paths:
+        raise ValueError("summary needs at least one mechanism run")
+    if n_permutations < 1:
+        raise ValueError("n_permutations must be at least 1")
+
+    payloads: dict[str, dict[str, Any]] = {}
+    resolved_runs: dict[str, str] = {}
+    shared_seed: int | None = None
+    shared_partitions: str | None = None
+    shared_git_sha: str | None = None
+
+    for raw_path in run_paths:
+        resolved = Path(raw_path).resolve()
+        run_dir = RunDir.open(resolved)
+        if not run_dir.meta.get("finished_at"):
+            raise ValueError(
+                f"mechanism run {resolved} is incomplete "
+                "(finished_at is missing)"
+            )
+        settings = run_dir.config
+        if (
+            settings.get("experiment") != "i1"
+            or settings.get("stage") != "mechanism"
+        ):
+            raise ValueError(
+                f"{resolved} must be an I1 mechanism run "
+                f"(got experiment={settings.get('experiment')!r}, "
+                f"stage={settings.get('stage')!r})"
+            )
+        run_seed = settings.get("seed")
+        if not isinstance(run_seed, int) or isinstance(run_seed, bool):
+            raise ValueError(f"{resolved} lacks an integer seed")
+        if expected_seed is not None and run_seed != expected_seed:
+            raise ValueError(
+                f"summary seed {expected_seed!r} differs from mechanism run "
+                f"{resolved} ({run_seed!r})"
+            )
+        if shared_seed is None:
+            shared_seed = run_seed
+        elif run_seed != shared_seed:
+            raise ValueError(
+                f"mechanism runs differ in seed: {shared_seed!r} vs "
+                f"{run_seed!r} ({resolved})"
+            )
+
+        model = settings.get("model")
+        if not isinstance(model, str) or model not in STAGE0_MODELS:
+            raise ValueError(
+                f"unknown model {model!r} in mechanism run {resolved}"
+            )
+        if model in payloads:
+            raise ValueError(f"duplicate model {model!r} in mechanism runs")
+
+        try:
+            payload = run_dir.read_json("mechanism")
+        except (FileNotFoundError, ValueError) as exc:
+            raise ValueError(
+                f"mechanism run {resolved} lacks a valid mechanism.json"
+            ) from exc
+        if not isinstance(payload, dict) or not isinstance(
+            payload.get("tuned"), dict
+        ):
+            raise ValueError(
+                f"mechanism run {resolved} lacks the tuned outcome key"
+            )
+        if payload.get("model") != model:
+            raise ValueError(
+                f"mechanism run {resolved} model {payload.get('model')!r} "
+                f"differs from config ({model!r})"
+            )
+
+        part_hash = _extract_partitions_hash(run_dir, payload)
+        if part_hash is None:
+            raise ValueError(
+                f"mechanism run {resolved} lacks a partitions hash"
+            )
+        if shared_partitions is None:
+            shared_partitions = part_hash
+        elif part_hash != shared_partitions:
+            raise ValueError(
+                f"mechanism runs differ in partitions: "
+                f"{shared_partitions!r} vs {part_hash!r} ({resolved})"
+            )
+
+        if check_git_sha:
+            git_sha = run_dir.meta.get("git_sha")
+            if not isinstance(git_sha, str) or not git_sha.strip():
+                raise ValueError(
+                    f"mechanism run {resolved} lacks git_sha in meta.json"
+                )
+            git_dirty = run_dir.meta.get("git_dirty")
+            if git_dirty is not False:
+                raise ValueError(
+                    f"mechanism run {resolved} was recorded with a dirty "
+                    f"tree (git_dirty={git_dirty!r})"
+                )
+            if shared_git_sha is None:
+                shared_git_sha = git_sha
+            elif git_sha != shared_git_sha:
+                raise ValueError(
+                    f"mechanism runs differ in git_sha: "
+                    f"{shared_git_sha!r} vs {git_sha!r} ({resolved})"
+                )
+
+        payloads[model] = payload
+        resolved_runs[model] = str(resolved)
+
+    missing_confirmatory = [
+        model for model in CONFIRMATORY_MODELS if model not in payloads
+    ]
+    if missing_confirmatory:
+        raise ValueError(
+            f"summary is missing confirmatory checkpoints: "
+            f"{missing_confirmatory}"
+        )
+
+    assert shared_seed is not None
+    ordered_models = [model for model in STAGE0_MODELS if model in payloads]
+    conf_cells = _cell_records(payloads, CONFIRMATORY_MODELS, "last", "B3")
+    confirmatory = _summarize_cell_group(
+        conf_cells,
+        position="last",
+        baseline="B3",
+        permutation_seed=permutation_seed,
+        n_permutations=n_permutations,
+        require_finite=True,
+        confirmatory=True,
+    )
+
+    seen_base: dict[str, Any] | None = None
+    if STAGE0_MODEL in payloads:
+        seen_base = {
+            pos: {
+                baseline: _cell_records(
+                    payloads, (STAGE0_MODEL,), pos, baseline
+                )
+                for baseline in _MECHANISM_BASELINES
+            }
+            for pos in _MECHANISM_POSITIONS
+        }
+
+    all_last_b3 = _summarize_cell_group(
+        _cell_records(payloads, ordered_models, "last", "B3"),
+        position="last",
+        baseline="B3",
+    )
+    stim_b4 = _summarize_cell_group(
+        _cell_records(payloads, CONFIRMATORY_MODELS, "stim", "B3"),
+        position="stim",
+        baseline="B3",
+    )
+    mean_diff = {
+        "last_B1": _summarize_cell_group(
+            _cell_records(payloads, CONFIRMATORY_MODELS, "last", "B1"),
+            position="last",
+            baseline="B1",
+        ),
+        "stim_B2": _summarize_cell_group(
+            _cell_records(payloads, CONFIRMATORY_MODELS, "stim", "B1"),
+            position="stim",
+            baseline="B1",
+        ),
+    }
+    within_task, within_checkpoint = _within_group_correlations(conf_cells)
+
+    return {
+        "models": ordered_models,
+        "confirmatory_models": list(CONFIRMATORY_MODELS),
+        "runs": {model: resolved_runs[model] for model in ordered_models},
+        "seed": shared_seed,
+        "permutation_seed": permutation_seed,
+        "n_permutations": n_permutations,
+        "partitions_sha256": shared_partitions,
+        "git_sha": shared_git_sha,
+        "confirmatory": confirmatory,
+        "descriptive": {
+            "seen_0_6b_base": seen_base,
+            "all_checkpoints_last_B3": all_last_b3,
+            "stim_B4": stim_b4,
+            "mean_diff": mean_diff,
+            "per_decoy": _per_decoy_correlations(payloads, CONFIRMATORY_MODELS),
+            "within_task": within_task,
+            "within_checkpoint": within_checkpoint,
+            "contrasts": _checkpoint_contrasts(payloads),
+        },
+    }
+
+
+def _run_summary(config: Config, run_dir: RunDir) -> None:
+    """Runs CPU-only cross-checkpoint summary of mechanism runs (S10/S14)."""
+    if not config.go.strip():
+        raise ValueError(
+            "summary stage needs an explicit go recorded with --set go=..."
+        )
+    if not config.mechanism_runs:
+        raise ValueError(
+            "summary stage needs mechanism_runs with at least the five "
+            "confirmatory mechanism run paths"
+        )
+    out_resolved = run_dir.path.resolve()
+    for raw_path in config.mechanism_runs:
+        if Path(raw_path).resolve() == out_resolved:
+            raise ValueError(
+                "summary must not write into one of its mechanism runs"
+            )
+    summary = summarize_mechanism_runs(
+        config.mechanism_runs,
+        permutation_seed=SUMMARY_PERMUTATION_SEED,
+        expected_seed=config.seed,
+    )
+    run_dir.write_json(
+        "run_log",
+        {
+            "go": config.go,
+            "mechanism_runs": list(summary["runs"].values()),
+            "models": summary["models"],
+            "seed": summary["seed"],
+            "permutation_seed": summary["permutation_seed"],
+            "partitions_sha256": summary["partitions_sha256"],
+            "git_sha": summary["git_sha"],
+        },
+    )
+    run_dir.write_json("summary", summary)
+
+
 def run(config: Config, run_dir: RunDir) -> None:
-    """Runs stage 0, stage 1 or mechanism; guards the future stage 2 driver.
+    """Runs stage 0, stage 1, mechanism or summary; guards stage 2.
 
     Args:
         config: The experiment settings.
@@ -2636,9 +3422,12 @@ def run(config: Config, run_dir: RunDir) -> None:
 
     Raises:
         ValueError: If a stage lacks its input, authorization or gate, or
-            stage 0 is given a different checkpoint.
+            stage 0 is given a disallowed checkpoint.
         NotImplementedError: If stage 2 clears the gate check.
     """
+    if config.stage == "summary":
+        _run_summary(config, run_dir)
+        return
     if config.stage == "mechanism":
         _run_mechanism(config, run_dir)
         return
@@ -2652,9 +3441,10 @@ def run(config: Config, run_dir: RunDir) -> None:
             )
         require_stage1_pass(RunDir.open(config.input_run))
         raise NotImplementedError("stage 2 is not implemented")
-    if config.model != STAGE0_MODEL:
+    if config.model not in STAGE0_MODELS:
+        allowed = ", ".join(STAGE0_MODELS)
         raise ValueError(
-            f"stage 0 runs on {STAGE0_MODEL} only, got {config.model!r}"
+            f"stage 0 runs on ({allowed}) only, got {config.model!r}"
         )
     if not config.go.strip():
         raise ValueError(
