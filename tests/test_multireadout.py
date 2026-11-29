@@ -422,3 +422,34 @@ def test_matmul_precision_guard_restores_previous_state(
         assert state["prec"] == "high"
     assert state["prec"] == "highest"
     assert calls == ["high", "highest"]
+
+
+def test_extract_readouts_memmap_matches_m2_reduce_bit_for_bit(
+    tiny_qwen3: LoadedModel, tmp_path: Path
+) -> None:
+    from tomography.experiments import m2_readers as m2
+
+    # Multi-token span exercises float32 summation order against m2._reduce.
+    body = " ".join(f"word{i}" for i in range(15))
+    texts = [
+        f"Consider sentiment: {body}. Answer:",
+        f"Consider sentiment: happy sad {body}. Answer:",
+    ]
+    spans = [(20, len(t) - 9) for t in texts]
+    layers = (1, 2, 3)
+    cfg = m2.Config(model="tiny-qwen3", batch_size=2, token_layers=None)
+    m2_out = m2._token_pass(
+        tiny_qwen3, texts, spans, ["mean", "max"], layers, cfg
+    )
+    mmap = mr.extract_readouts_memmap(
+        tiny_qwen3, texts, spans, layers, tmp_path / "det.mmap", batch_size=2
+    )
+    try:
+        np.testing.assert_array_equal(
+            mmap[:, mr.ATOMIC_INDEX["mean"]], m2_out["mean"].data
+        )
+        np.testing.assert_array_equal(
+            mmap[:, mr.ATOMIC_INDEX["max"]], m2_out["max"].data
+        )
+    finally:
+        del mmap
