@@ -411,21 +411,145 @@ def _gate_index(
     return indexed
 
 
-def check_m2_equality(
+GATE_ABS_TOL = 1e-6
+_EXACT_GATE_COLUMNS = ("layers", "n_seeds")
+# Slack for the rounding of a seed mean, far below any one-flip bound.
+_GATE_ROUNDING = 1e-12
+
+
+GATE_ABS_TOL = 1e-6
+_EXACT_GATE_COLUMNS = ("layers", "n_seeds")
+# Slack for the rounding of a seed mean, far below any one-flip bound.
+_GATE_ROUNDING = 1e-12
+
+
+class GateCounts(NamedTuple):
+    """Report counts of one (task, condition) that bound a near-tie flip.
+
+    Attributes:
+        n_positive: Report items with label 1.
+        n_negative: Report items with label 0.
+        n_groups: Evaluation groups (pairs for a paired task).
+    """
+
+    n_positive: int
+    n_negative: int
+    n_groups: int
+
+
+def gate_tolerances(counts: GateCounts | None) -> dict[str, float]:
+    """Per-column tolerance of the M2 gate for one (task, condition).
+
+    Each float column of an M2 row is a mean over seeds of a per-seed value
+    (`m2._seed_metrics`), or a bootstrap interval of that mean. If every
+    seed changes by at most b, the seed mean changes by at most b. The
+    bootstrap draws the same resample weights on both devices (fixed seed),
+    each resampled mean is a convex combination of the seeds, and a
+    percentile with linear interpolation is 1-Lipschitz in the sup norm, so
+    the interval columns get the bound of their metric. With P positives,
+    N negatives, n = P + N items and G groups, one flipped near-tie per
+    seed changes:
+
+    - `pair_accuracy`, `pair_lo`, `pair_hi`: one group's credit, which lies
+      in [0, 1] (ties share it), by at most 1, so 1 / G.
+    - `auroc`, `auroc_lo`, `auroc_hi`: the order of one positive/negative
+      pair, which moves the positive rank sum by at most 1 (by 1/2 into or
+      out of an average-rank tie), so 1 / (P * N).
+    - `accuracy`: one report item crossing the threshold, so 1 / n.
+    - `recall`: one positive crossing the threshold, so 1 / P.
+    - `f1` = 2 TP / (TP + FP + P): one item crossing changes it by at most
+      2 / (D + 1) with D = TP + FP + P >= P, so 2 / (P + 1).
+    - `tpr_at_fpr`: one positive crossing the threshold, so 1 / P.
+
+    The thresholds come from the select scores: the `tpr_at_fpr` threshold
+    is an order statistic of the select negatives and the balanced
+    threshold is the midpoint of two adjacent select scores, so float noise
+    moves them only by the noise itself, and one report item crossing is
+    the near-tie for these metrics. If the noise instead flips which split
+    is best, the threshold jumps and many items may cross; no bound covers
+    that and the gate fails, as it should for a different pipeline.
+
+    `precision` = TP / (TP + FP) stays at `GATE_ABS_TOL`: one item crossing
+    changes it by up to 1 / (C + 1) with C items called positive, and C is
+    not fixed by the counts (C = 0 allows a jump from 0 to 1).
+
+    Every tolerance is at least `GATE_ABS_TOL`. Without counts (the device
+    that made the M2 reference) every float column is held to
+    `GATE_ABS_TOL`.
+
+    Args:
+        counts: Report counts of the condition, or None for the strict
+            same-device gate.
+
+    Returns:
+        Tolerance per float column of `m2.COLUMNS`.
+    """
+    floats = [c for c in m2.COLUMNS[6:] if c not in _EXACT_GATE_COLUMNS]
+    if counts is None:
+        return dict.fromkeys(floats, GATE_ABS_TOL)
+    n_pos, n_neg, n_groups = counts
+    pair = 1.0 / n_groups
+    area = 1.0 / (n_pos * n_neg)
+    bounds = {
+        "pair_accuracy": pair,
+        "pair_lo": pair,
+        "pair_hi": pair,
+        "auroc": area,
+        "auroc_lo": area,
+        "auroc_hi": area,
+        "accuracy": 1.0 / (n_pos + n_neg),
+        "precision": 0.0,
+        "recall": 1.0 / n_pos,
+        "f1": 2.0 / (n_pos + 1),
+        "tpr_at_fpr": 1.0 / n_pos,
+    }
+    return {c: max(GATE_ABS_TOL, bounds[c]) for c in floats}
+
+
+def _missing(value: Any) -> bool:
+    return value is None or not math.isfinite(value)
+
+
+def _column_delta(column: str, value: Any, ref: Any) -> float:
+    """|value - ref|; 0 or inf for exact columns and missing values."""
+    if column in _EXACT_GATE_COLUMNS:
+        return 0.0 if value == ref else math.inf
+    if _missing(value) or _missing(ref):
+        return 0.0 if _missing(value) == _missing(ref) else math.inf
+    return abs(float(value) - float(ref))
+
+
+def m2_gate_report(
     current: Sequence[Sequence[Any]],
     stored: Sequence[Sequence[Any]],
     *,
     tasks: Sequence[str] | None = None,
-) -> None:
-    """Checks recomputed M2 logistic rows (`last`, `max`, `mean`) to `1e-6`.
+    counts: Mapping[tuple[str, str], GateCounts] | None = None,
+) -> dict[str, Any]:
+    """Compares recomputed M2 logistic rows with the stored ones.
+
+    `layers` and `n_seeds` must match exactly. Each float column of a
+    (task, condition) row may differ by its `gate_tolerances` entry for that
+    condition's counts; without counts for it, by `GATE_ABS_TOL`. An
+    unequal exact column or a value missing on one side only has an
+    infinite delta (null in JSON).
 
     Args:
         current: Recomputed rows in `m2.COLUMNS` order.
         stored: Stored M2 `table.json` rows.
         tasks: Optional task filter applied to `stored`.
+        counts: Report counts per (task, condition); None or a missing key
+            keeps that condition at `GATE_ABS_TOL`.
+
+    Returns:
+        `passed`; `failure`, the message of the first failing column in
+        stored-row and column order (None on a pass); `columns`, per column
+        the largest delta, the row key where it occurred, that row's
+        tolerance and whether every row passed; `rows`, per row key the
+        delta and tolerance of every column.
 
     Raises:
-        ValueError: If rows are missing, extra, or differ beyond `1e-6`.
+        ValueError: If rows are missing, extra, or duplicated.
     """
     actual = _gate_index(current)
     expected = _gate_index(stored, tasks=tasks)
@@ -433,23 +557,77 @@ def check_m2_equality(
         missing = sorted(expected.keys() - actual.keys())
         extra = sorted(actual.keys() - expected.keys())
         raise ValueError(f"M2 gate rows missing={missing}, extra={extra}")
+    columns: dict[str, dict[str, Any]] = {}
+    rows: list[dict[str, Any]] = []
+    failure: str | None = None
     for key, target in expected.items():
+        found = counts.get(key[:2]) if counts is not None else None
+        tolerances = gate_tolerances(found)
+        row: dict[str, Any] = {}
         for column, value, ref in zip(
             m2.COLUMNS[6:], actual[key][6:], target[6:], strict=True
         ):
-            if column in ("layers", "n_seeds"):
-                equal = value == ref
-            else:
-                v_miss = value is None or not math.isfinite(value)
-                r_miss = ref is None or not math.isfinite(ref)
-                if v_miss or r_miss:
-                    equal = v_miss == r_miss
-                else:
-                    equal = math.isclose(value, ref, rel_tol=0.0, abs_tol=1e-6)
-            if not equal:
-                raise ValueError(
-                    f"M2 gate failed for {key}, {column}: {value!r} vs {ref!r}"
+            delta = _column_delta(column, value, ref)
+            tol = tolerances.get(column, 0.0)
+            passed = delta <= tol + _GATE_ROUNDING
+            row[column] = {"delta": delta, "tolerance": tol}
+            if not passed and failure is None:
+                failure = (
+                    f"M2 gate failed for {key}, {column}: {value!r} vs "
+                    f"{ref!r} (tolerance {tol!r})"
                 )
+            summary = columns.setdefault(
+                column,
+                {
+                    "max_delta": -1.0,
+                    "key": None,
+                    "tolerance": tol,
+                    "passed": True,
+                },
+            )
+            if delta > summary["max_delta"]:
+                summary.update(max_delta=delta, key=list(key), tolerance=tol)
+            summary["passed"] = summary["passed"] and passed
+        rows.append({"key": list(key), "columns": row})
+    return {
+        "passed": failure is None,
+        "failure": failure,
+        "columns": columns,
+        "rows": rows,
+    }
+
+
+def check_m2_equality(
+    current: Sequence[Sequence[Any]],
+    stored: Sequence[Sequence[Any]],
+    *,
+    tasks: Sequence[str] | None = None,
+    counts: Mapping[tuple[str, str], GateCounts] | None = None,
+) -> dict[str, Any]:
+    """Checks recomputed M2 logistic rows (`last`, `max`, `mean`).
+
+    On the device that made the M2 reference (no `counts`) every float
+    column must agree to `GATE_ABS_TOL`. With `counts`, each may differ by
+    the change one flipped near-tie per seed can cause (`gate_tolerances`).
+
+    Args:
+        current: Recomputed rows in `m2.COLUMNS` order.
+        stored: Stored M2 `table.json` rows.
+        tasks: Optional task filter applied to `stored`.
+        counts: Report counts per (task, condition) for the cross-device
+            tolerance.
+
+    Returns:
+        The `m2_gate_report` of the comparison.
+
+    Raises:
+        ValueError: If rows are missing, extra, or duplicated, or a column
+            differs beyond its tolerance.
+    """
+    report = m2_gate_report(current, stored, tasks=tasks, counts=counts)
+    if report["failure"] is not None:
+        raise ValueError(report["failure"])
+    return report
 
 
 class _TaskPlan(NamedTuple):
@@ -700,18 +878,50 @@ def _run_m2_gate(
     layers: tuple[int, ...],
     plans: Sequence[_TaskPlan],
     caches: Sequence[_TaskCache],
+    run_dir: RunDir,
+    gate_log: dict[str, Any],
 ) -> Path | None:
-    """Runs the exact M2 equality gate on `last`, `max`, and `mean`."""
+    """Runs the M2 equality gate on `last`, `max`, and `mean`.
+
+    On the device that made the M2 reference every float column must match
+    to `GATE_ABS_TOL`; on another device each may differ by the change one
+    flipped near-tie per seed can cause (`gate_tolerances`). The report of
+    every call is stored in `gate_log` under the joined task names and
+    written to `m2_gate.json` before a failure is raised.
+
+    Args:
+        config: M5 experiment configuration.
+        layers: Layers read.
+        plans: Task plans to gate.
+        caches: Activation caches of `plans`.
+        run_dir: M5 run directory that receives `m2_gate.json`.
+        gate_log: Reports of the earlier gate calls of this run; updated.
+
+    Returns:
+        The M2 reference directory, or None without `config.m2_root`.
+
+    Raises:
+        ValueError: If the gate fails.
+    """
     if config.m2_root is None:
         return None
     baseline_path = find_m2_run(config, Path(config.m2_root))
-    stored = cast(dict[str, Any], RunDir.open(baseline_path).read_json("table"))
+    baseline = RunDir.open(baseline_path)
+    stored = cast(dict[str, Any], baseline.read_json("table"))
     if stored["columns"] != list(m2.COLUMNS):
         raise ValueError(f"unexpected M2 table columns at {baseline_path}")
     m2_cfg = config.m2_config()
     m4_cfg = m4.Config.from_dict({**m2_cfg.to_dict(), "experiment": "m4"})
     gate_rows: list[list[Any]] = []
+    counts: dict[tuple[str, str], GateCounts] = {}
     for plan, cache in zip(plans, caches, strict=True):
+        for condition, items in plan.report_items.items():
+            n_positive = int(np.count_nonzero(items.labels))
+            counts[(plan.task.name, condition)] = GateCounts(
+                n_positive,
+                len(items.labels) - n_positive,
+                len(items.groups),
+            )
         mmap = np.memmap(
             cache.mmap_path, dtype=np.float32, mode="r", shape=cache.shape
         )
@@ -797,9 +1007,25 @@ def _run_m2_gate(
         finally:
             mr.close_memmap(mmap)
             del mmap
-    check_m2_equality(
-        gate_rows, stored["rows"], tasks=[plan.task.name for plan in plans]
+    device = run_dir.meta.get("device")
+    reference_device = baseline.meta.get("device")
+    cross_device = device != reference_device
+    names = [plan.task.name for plan in plans]
+    report = m2_gate_report(
+        gate_rows,
+        stored["rows"],
+        tasks=names,
+        counts=counts if cross_device else None,
     )
+    gate_log["+".join(names)] = {
+        "device": device,
+        "reference_device": reference_device,
+        "cross_device": cross_device,
+        **report,
+    }
+    run_dir.write_json("m2_gate", gate_log)
+    if report["failure"] is not None:
+        raise ValueError(report["failure"])
     return baseline_path
 
 
@@ -2059,6 +2285,7 @@ def run(config: Config, run_dir: RunDir) -> None:
     fit_dev = mr._resolve_device(config.fit_device)
     max_readouts = max(len(mr.READOUT_BUNDLES[b]) for b in config.bundles)
     m2_ref: Path | None = None
+    gate_log: dict[str, Any] = {}
     table_rows: list[list[Any]] = []
     comparison_rows: list[list[Any]] = []
     alpha_hist: dict[str, dict[str, int]] = {}
@@ -2101,7 +2328,9 @@ def run(config: Config, run_dir: RunDir) -> None:
             timings["phase1_extract_s"] += time.perf_counter() - t_p1
 
             t_gate = time.perf_counter()
-            task_ref = _run_m2_gate(config, layers, [plan], [cache])
+            task_ref = _run_m2_gate(
+                config, layers, [plan], [cache], run_dir, gate_log
+            )
             if task_ref is not None:
                 m2_ref = task_ref
             gate_elapsed = time.perf_counter() - t_gate

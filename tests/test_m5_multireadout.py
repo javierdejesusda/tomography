@@ -220,6 +220,163 @@ def test_m2_gate_finds_config_and_checks_three_readouts(tmp_path: Path) -> None:
         experiment.check_m2_equality(mutated, rows)
 
 
+_GATE_KEY = ("sentiment", "original")
+# Real report counts of the sentiment `original` condition at
+# n_eval_pairs=256: the stored M2 row's pair accuracy times 2140 (10 seeds
+# x 214 pairs), accuracy times 4280 and recall times 2140 are all integers.
+_GATE_COUNTS = experiment.GateCounts(
+    n_positive=214, n_negative=214, n_groups=214
+)
+_FLOAT_COLUMNS = m2.COLUMNS[7:-1]
+
+
+def _gate_rows(values: Sequence[float] | None = None) -> list[list[Any]]:
+    floats = list(values) if values is not None else [0.75] * 11
+    return [
+        [
+            *_GATE_KEY,
+            "logistic",
+            readout,
+            rule,
+            "reader",
+            [[1]],
+            *floats,
+            10,
+        ]
+        for readout in ("last", "max", "mean")
+        for rule in ("best", "top_k")
+    ]
+
+
+def _shifted(
+    rows: list[list[Any]], shifts: Mapping[str, float]
+) -> list[list[Any]]:
+    out = [list(r) for r in rows]
+    for column, delta in shifts.items():
+        index = m2.COLUMNS.index(column)
+        for row in out:
+            row[index] = float(row[index]) + delta
+    return out
+
+
+_ONE_FLIP = {
+    "pair_accuracy": 1 / 214,
+    "pair_lo": 1 / 214,
+    "pair_hi": 1 / 214,
+    "auroc": 1 / (214 * 214),
+    "auroc_lo": 1 / (214 * 214),
+    "auroc_hi": 1 / (214 * 214),
+    "accuracy": 1 / 428,
+    "recall": 1 / 214,
+    "f1": 2 / 215,
+    "tpr_at_fpr": 1 / 214,
+}
+
+
+@pytest.mark.parametrize("column", sorted(_ONE_FLIP))
+def test_m2_gate_tolerates_one_near_tie_flip_per_seed(column: str) -> None:
+    rows = _gate_rows()
+    current = _shifted(rows, {column: _ONE_FLIP[column]})
+    report = experiment.check_m2_equality(
+        current, rows, counts={_GATE_KEY: _GATE_COUNTS}
+    )
+    assert report["passed"] is True
+    summary = report["columns"][column]
+    assert summary["max_delta"] == pytest.approx(_ONE_FLIP[column])
+    assert summary["tolerance"] == pytest.approx(_ONE_FLIP[column])
+
+
+@pytest.mark.parametrize("column", ["auroc", "pair_accuracy", "recall"])
+def test_m2_gate_fails_on_two_flips_in_every_seed(column: str) -> None:
+    rows = _gate_rows()
+    current = _shifted(rows, {column: 2 * _ONE_FLIP[column]})
+    with pytest.raises(ValueError, match=rf"{column}: .* \(tolerance "):
+        experiment.check_m2_equality(
+            current, rows, counts={_GATE_KEY: _GATE_COUNTS}
+        )
+
+
+def test_m2_gate_keeps_precision_strict_across_devices() -> None:
+    rows = _gate_rows()
+    current = _shifted(rows, {"precision": 1 / 214})
+    with pytest.raises(ValueError, match="precision"):
+        experiment.check_m2_equality(
+            current, rows, counts={_GATE_KEY: _GATE_COUNTS}
+        )
+
+
+def test_m2_gate_fails_on_a_systematic_shift() -> None:
+    rows = _gate_rows()
+    current = _shifted(rows, {column: 0.02 for column in _FLOAT_COLUMNS})
+    with pytest.raises(ValueError, match="pair_accuracy"):
+        experiment.check_m2_equality(
+            current, rows, counts={_GATE_KEY: _GATE_COUNTS}
+        )
+
+
+def test_m2_gate_keeps_layers_exact_across_devices() -> None:
+    rows = _gate_rows()
+    current = [list(r) for r in rows]
+    current[0][m2.COLUMNS.index("layers")] = [[2]]
+    with pytest.raises(ValueError, match="layers"):
+        experiment.check_m2_equality(
+            current, rows, counts={_GATE_KEY: _GATE_COUNTS}
+        )
+
+
+def test_m2_gate_records_zero_delta_on_exact_rows() -> None:
+    rows = _gate_rows()
+    report = experiment.check_m2_equality(
+        rows, rows, counts={_GATE_KEY: _GATE_COUNTS}
+    )
+    assert report["passed"] is True
+    assert report["failure"] is None
+    assert set(report["columns"]) == set(m2.COLUMNS[6:])
+    for column, summary in report["columns"].items():
+        assert summary["max_delta"] == 0.0, column
+        assert summary["passed"] is True
+    assert len(report["rows"]) == len(rows)
+
+
+def test_m2_gate_without_counts_stays_strict_on_the_same_device() -> None:
+    rows = _gate_rows()
+    report = experiment.check_m2_equality(rows, rows)
+    assert report["passed"] is True
+    assert report["columns"]["auroc"]["tolerance"] == 1e-6
+    current = _shifted(rows, {"auroc": 1 / (214 * 214)})
+    with pytest.raises(ValueError, match="auroc"):
+        experiment.check_m2_equality(current, rows)
+
+
+def test_m2_gate_passes_the_colab_l4_values() -> None:
+    stored_values = [
+        0.9528037383177569,
+        0.9476635514018692,
+        0.9574766355140187,
+        0.9436173464931435,
+        0.9402702201065595,
+        0.9467573587212856,
+        0.8677570093457945,
+        0.8804915016500761,
+        0.8518691588785046,
+        0.8655676688548104,
+        0.6018691588785047,
+    ]
+    stored = _gate_rows(stored_values)
+    current = [list(r) for r in stored]
+    auroc_col = m2.COLUMNS.index("auroc")
+    current[1][auroc_col] = 0.9436195300899642
+    with pytest.raises(ValueError, match="auroc"):
+        experiment.check_m2_equality(current, stored)
+    report = experiment.check_m2_equality(
+        current, stored, counts={_GATE_KEY: _GATE_COUNTS}
+    )
+    assert report["passed"] is True
+    auroc = report["columns"]["auroc"]
+    assert auroc["max_delta"] == pytest.approx(1 / (10 * 214 * 214))
+    assert auroc["key"] == ["sentiment", "original", "last", "top_k"]
+
+
 def test_m5_end_to_end_run_and_plot_on_tiny_qwen3(
     tiny_qwen3: LoadedModel,
     tmp_path: Path,
@@ -406,11 +563,14 @@ def test_find_m2_run_resolves_committed_qwen3_checkpoints() -> None:
         assert found.name == digest
 
 
-def test_m2_equality_gate_passes_end_to_end_on_tiny_qwen3(
+def _gate_end_to_end(
     tiny_qwen3: LoadedModel,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-) -> None:
+    *,
+    auroc_shift: float = 0.0,
+    reference_device: str | None = None,
+) -> tuple[RunDir, RunDir, experiment.Config]:
     monkeypatch.setattr(tiny_qwen3.model.config, "max_position_embeddings", 512)
     sources: Mapping[str, Sequence[Example]] = {
         "sst2": _synthetic_sentiment(n_train=140, n_val=20),
@@ -444,6 +604,18 @@ def test_m2_equality_gate_passes_end_to_end_on_tiny_qwen3(
     )
     m2_dir = RunDir.create(m2_cfg, out_root=tmp_path)
     m2.execute(m2_cfg, m2_dir, tiny_qwen3, sources)
+    if auroc_shift:
+        table = cast(dict[str, Any], m2_dir.read_json("table"))
+        auroc_col = m2.COLUMNS.index("auroc")
+        for row in table["rows"]:
+            if row[2] == "logistic" and row[5] == "reader":
+                row[auroc_col] += auroc_shift
+        m2_dir.write_json("table", table)
+    if reference_device is not None:
+        meta_path = m2_dir.path / "meta.json"
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        meta["device"] = reference_device
+        meta_path.write_text(json.dumps(meta), encoding="utf-8")
 
     # Patch m5 Config.m2_config to match this minimal M2 test run.
     cfg = experiment.Config(
@@ -478,10 +650,55 @@ def test_m2_equality_gate_passes_end_to_end_on_tiny_qwen3(
     )
     monkeypatch.setattr(experiment.Config, "m2_config", lambda self: m2_cfg)
     m5_dir = RunDir.create(cfg, out_root=tmp_path)
+    return m2_dir, m5_dir, cfg
+
+
+def test_m2_equality_gate_passes_end_to_end_on_tiny_qwen3(
+    tiny_qwen3: LoadedModel,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    m2_dir, m5_dir, cfg = _gate_end_to_end(tiny_qwen3, tmp_path, monkeypatch)
     experiment.run(cfg, m5_dir)
     summary = cast(dict[str, Any], m5_dir.read_json("summary"))
     assert summary["m2_equality_passed"] is True
     assert summary["m2_reference"] == str(m2_dir.path)
+    gate = cast(dict[str, Any], m5_dir.read_json("m2_gate"))
+    assert list(gate) == ["sentiment"]
+    report = gate["sentiment"]
+    assert report["passed"] is True
+    assert report["cross_device"] is False
+    for column, record in report["columns"].items():
+        assert record["max_delta"] == 0.0, column
+    for row in report["rows"]:
+        assert row["columns"]["auroc"]["tolerance"] == 1e-6
+
+
+def test_m2_gate_records_deltas_before_failing_end_to_end(
+    tiny_qwen3: LoadedModel,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _, m5_dir, cfg = _gate_end_to_end(
+        tiny_qwen3,
+        tmp_path,
+        monkeypatch,
+        auroc_shift=0.25,
+        reference_device="cuda:0 (NVIDIA GeForce RTX 4070 Laptop GPU)",
+    )
+    with pytest.raises(ValueError, match=r"auroc: .* \(tolerance "):
+        experiment.run(cfg, m5_dir)
+    report = cast(dict[str, Any], m5_dir.read_json("m2_gate"))["sentiment"]
+    assert report["passed"] is False
+    assert report["cross_device"] is True
+    tolerances = report["rows"][0]["columns"]
+    pair_tol = tolerances["pair_accuracy"]["tolerance"]
+    assert pair_tol > 1e-6
+    assert tolerances["auroc"]["tolerance"] == pytest.approx(pair_tol**2)
+    assert "auroc" in report["failure"]
+    assert report["columns"]["auroc"]["max_delta"] == pytest.approx(0.25)
+    assert report["columns"]["auroc"]["passed"] is False
+    assert report["columns"]["pair_accuracy"]["passed"] is True
 
 
 def test_validate_config_rejects_bad_order_and_vram_budget() -> None:
