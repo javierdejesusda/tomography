@@ -345,3 +345,17 @@ Deviations: none at the time of writing. Entries in date order:
   verified) had completed; partial laptop run `qwen3-1.7b-base/41a80bebd406` (`finished_at = null`) was aborted and
   discarded; zero step 6 mechanism runs and zero R or D values on any of the five new checkpoints had been computed.
   All Colab stage 0 runs check out `S_frozen` (`1fd6681b25908c1d4a1e77f13841a2eb7a72bec1`, `git_dirty=false`).
+- 2026-11-30 (steps 4/5 stage 0 completed on Colab): stage 0 for `qwen3-1.7b-base`, `qwen3-1.7b`, `qwen3-4b-base`
+  and `qwen3-4b` ran at `S_frozen` (`1fd6681b25908c1d4a1e77f13841a2eb7a72bec1`, `git_dirty=false`), float32,
+  `batch_size = 8` (no CUDA OOM, so the OOM ladder was not used), seed 0, on a fresh clone of the public repository
+  per runtime. The 1.7B pair ran on a Colab `NVIDIA L4` (23,034 MiB) as `qwen3-1.7b-base/4cde9b0c4896` (19:17 to
+  19:44 UTC) and `qwen3-1.7b/f9b1207aac87` (19:45 to 20:14 UTC); the 4B pair ran on a Colab `NVIDIA A100-SXM4-40GB`
+  as `qwen3-4b-base/bd4413fa06d2` (20:01 to 20:34 UTC) and `qwen3-4b/e35e785e4c8d` (20:35 to 21:10 UTC). Compute
+  units: the L4 runtime was held 6,650 s at 2.33 units/hr (about 4.3 units) and the A100 runtime 8,197 s at 8.16
+  units/hr (about 18.6 units), about 22.9 units in total, above the ~5 to 12 estimated in the 2026-11-29 entry because
+  each runtime also streamed its caches off the VM (about 4 to 6 MB/s). Both runtimes were stopped after the
+  transfer. Each run was checked on the VM (`finished_at` set, `git_sha = S_frozen`, `git_dirty = false`, stage 0,
+  seed 0, CUDA device, finite float32 `last` and `stimulus` arrays for all four tasks) and every file was copied with
+  matching sha256. With `qwen3-0.6b/b7cecfc73105` (laptop, 2026-11-29), all five stage 0 caches are complete and
+  verified. Results seen at the time of this entry: none beyond these checks; zero step 6 mechanism runs and zero R
+  or D values on any of the five new checkpoints had been computed.
