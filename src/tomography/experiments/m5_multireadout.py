@@ -486,11 +486,16 @@ def gate_tolerances(counts: GateCounts | None) -> dict[str, float]:
 
     Returns:
         Tolerance per float column of `m2.COLUMNS`.
+
+    Raises:
+        ValueError: If a class or the groups are empty.
     """
     floats = [c for c in m2.COLUMNS[6:] if c not in _EXACT_GATE_COLUMNS]
     if counts is None:
         return dict.fromkeys(floats, GATE_ABS_TOL)
     n_pos, n_neg, n_groups, min_called = counts
+    if min(n_pos, n_neg, n_groups) < 1:
+        raise ValueError(f"empty report counts for the M2 gate: {counts}")
     pair = 1.0 / n_groups
     area = 1.0 / (n_pos * n_neg)
     bounds = {
@@ -510,11 +515,30 @@ def gate_tolerances(counts: GateCounts | None) -> dict[str, float]:
 
 
 def _missing(value: Any) -> bool:
+    """Whether a gate float is absent.
+
+    Args:
+        value: A float column value, possibly None or NaN.
+
+    Returns:
+        True for None or a non-finite value.
+    """
     return value is None or not math.isfinite(value)
 
 
 def _column_delta(column: str, value: Any, ref: Any) -> float:
-    """|value - ref|; 0 or inf for exact columns and missing values."""
+    """Absolute difference of one gate column.
+
+    Args:
+        column: Column name in `m2.COLUMNS`.
+        value: Recomputed value.
+        ref: Stored value.
+
+    Returns:
+        |value - ref| for two floats; 0.0 if an exact column matches or
+        both floats are missing; infinity if an exact column differs or
+        one float is missing.
+    """
     if column in _EXACT_GATE_COLUMNS:
         return 0.0 if value == ref else math.inf
     if _missing(value) or _missing(ref):
@@ -548,7 +572,8 @@ def m2_gate_report(
         `passed`; `failure`, the message of the first failing column in
         stored-row and column order (None on a pass); `columns`, per column
         the largest delta, the row key where it occurred, that row's
-        tolerance and whether every row passed; `rows`, per row key its
+        tolerance, whether every row passed and the key of the first
+        failing row (`failed_key`, None on a pass); `rows`, per row key its
         counts and the delta and tolerance of every column.
 
     Raises:
@@ -586,11 +611,13 @@ def m2_gate_report(
                     "key": None,
                     "tolerance": tol,
                     "passed": True,
+                    "failed_key": None,
                 },
             )
             if delta > summary["max_delta"]:
                 summary.update(max_delta=delta, key=list(key), tolerance=tol)
-            summary["passed"] = summary["passed"] and passed
+            if not passed and summary["passed"]:
+                summary.update(passed=False, failed_key=list(key))
         rows.append(
             {
                 "key": list(key),
@@ -932,7 +959,8 @@ def _run_m2_gate(
     to `GATE_ABS_TOL`; on another device each may differ by the change one
     flipped near-tie per seed can cause (`gate_tolerances`). The report of
     every call is stored in `gate_log` under the joined task names and
-    written to `m2_gate.json` before a failure is raised.
+    written to `m2_gate.json` before a tolerance failure is raised; a
+    missing, extra or duplicate row raises before any report exists.
 
     Args:
         config: M5 experiment configuration.

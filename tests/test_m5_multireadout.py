@@ -322,6 +322,38 @@ def test_m2_gate_fails_on_two_precision_crossings_in_every_seed() -> None:
         experiment.check_m2_equality(current, rows, counts=_counts(rows))
 
 
+def test_m2_gate_summary_names_the_failing_row() -> None:
+    rows = _gate_rows()
+    counts = _counts(rows)
+    tight = (rows[1][0], rows[1][1], rows[1][3], rows[1][4])
+    counts[tight] = _GATE_COUNTS._replace(min_called=400)
+    current = [list(r) for r in rows]
+    precision = m2.COLUMNS.index("precision")
+    current[0][precision] += 0.004
+    current[1][precision] += 0.003
+    report = experiment.m2_gate_report(current, rows, counts=counts)
+    summary = report["columns"]["precision"]
+    assert summary["passed"] is False
+    assert summary["key"] == ["sentiment", "original", "last", "best"]
+    assert summary["failed_key"] == ["sentiment", "original", "last", "top_k"]
+    assert report["columns"]["auroc"]["failed_key"] is None
+
+
+@pytest.mark.parametrize(
+    "counts",
+    [
+        experiment.GateCounts(0, 214, 214, 200),
+        experiment.GateCounts(214, 0, 214, 200),
+        experiment.GateCounts(214, 214, 0, 200),
+    ],
+)
+def test_m2_gate_rejects_empty_report_counts(
+    counts: experiment.GateCounts,
+) -> None:
+    with pytest.raises(ValueError, match="report counts"):
+        experiment.gate_tolerances(counts)
+
+
 @pytest.mark.parametrize("min_called", [0, None])
 def test_m2_gate_keeps_precision_strict_without_called_items(
     min_called: int | None,
@@ -337,7 +369,7 @@ def test_m2_gate_keeps_precision_strict_without_called_items(
 
 def test_m2_gate_fails_on_a_missing_row() -> None:
     rows = _gate_rows()
-    with pytest.raises(ValueError, match="missing=.*'max', 'best'"):
+    with pytest.raises(ValueError, match=r"missing=.*'max', 'best'"):
         experiment.check_m2_equality(
             rows[:2] + rows[3:], rows, counts=_counts(rows)
         )
@@ -345,7 +377,7 @@ def test_m2_gate_fails_on_a_missing_row() -> None:
 
 def test_m2_gate_fails_on_an_extra_row() -> None:
     rows = _gate_rows()
-    with pytest.raises(ValueError, match="extra=.*'max', 'best'"):
+    with pytest.raises(ValueError, match=r"extra=.*'max', 'best'"):
         experiment.check_m2_equality(
             rows, rows[:2] + rows[3:], counts=_counts(rows)
         )
