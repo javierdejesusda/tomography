@@ -228,6 +228,8 @@ _GATE_COUNTS = experiment.GateCounts(
     n_positive=214, n_negative=214, n_groups=214
 )
 _FLOAT_COLUMNS = m2.COLUMNS[7:-1]
+# Fewest report items any seed calls positive; precision*C is integral.
+_MIN_CALLED = 200
 
 
 def _gate_rows(values: Sequence[float] | None = None) -> list[list[Any]]:
@@ -246,6 +248,17 @@ def _gate_rows(values: Sequence[float] | None = None) -> list[list[Any]]:
         for readout in ("last", "max", "mean")
         for rule in ("best", "top_k")
     ]
+
+
+def _counts(
+    rows: Sequence[Sequence[Any]], min_called: int | None = _MIN_CALLED
+) -> dict[tuple[str, str, str, str], experiment.GateCounts]:
+    return {
+        (row[0], row[1], row[3], row[4]): _GATE_COUNTS._replace(
+            min_called=min_called
+        )
+        for row in rows
+    }
 
 
 def _shifted(
@@ -277,9 +290,7 @@ _ONE_FLIP = {
 def test_m2_gate_tolerates_one_near_tie_flip_per_seed(column: str) -> None:
     rows = _gate_rows()
     current = _shifted(rows, {column: _ONE_FLIP[column]})
-    report = experiment.check_m2_equality(
-        current, rows, counts={_GATE_KEY: _GATE_COUNTS}
-    )
+    report = experiment.check_m2_equality(current, rows, counts=_counts(rows))
     assert report["passed"] is True
     summary = report["columns"][column]
     assert summary["max_delta"] == pytest.approx(_ONE_FLIP[column])
@@ -291,27 +302,44 @@ def test_m2_gate_fails_on_two_flips_in_every_seed(column: str) -> None:
     rows = _gate_rows()
     current = _shifted(rows, {column: 2 * _ONE_FLIP[column]})
     with pytest.raises(ValueError, match=rf"{column}: .* \(tolerance "):
-        experiment.check_m2_equality(
-            current, rows, counts={_GATE_KEY: _GATE_COUNTS}
-        )
+        experiment.check_m2_equality(current, rows, counts=_counts(rows))
 
 
-def test_m2_gate_keeps_precision_strict_across_devices() -> None:
+def test_m2_gate_tolerates_one_precision_crossing_per_seed() -> None:
     rows = _gate_rows()
-    current = _shifted(rows, {"precision": 1 / 214})
+    current = _shifted(rows, {"precision": 1 / _MIN_CALLED})
+    report = experiment.check_m2_equality(current, rows, counts=_counts(rows))
+    assert report["passed"] is True
+    precision = report["columns"]["precision"]
+    assert precision["tolerance"] == pytest.approx(1 / _MIN_CALLED)
+    assert report["rows"][0]["counts"]["min_called"] == _MIN_CALLED
+
+
+def test_m2_gate_fails_on_two_precision_crossings_in_every_seed() -> None:
+    rows = _gate_rows()
+    current = _shifted(rows, {"precision": 2 / _MIN_CALLED})
+    with pytest.raises(ValueError, match=r"precision: .* \(tolerance "):
+        experiment.check_m2_equality(current, rows, counts=_counts(rows))
+
+
+@pytest.mark.parametrize("min_called", [0, None])
+def test_m2_gate_keeps_precision_strict_without_called_items(
+    min_called: int | None,
+) -> None:
+    rows = _gate_rows()
+    counts = _counts(rows, min_called=min_called)
+    report = experiment.check_m2_equality(rows, rows, counts=counts)
+    assert report["columns"]["precision"]["tolerance"] == 1e-6
+    current = _shifted(rows, {"precision": 1e-3})
     with pytest.raises(ValueError, match="precision"):
-        experiment.check_m2_equality(
-            current, rows, counts={_GATE_KEY: _GATE_COUNTS}
-        )
+        experiment.check_m2_equality(current, rows, counts=counts)
 
 
 def test_m2_gate_fails_on_a_systematic_shift() -> None:
     rows = _gate_rows()
     current = _shifted(rows, {column: 0.02 for column in _FLOAT_COLUMNS})
     with pytest.raises(ValueError, match="pair_accuracy"):
-        experiment.check_m2_equality(
-            current, rows, counts={_GATE_KEY: _GATE_COUNTS}
-        )
+        experiment.check_m2_equality(current, rows, counts=_counts(rows))
 
 
 def test_m2_gate_keeps_layers_exact_across_devices() -> None:
@@ -319,16 +347,12 @@ def test_m2_gate_keeps_layers_exact_across_devices() -> None:
     current = [list(r) for r in rows]
     current[0][m2.COLUMNS.index("layers")] = [[2]]
     with pytest.raises(ValueError, match="layers"):
-        experiment.check_m2_equality(
-            current, rows, counts={_GATE_KEY: _GATE_COUNTS}
-        )
+        experiment.check_m2_equality(current, rows, counts=_counts(rows))
 
 
 def test_m2_gate_records_zero_delta_on_exact_rows() -> None:
     rows = _gate_rows()
-    report = experiment.check_m2_equality(
-        rows, rows, counts={_GATE_KEY: _GATE_COUNTS}
-    )
+    report = experiment.check_m2_equality(rows, rows, counts=_counts(rows))
     assert report["passed"] is True
     assert report["failure"] is None
     assert set(report["columns"]) == set(m2.COLUMNS[6:])
@@ -342,10 +366,12 @@ def test_m2_gate_without_counts_stays_strict_on_the_same_device() -> None:
     rows = _gate_rows()
     report = experiment.check_m2_equality(rows, rows)
     assert report["passed"] is True
-    assert report["columns"]["auroc"]["tolerance"] == 1e-6
-    current = _shifted(rows, {"auroc": 1 / (214 * 214)})
-    with pytest.raises(ValueError, match="auroc"):
-        experiment.check_m2_equality(current, rows)
+    for column in _FLOAT_COLUMNS:
+        assert report["columns"][column]["tolerance"] == 1e-6, column
+    for column in ("auroc", "precision"):
+        current = _shifted(rows, {column: 1 / _MIN_CALLED})
+        with pytest.raises(ValueError, match=column):
+            experiment.check_m2_equality(current, rows)
 
 
 def test_m2_gate_passes_the_colab_l4_values() -> None:
@@ -369,7 +395,7 @@ def test_m2_gate_passes_the_colab_l4_values() -> None:
     with pytest.raises(ValueError, match="auroc"):
         experiment.check_m2_equality(current, stored)
     report = experiment.check_m2_equality(
-        current, stored, counts={_GATE_KEY: _GATE_COUNTS}
+        current, stored, counts=_counts(stored)
     )
     assert report["passed"] is True
     auroc = report["columns"]["auroc"]
@@ -695,6 +721,13 @@ def test_m2_gate_records_deltas_before_failing_end_to_end(
     pair_tol = tolerances["pair_accuracy"]["tolerance"]
     assert pair_tol > 1e-6
     assert tolerances["auroc"]["tolerance"] == pytest.approx(pair_tol**2)
+    for row in report["rows"]:
+        min_called = row["counts"]["min_called"]
+        assert isinstance(min_called, int)
+        expected = 1 / min_called if min_called else 1e-6
+        assert row["columns"]["precision"]["tolerance"] == pytest.approx(
+            max(1e-6, expected)
+        )
     assert "auroc" in report["failure"]
     assert report["columns"]["auroc"]["max_delta"] == pytest.approx(0.25)
     assert report["columns"]["auroc"]["passed"] is False
