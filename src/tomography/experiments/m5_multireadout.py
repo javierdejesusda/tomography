@@ -418,12 +418,6 @@ _EXACT_GATE_COLUMNS = ("layers", "n_seeds")
 _GATE_ROUNDING = 1e-12
 
 
-GATE_ABS_TOL = 1e-6
-_EXACT_GATE_COLUMNS = ("layers", "n_seeds")
-# Slack for the rounding of a seed mean, far below any one-flip bound.
-_GATE_ROUNDING = 1e-12
-
-
 class GateCounts(NamedTuple):
     """Report counts of one gate row that bound a near-tie flip.
 
@@ -888,6 +882,14 @@ def _extract_task_cache(
     )
 
 
+def _cross_device(device: str | None, reference: str | None) -> bool:
+    """Whether two recorded devices are both known and differ.
+
+    A missing or empty device name keeps the strict same-device gate.
+    """
+    return bool(device and reference and device != reference)
+
+
 def _gate_counts(
     choices: Sequence[m2._Choice], m: int, items: StimulusSet
 ) -> GateCounts:
@@ -950,6 +952,9 @@ def _run_m2_gate(
         return None
     baseline_path = find_m2_run(config, Path(config.m2_root))
     baseline = RunDir.open(baseline_path)
+    device = run_dir.meta.get("device")
+    reference_device = baseline.meta.get("device")
+    cross_device = _cross_device(device, reference_device)
     stored = cast(dict[str, Any], baseline.read_json("table"))
     if stored["columns"] != list(m2.COLUMNS):
         raise ValueError(f"unexpected M2 table columns at {baseline_path}")
@@ -1040,6 +1045,8 @@ def _run_m2_gate(
                     gate_rows.extend(
                         m2._metric_rows(m2_cfg, plan.task, splits, entry)
                     )
+                    if not cross_device:
+                        continue
                     for m, (condition, items) in enumerate(
                         plan.report_items.items()
                     ):
@@ -1048,9 +1055,6 @@ def _run_m2_gate(
         finally:
             mr.close_memmap(mmap)
             del mmap
-    device = run_dir.meta.get("device")
-    reference_device = baseline.meta.get("device")
-    cross_device = device != reference_device
     names = [plan.task.name for plan in plans]
     report = m2_gate_report(
         gate_rows,

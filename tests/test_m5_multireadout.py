@@ -297,7 +297,7 @@ def test_m2_gate_tolerates_one_near_tie_flip_per_seed(column: str) -> None:
     assert summary["tolerance"] == pytest.approx(_ONE_FLIP[column])
 
 
-@pytest.mark.parametrize("column", ["auroc", "pair_accuracy", "recall"])
+@pytest.mark.parametrize("column", sorted(_ONE_FLIP))
 def test_m2_gate_fails_on_two_flips_in_every_seed(column: str) -> None:
     rows = _gate_rows()
     current = _shifted(rows, {column: 2 * _ONE_FLIP[column]})
@@ -333,6 +333,70 @@ def test_m2_gate_keeps_precision_strict_without_called_items(
     current = _shifted(rows, {"precision": 1e-3})
     with pytest.raises(ValueError, match="precision"):
         experiment.check_m2_equality(current, rows, counts=counts)
+
+
+def test_m2_gate_fails_on_a_missing_row() -> None:
+    rows = _gate_rows()
+    with pytest.raises(ValueError, match="missing=.*'max', 'best'"):
+        experiment.check_m2_equality(
+            rows[:2] + rows[3:], rows, counts=_counts(rows)
+        )
+
+
+def test_m2_gate_fails_on_an_extra_row() -> None:
+    rows = _gate_rows()
+    with pytest.raises(ValueError, match="extra=.*'max', 'best'"):
+        experiment.check_m2_equality(
+            rows, rows[:2] + rows[3:], counts=_counts(rows)
+        )
+
+
+def test_m2_gate_fails_on_a_duplicate_row() -> None:
+    rows = _gate_rows()
+    with pytest.raises(ValueError, match="duplicate M2 gate row"):
+        experiment.check_m2_equality(
+            [*rows, rows[0]], rows, counts=_counts(rows)
+        )
+
+
+def test_m2_gate_keeps_n_seeds_exact_across_devices() -> None:
+    rows = _gate_rows()
+    current = [list(r) for r in rows]
+    current[0][m2.COLUMNS.index("n_seeds")] = 9
+    with pytest.raises(ValueError, match="n_seeds: 9 vs 10"):
+        experiment.check_m2_equality(current, rows, counts=_counts(rows))
+
+
+@pytest.mark.parametrize("missing", [float("nan"), None])
+@pytest.mark.parametrize("side", ["current", "stored"])
+def test_m2_gate_fails_on_a_one_sided_missing_value(
+    missing: float | None, side: str
+) -> None:
+    rows = _gate_rows()
+    holed = [list(r) for r in rows]
+    holed[0][m2.COLUMNS.index("auroc")] = missing
+    current, stored = (holed, rows) if side == "current" else (rows, holed)
+    with pytest.raises(ValueError, match="auroc"):
+        experiment.check_m2_equality(current, stored, counts=_counts(rows))
+    report = experiment.m2_gate_report(holed, holed, counts=_counts(rows))
+    assert report["passed"] is True
+
+
+@pytest.mark.parametrize(
+    ("device", "reference", "expected"),
+    [
+        ("cuda:0 (NVIDIA L4)", "cuda:0 (RTX 4070)", True),
+        ("cuda:0 (RTX 4070)", "cuda:0 (RTX 4070)", False),
+        (None, "cuda:0 (RTX 4070)", False),
+        ("cuda:0 (NVIDIA L4)", None, False),
+        ("", "cuda:0 (RTX 4070)", False),
+        (None, None, False),
+    ],
+)
+def test_m2_gate_is_cross_device_only_with_two_known_devices(
+    device: str | None, reference: str | None, expected: bool
+) -> None:
+    assert experiment._cross_device(device, reference) is expected
 
 
 def test_m2_gate_fails_on_a_systematic_shift() -> None:
@@ -596,6 +660,7 @@ def _gate_end_to_end(
     *,
     auroc_shift: float = 0.0,
     reference_device: str | None = None,
+    drop_reference_device: bool = False,
 ) -> tuple[RunDir, RunDir, experiment.Config]:
     monkeypatch.setattr(tiny_qwen3.model.config, "max_position_embeddings", 512)
     sources: Mapping[str, Sequence[Example]] = {
@@ -637,10 +702,13 @@ def _gate_end_to_end(
             if row[2] == "logistic" and row[5] == "reader":
                 row[auroc_col] += auroc_shift
         m2_dir.write_json("table", table)
-    if reference_device is not None:
+    if reference_device is not None or drop_reference_device:
         meta_path = m2_dir.path / "meta.json"
         meta = json.loads(meta_path.read_text(encoding="utf-8"))
-        meta["device"] = reference_device
+        if drop_reference_device:
+            del meta["device"]
+        else:
+            meta["device"] = reference_device
         meta_path.write_text(json.dumps(meta), encoding="utf-8")
 
     # Patch m5 Config.m2_config to match this minimal M2 test run.
@@ -698,6 +766,24 @@ def test_m2_equality_gate_passes_end_to_end_on_tiny_qwen3(
         assert record["max_delta"] == 0.0, column
     for row in report["rows"]:
         assert row["columns"]["auroc"]["tolerance"] == 1e-6
+
+
+def test_m2_gate_stays_strict_without_a_reference_device(
+    tiny_qwen3: LoadedModel,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _, m5_dir, cfg = _gate_end_to_end(
+        tiny_qwen3, tmp_path, monkeypatch, drop_reference_device=True
+    )
+    experiment.run(cfg, m5_dir)
+    report = cast(dict[str, Any], m5_dir.read_json("m2_gate"))["sentiment"]
+    assert report["reference_device"] is None
+    assert report["cross_device"] is False
+    for row in report["rows"]:
+        assert row["counts"] is None
+        for column in _FLOAT_COLUMNS:
+            assert row["columns"][column]["tolerance"] == 1e-6
 
 
 def test_m2_gate_records_deltas_before_failing_end_to_end(
