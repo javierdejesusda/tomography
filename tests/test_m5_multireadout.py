@@ -504,20 +504,7 @@ def test_m2_gate_passes_the_colab_l4_values() -> None:
 def _no_repeats(
     n: int = 214, min_called: int | None = _MIN_CALLED
 ) -> experiment.GateCounts:
-    return experiment.GateCounts(
-        n_positive=n,
-        n_negative=n,
-        n_groups=n,
-        min_called=min_called,
-        both_label_pairs=0,
-        max_positive_copies=1,
-        max_negative_copies=1,
-        max_copies=1,
-        max_pair_copies=1,
-        self_pairs=0,
-        threshold_moves=(0,) * 10,
-        threshold_positive_moves=(0,) * 10,
-    )
+    return experiment.GateCounts(n, n, n, min_called)
 
 
 def test_gate_tolerances_without_repeats_equal_the_one_flip_bounds() -> None:

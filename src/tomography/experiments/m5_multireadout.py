@@ -538,7 +538,8 @@ def gate_tolerances(counts: GateCounts | None) -> dict[str, float]:
     floats = [c for c in m2.COLUMNS[6:] if c not in _EXACT_GATE_COLUMNS]
     if counts is None:
         return dict.fromkeys(floats, GATE_ABS_TOL)
-    n_pos, n_neg, n_groups = counts[:3]
+    n_pos, n_neg = counts.n_positive, counts.n_negative
+    n_groups = counts.n_groups
     if min(n_pos, n_neg, n_groups) < 1:
         raise ValueError(f"empty report counts for the M2 gate: {counts}")
     moves = counts.threshold_moves or (0,)
@@ -1059,9 +1060,10 @@ def _rows_digest(cache: _TaskCache, n_rows: int) -> str:
     )
     try:
         digest = hashlib.sha256()
-        for layer in range(cache.shape[0]):
-            rows = np.ascontiguousarray(mmap[layer, :, :n_rows, :])
-            digest.update(rows.tobytes())
+        for layer, readout in itertools.product(
+            range(cache.shape[0]), range(cache.shape[1])
+        ):
+            digest.update(mmap[layer, readout, :n_rows, :])
         return digest.hexdigest()
     finally:
         mr.close_memmap(mmap)
@@ -1155,7 +1157,7 @@ def _gate_counts(
         ),
         max_positive_copies=max(pos_copies.values(), default=0),
         max_negative_copies=max(neg_copies.values(), default=0),
-        max_copies=max(collections.Counter(prompts).values(), default=0),
+        max_copies=max((pos_copies + neg_copies).values(), default=0),
         max_pair_copies=max(groups.values(), default=0),
         self_pairs=self_pairs,
         threshold_moves=tuple(moves),
