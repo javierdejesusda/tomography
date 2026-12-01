@@ -18,7 +18,10 @@ UNSELECTED = frozenset(
         "P1",
         "P1 (sentiment)",
         "M2 shuffled-only run",
-        *(f"{exp} earlier run" for exp in ("C2", "C4", "C5", "M1", "P7")),
+        *(
+            f"{exp} earlier run"
+            for exp in ("C2", "C4", "C5", "M1", "P7", "I1 mechanism")
+        ),
     }
 )
 # M3 stage 2 reads these cell sets; the 1.7B pair ran it one task per run.

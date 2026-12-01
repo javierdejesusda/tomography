@@ -163,7 +163,9 @@ class Manifest:
         selected task alone or, with no task selected, those with the most
         tasks; the latest run (by start time) is taken for the experiments in
         `LATEST`; `i1` keeps the run of the selected stage (`1` by default,
-        the stage 1 tournament); any other cell must hold one run. The `m3`
+        the stage 1 tournament) and, of several mechanism runs, the latest
+        (a rerun at the frozen commit supersedes an earlier one); any other
+        cell must hold one run. The `m3`
         rule first keeps the runs of the selected `logistic_c` grid (the
         default grid unless another is selected), so a run of a wider grid
         never stands in for the default one, and of the selected `cell_head`
@@ -201,6 +203,8 @@ class Manifest:
         elif exp == "i1":
             stage = str(select.get("stage", I1_DEFAULT_STAGE))
             runs = [r for r in runs if str(r.config.get("stage")) == stage]
+            if stage == "mechanism" and len(runs) > 1:
+                runs = [max(runs, key=lambda r: r.started_at)]
         elif exp == "r8":
             runs = _only_task(runs, select.get("task", R8_DEFAULT_TASK))
         elif exp == "m3":

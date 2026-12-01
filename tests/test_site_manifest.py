@@ -98,6 +98,45 @@ def test_i1_is_selected_by_stage(tmp_path: Path) -> None:
     assert found.run("i1", "qwen3-0.6b-base", stage="2") is None
 
 
+def test_i1_takes_the_latest_of_several_mechanism_runs(tmp_path: Path) -> None:
+    _run(
+        tmp_path,
+        "i1",
+        "qwen3-0.6b-base",
+        "a1",
+        started="2026-11-29T12:27:19+00:00",
+        stage="mechanism",
+    )
+    _run(
+        tmp_path,
+        "i1",
+        "qwen3-0.6b-base",
+        "a2",
+        started="2026-11-28T22:24:31+00:00",
+        stage="mechanism",
+    )
+    found = manifest_module.Manifest(tmp_path)
+    assert found.run("i1", "qwen3-0.6b-base", stage="mechanism") == (
+        tmp_path / "i1" / "qwen3-0.6b-base" / "a1"
+    )
+
+
+def test_i1_with_two_runs_of_another_stage_is_ambiguous(
+    tmp_path: Path,
+) -> None:
+    _run(tmp_path, "i1", "qwen3-0.6b-base", "t1", stage=1)
+    _run(
+        tmp_path,
+        "i1",
+        "qwen3-0.6b-base",
+        "t2",
+        started="2026-11-29T00:00:00+00:00",
+        stage=1,
+    )
+    with pytest.raises(manifest_module.AmbiguousRunError, match="t1, t2"):
+        manifest_module.Manifest(tmp_path).run("i1", "qwen3-0.6b-base")
+
+
 def test_m2_skips_the_shuffled_only_runs(tmp_path: Path) -> None:
     full = _run(tmp_path, "m2", "qwen3-0.6b", "f1")
     _run(tmp_path, "m2", "qwen3-0.6b", "s1", reader_series=False)
