@@ -11,8 +11,9 @@ EXPERIMENT_ID = re.compile(r"[A-Z]+[0-9]+[a-z]?")
 RUN_READ = re.compile(EXPERIMENT_ID.pattern + " run read")
 # The sentiment-only P1 runs (superseded by the all-task runs), the M2
 # shuffled-only runs (which only supplement a full run) and the earlier runs of
-# the experiments that take their latest run stay committed, but the default
-# selection of `Manifest.run` does not pick them.
+# the experiments (or the I1 mechanism stage) that take their latest run stay
+# committed, but the selection of their row (the default one, or the one
+# `SELECTIONS` names for the row without " earlier run") does not pick them.
 UNSELECTED = frozenset(
     {
         "P1",
@@ -197,7 +198,8 @@ def test_an_unselected_row_names_a_committed_run_the_default_skips() -> None:
     for label, model, named in rows:
         exp = label.split()[0].lower()
         committed = [run.path.name for run in found.runs(exp, model)]
-        chosen = found.run(exp, model)
+        selection = SELECTIONS.get(label.removesuffix(" earlier run"), {})
+        chosen = found.run(exp, model, **selection)
         if named not in committed or (chosen and chosen.name == named):
             problems.append(f"{label}/{model}: {named}")
     assert rows
