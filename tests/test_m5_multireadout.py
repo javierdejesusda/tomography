@@ -965,10 +965,47 @@ def test_copy_thresholds_cover_every_order_of_select_copies(seed: int) -> None:
     noise = 1e-7 * rng.standard_normal(len(texts))
     scores_arr[copies] += noise[copies]
     reachable = experiment.copy_thresholds(scores_arr, labels_arr, texts)
+    spans = list(zip(reachable[1::2], reachable[2::2], strict=True))
     for threshold in _brute_thresholds(scores_arr, labels_arr, texts):
-        assert min(abs(threshold - r) for r in reachable) <= 1e-6 or (
-            threshold == -math.inf and -math.inf in reachable
+        # Exact: a threshold between two copies of one prompt lies inside a
+        # reachable span; any other must be returned as it is.
+        assert threshold in reachable or any(
+            low < threshold < high for low, high in spans
         ), (threshold, reachable)
+
+
+def test_copy_thresholds_take_the_midpoint_of_raw_scores_beside_copies() -> (
+    None
+):
+    # Here the copies of A are 0, 0, 1 (threshold 1.75); on another device
+    # they may come as 1, 0, 0, which puts the threshold at (2 + 10) / 2.
+    scores = np.array([0.0, 1.0, 1.5, 2.0, 10.0])
+    labels = np.array([0, 0, 0, 1, 1], dtype=np.int64)
+    prompts = ["u0", "A", "A", "A", "u4"]
+    assert experiment.copy_thresholds(scores, labels, prompts) == [
+        6.0,
+        1.0,
+        2.0,
+    ]
+
+
+def test_copy_thresholds_keep_a_threshold_that_no_order_moves() -> None:
+    scores = np.array([0.0, 1.0, 2.0, 10.0])
+    labels = np.array([0, 0, 0, 1], dtype=np.int64)
+    prompts = ["u0", "A", "A", "u3"]
+    assert experiment.copy_thresholds(scores, labels, prompts) == [6.0]
+
+
+def test_copy_thresholds_do_not_merge_copies_with_a_neighbor_score() -> None:
+    # The mean of three 0.1 copies rounds to the next float, the score of u.
+    above = float(np.nextafter(0.1, 1.0))
+    assert np.mean([0.1, 0.1, 0.1]) == above
+    scores = np.array([0.1, 0.1, 0.1, above, 0.5])
+    labels = np.array([0, 0, 0, 1, 1], dtype=np.int64)
+    prompts = ["A", "A", "A", "u", "v"]
+    assert experiment.copy_thresholds(scores, labels, prompts) == [
+        (0.1 + above) / 2
+    ]
 
 
 def test_copy_thresholds_without_copies_return_the_threshold() -> None:

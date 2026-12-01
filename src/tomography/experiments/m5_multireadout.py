@@ -679,8 +679,11 @@ def copy_thresholds(
     `gate_tolerances`), so on another device they may come in any order,
     also relative to any item whose score lies between them. A cluster is
     the span of one prompt's copies (merged with overlapping spans) and
-    every item inside it. With every cluster tied at its mean, splits
-    outside the clusters keep their objective whatever the order. A split
+    every item inside it. With every cluster tied at its lowest score (a
+    key no other score can share), splits outside the clusters keep their
+    objective whatever the order, and the threshold of such a split is the
+    midpoint of the raw scores beside it, as in `stats.threshold_metrics`.
+    A split
     inside a cluster that holds both labels adds at most its negatives
     times P over the split that calls the whole cluster positive (all
     positives on top). So the reachable best splits are the best split
@@ -718,12 +721,15 @@ def copy_thresholds(
         np.flatnonzero((raw >= low) & (raw <= high)) for low, high in merged
     ]
     for idx in clusters:
-        tied[idx] = raw[idx].mean()
+        tied[idx] = raw[idx].min()
     values, objective = _split_objective(tied, positive)
     best = int(np.argmax(objective))
-    reachable = [
-        -math.inf if best == 0 else float((values[best - 1] + values[best]) / 2)
-    ]
+    if best == 0:
+        reachable = [-math.inf]
+    else:
+        below = raw[tied == values[best - 1]].max()
+        above = raw[tied == values[best]].min()
+        reachable = [float((below + above) / 2)]
     n_positive = int(positive.sum())
     for idx in clusters:
         if positive[idx].all() or not positive[idx].any():
