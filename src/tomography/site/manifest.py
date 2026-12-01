@@ -17,6 +17,7 @@ P1_DEFAULT_METHOD = "logistic"
 P9D_DEFAULT_TEMPLATE = "fewshot"
 R8_DEFAULT_TASK = "obqa"
 I1_DEFAULT_STAGE = "1"
+I1_LATEST_STAGE = "mechanism"
 M3_DEFAULT_CELL_SETS = "prompt"
 M3_DEFAULT_LOGISTIC_C = "0.01,0.1,1,10"
 M3_DEFAULT_CELL_HEAD = "linear"
@@ -52,7 +53,7 @@ def _load(path: Path) -> RunInfo:
         config = json.loads(config_file.read_text(encoding="utf-8"))
     else:
         config = meta.get("config", {})
-    return RunInfo(path, config, str(meta.get("started_at", "")))
+    return RunInfo(path, config, str(meta.get("started_at") or ""))
 
 
 def _n_tasks(run: RunInfo) -> int:
@@ -63,6 +64,18 @@ def _most_tasks(runs: list[RunInfo]) -> list[RunInfo]:
     """Keeps the runs that read the most tasks."""
     most = max(map(_n_tasks, runs), default=0)
     return [r for r in runs if _n_tasks(r) == most]
+
+
+def _latest(runs: list[RunInfo]) -> list[RunInfo]:
+    """Keeps the runs that started last.
+
+    A tie, or a run with no start time, keeps the tied or all runs, so the
+    cell stays ambiguous instead of picking one silently.
+    """
+    if any(not r.started_at for r in runs):
+        return runs
+    last = max(r.started_at for r in runs)
+    return [r for r in runs if r.started_at == last]
 
 
 def _only_task(runs: list[RunInfo], task: str) -> list[RunInfo]:
@@ -163,7 +176,10 @@ class Manifest:
         selected task alone or, with no task selected, those with the most
         tasks; the latest run (by start time) is taken for the experiments in
         `LATEST`; `i1` keeps the run of the selected stage (`1` by default,
-        the stage 1 tournament); any other cell must hold one run. The `m3`
+        the stage 1 tournament) and, of several mechanism runs, the latest
+        (a rerun at the frozen commit supersedes an earlier one); a tie or a
+        run with no start time leaves the latest rule ambiguous; any other
+        cell must hold one run. The `m3`
         rule first keeps the runs of the selected `logistic_c` grid (the
         default grid unless another is selected), so a run of a wider grid
         never stands in for the default one, and of the selected `cell_head`
@@ -201,6 +217,8 @@ class Manifest:
         elif exp == "i1":
             stage = str(select.get("stage", I1_DEFAULT_STAGE))
             runs = [r for r in runs if str(r.config.get("stage")) == stage]
+            if stage == I1_LATEST_STAGE:
+                runs = _latest(runs)
         elif exp == "r8":
             runs = _only_task(runs, select.get("task", R8_DEFAULT_TASK))
         elif exp == "m3":
@@ -227,8 +245,8 @@ class Manifest:
                 runs = _only_task(runs, select["task"])
             else:
                 runs = _most_tasks(runs)
-        elif exp in LATEST and len(runs) > 1:
-            runs = [max(runs, key=lambda r: r.started_at)]
+        elif exp in LATEST:
+            runs = _latest(runs)
         if not runs:
             return None
         if len(runs) > 1:
