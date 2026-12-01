@@ -906,11 +906,12 @@ def test_copy_thresholds_without_copies_return_the_threshold() -> None:
     ]
 
 
-def test_run_gates_every_task_before_any_fitting(
+def _gated_run(
     tiny_qwen3: LoadedModel,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-) -> None:
+    tasks: tuple[str, ...],
+) -> tuple[experiment.Config, RunDir, list[str]]:
     sources: Mapping[str, Sequence[Example]] = {
         "sst2": _synthetic_sentiment(n_train=140, n_val=12),
         "ethics_utility": _synthetic_utility(n_pairs=70, n_eval=8),
@@ -950,7 +951,7 @@ def test_run_gates_every_task_before_any_fitting(
     monkeypatch.setattr(experiment, "_stage1_fit_and_oof_multi", fail_fit)
     cfg = experiment.Config(
         model="tiny-qwen3",
-        tasks=("sentiment", "utility"),
+        tasks=tasks,
         sizes=(6,),
         draws_by_size=(1,),
         n_gate_seeds=1,
@@ -970,9 +971,51 @@ def test_run_gates_every_task_before_any_fitting(
         n_boot=20,
     )
     run_dir = RunDir.create(cfg, out_root=tmp_path / "runs")
+    return cfg, run_dir, events
+
+
+def test_run_gates_every_task_before_any_fitting(
+    tiny_qwen3: LoadedModel,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cfg, run_dir, events = _gated_run(
+        tiny_qwen3, tmp_path, monkeypatch, ("sentiment", "utility")
+    )
     with pytest.raises(ValueError, match=r"'utility', 'original', 'last'"):
         experiment.run(cfg, run_dir)
     assert events == ["gate:sentiment", "gate:utility"]
+
+
+def test_run_refuses_to_fit_rows_that_differ_from_the_gated_rows(
+    tiny_qwen3: LoadedModel,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cfg, run_dir, events = _gated_run(
+        tiny_qwen3, tmp_path, monkeypatch, ("sentiment",)
+    )
+    extract = experiment._extract_task_cache
+    caches: list[Any] = []
+
+    def drifting_extract(*args: Any, **kwargs: Any) -> Any:
+        cache = extract(*args, **kwargs)
+        caches.append(cache)
+        if len(caches) == 2:
+            mmap = np.memmap(
+                cache.mmap_path, dtype=np.float32, mode="r+", shape=cache.shape
+            )
+            mmap[0, 0, 0, 0] += 1.0
+            mmap.flush()
+            del mmap
+        return cache
+
+    monkeypatch.setattr(experiment, "_extract_task_cache", drifting_extract)
+    with pytest.raises(ValueError, match=r"sentiment.*differ from the rows"):
+        experiment.run(cfg, run_dir)
+    assert events == ["gate:sentiment"]
+    assert len(caches) == 2
+    assert not caches[1].mmap_path.exists()
 
 
 def test_m5_end_to_end_run_and_plot_on_tiny_qwen3(

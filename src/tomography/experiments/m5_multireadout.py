@@ -1,6 +1,7 @@
 """M5: large-N incremental multi-readout neural readers and layer ensembles."""
 
 import collections
+from collections.abc import Hashable
 from collections.abc import Mapping
 from collections.abc import Sequence
 import dataclasses
@@ -596,7 +597,7 @@ def _split_objective(
 
 
 def copy_thresholds(
-    scores: Scores, labels: Indices, texts: Sequence[str]
+    scores: Scores, labels: Indices, prompts: Sequence[Hashable]
 ) -> list[float]:
     """Balanced thresholds that the order of repeated select texts reaches.
 
@@ -614,17 +615,18 @@ def copy_thresholds(
     Args:
         scores: Select scores of one seed, shape (n,).
         labels: Select labels of 0 and 1, shape (n,), both present.
-        texts: Select prompt of each score; equal texts are copies.
+        prompts: Select prompt of each score; equal prompts are copies.
 
     Returns:
         The threshold with every both-label text tied first, then the
-        score of each both-label text whose order can win the split.
+        lowest and highest copy score of each both-label text whose order
+        can win the split.
     """
     positive = np.asarray(labels) == 1
     tied = np.asarray(scores, dtype=np.float64).copy()
-    rows: dict[str, list[int]] = {}
-    for i, text in enumerate(texts):
-        rows.setdefault(text, []).append(i)
+    rows: dict[Hashable, list[int]] = {}
+    for i, prompt in enumerate(prompts):
+        rows.setdefault(prompt, []).append(i)
     mixed = [
         idx
         for idx in rows.values()
@@ -642,7 +644,8 @@ def copy_thresholds(
         split = int(np.searchsorted(values, tied[idx[0]]))
         n_negative = int(np.count_nonzero(~positive & (tied == values[split])))
         if objective[split] + n_negative * n_positive >= objective[best]:
-            reachable.append(float(values[split]))
+            copies = np.asarray(scores, dtype=np.float64)[idx]
+            reachable.extend((float(copies.min()), float(copies.max())))
     return reachable
 
 
@@ -1041,6 +1044,30 @@ def _extract_task_cache(
     )
 
 
+def _rows_digest(cache: _TaskCache, n_rows: int) -> str:
+    """SHA-256 of the first `n_rows` cache rows of every layer and readout.
+
+    Args:
+        cache: Activation cache to read.
+        n_rows: Leading rows to hash (the gate, select and report rows).
+
+    Returns:
+        The hex digest.
+    """
+    mmap = np.memmap(
+        cache.mmap_path, dtype=np.float32, mode="r", shape=cache.shape
+    )
+    try:
+        digest = hashlib.sha256()
+        for layer in range(cache.shape[0]):
+            rows = np.ascontiguousarray(mmap[layer, :, :n_rows, :])
+            digest.update(rows.tobytes())
+        return digest.hexdigest()
+    finally:
+        mr.close_memmap(mmap)
+        del mmap
+
+
 def _cross_device(device: str | None, reference: str | None) -> bool:
     """Whether two recorded devices are both known and differ.
 
@@ -1053,13 +1080,13 @@ def _gate_counts(
     choices: Sequence[m2._Choice],
     m: int,
     items: StimulusSet,
-    select_texts: Sequence[str],
+    select_items: StimulusSet,
 ) -> GateCounts:
     """Report counts of one gate row for `gate_tolerances`.
 
-    Copies are keyed by prompt text: the model reads only the text, so
-    equal texts give equal scores up to batching noise (the span picks
-    tokens, not the prompt). Each seed calls a report item positive above
+    Copies are keyed by (text, response span), as the extractor
+    deduplicates them: equal keys give equal scores up to batching noise.
+    Each seed calls a report item positive above
     the balanced threshold of its select scores, as `m2._seed_metrics`
     does, and `copy_thresholds` gives the thresholds the order of the
     select copies can reach.
@@ -1068,13 +1095,17 @@ def _gate_counts(
         choices: The seeds of the recomputed row.
         m: Index of the report condition.
         items: Report items of the condition.
-        select_texts: Select prompt of each select score.
+        select_items: Select items of the gate.
 
     Returns:
         The counts of the row.
     """
     labels = items.labels
     positive = labels == 1
+    prompts = list(zip(items.texts, items.response_spans, strict=True))
+    select_prompts = list(
+        zip(select_items.texts, select_items.response_spans, strict=True)
+    )
     called: list[int] = []
     moves: list[int] = []
     positive_moves: list[int] = []
@@ -1087,27 +1118,29 @@ def _gate_counts(
         crossed = [
             (scores > min(threshold, other)) & (scores <= max(threshold, other))
             for other in copy_thresholds(
-                choice.select, choice.select_labels, select_texts
+                choice.select, choice.select_labels, select_prompts
             )
         ]
         moves.append(max(int(np.count_nonzero(c)) for c in crossed))
         positive_moves.append(
             max(int(np.count_nonzero(c & positive)) for c in crossed)
         )
-    texts_by_label = [
+    copies_by_label = [
         collections.Counter(
-            t for t, y in zip(items.texts, labels, strict=True) if y == label
+            p for p, y in zip(prompts, labels, strict=True) if y == label
         )
         for label in (0, 1)
     ]
-    neg_copies, pos_copies = texts_by_label
-    groups: collections.Counter[tuple[tuple[int, str], ...]] = (
+    neg_copies, pos_copies = copies_by_label
+    groups: collections.Counter[tuple[tuple[int, Hashable], ...]] = (
         collections.Counter()
     )
     self_pairs = 0
     for row in items.groups:
         members = tuple(
-            sorted((int(labels[i]), items.texts[i]) for i in row if i >= 0)
+            sorted(
+                ((int(labels[i]), prompts[i]) for i in row if i >= 0), key=repr
+            )
         )
         groups[members] += 1
         by_label = [{t for y, t in members if y == label} for label in (0, 1)]
@@ -1120,10 +1153,10 @@ def _gate_counts(
         both_label_pairs=sum(
             pos_copies[t] * neg_copies[t] for t in pos_copies & neg_copies
         ),
-        max_positive_copies=max(pos_copies.values()),
-        max_negative_copies=max(neg_copies.values()),
-        max_copies=max(collections.Counter(items.texts).values()),
-        max_pair_copies=max(groups.values()),
+        max_positive_copies=max(pos_copies.values(), default=0),
+        max_negative_copies=max(neg_copies.values(), default=0),
+        max_copies=max(collections.Counter(prompts).values(), default=0),
+        max_pair_copies=max(groups.values(), default=0),
         self_pairs=self_pairs,
         threshold_moves=tuple(moves),
         threshold_positive_moves=tuple(positive_moves),
@@ -1265,7 +1298,7 @@ def _run_m2_gate(
                     ):
                         key = (plan.task.name, condition, readout, rule)
                         counts[key] = _gate_counts(
-                            ch_list, m, items, plan.select_items.texts
+                            ch_list, m, items, plan.select_items
                         )
         finally:
             mr.close_memmap(mmap)
@@ -2562,6 +2595,7 @@ def run(config: Config, run_dir: RunDir) -> None:
         prefix="m5_cache_", ignore_cleanup_errors=True
     ) as tmp_name:
         scratch_dir = Path(tmp_name)
+        t_setup = time.perf_counter()
         loaded = load_model(config.model, dtype=torch.float32)
         layers = (
             tuple(range(1, loaded.n_layers + 1))
@@ -2584,9 +2618,11 @@ def run(config: Config, run_dir: RunDir) -> None:
                     width=loaded.d_model,
                     total_vram_bytes=total_vram,
                 )
-        # Gate every task before any fit: a gate-only cache holds the exact
-        # M2-batched gate, select and report rows, which the full cache
-        # below extracts again with the same code path and batching.
+        timings["phase1_extract_s"] += time.perf_counter() - t_setup
+        # Gate every task before any fit. A gate-only cache holds the exact
+        # M2-batched gate, select and report rows; the full cache below
+        # extracts them again first, and must reproduce them bit for bit.
+        gated: dict[str, str] = {}
         if config.m2_root is not None:
             for plan in plans:
                 t_gate = time.perf_counter()
@@ -2597,29 +2633,46 @@ def run(config: Config, run_dir: RunDir) -> None:
                     m2_ref = _run_m2_gate(
                         config, layers, [plan], [gate_cache], run_dir, gate_log
                     )
+                    gated[plan.task.name] = _rows_digest(
+                        gate_cache, gate_cache.shape[2]
+                    )
                 finally:
                     gate_cache.mmap_path.unlink(missing_ok=True)
                 gate_elapsed = time.perf_counter() - t_gate
                 timings["m2_gate_s"] += gate_elapsed
                 print(
                     f"[m5] {config.model} task={plan.task.name} "
-                    f"gate={gate_elapsed:.1f}s",
+                    f"gate={gate_elapsed:.1f}s (extract and check)",
                     flush=True,
                 )
+        # The model of the setup serves the first extraction.
+        first: LoadedModel | None = loaded
         del loaded
-        gc.collect()
         for plan in plans:
             task_name = plan.task.name
             t_p1 = time.perf_counter()
-            loaded = load_model(config.model, dtype=torch.float32)
+            model = (
+                first
+                if first is not None
+                else load_model(config.model, dtype=torch.float32)
+            )
+            first = None
             cache = _extract_task_cache(
-                config, loaded, layers, plan, scratch_dir
+                config, model, layers, plan, scratch_dir
             )
             # Free the LLM completely before Phase 2 GPU probe fitting.
-            del loaded
+            del model
             gc.collect()
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
+            if task_name in gated:
+                n_gated = max(s.stop for s in cache.report_slices.values())
+                if _rows_digest(cache, n_gated) != gated[task_name]:
+                    cache.mmap_path.unlink(missing_ok=True)
+                    raise ValueError(
+                        f"M5 rows of {task_name} differ from the rows the "
+                        "M2 gate checked"
+                    )
             extract_elapsed = time.perf_counter() - t_p1
             timings["phase1_extract_s"] += extract_elapsed
             print(
