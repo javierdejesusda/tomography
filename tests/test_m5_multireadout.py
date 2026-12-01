@@ -17,6 +17,7 @@ import pytest
 from tomography import cli
 from tomography.datasets.records import Example
 from tomography.datasets.records import Split
+from tomography.datasets.stimulus import StimulusSet
 from tomography.experiments import m2_readers as m2
 from tomography.experiments import m5_multireadout as experiment
 from tomography.experiments.base import RunDir
@@ -252,12 +253,16 @@ def _gate_rows(values: Sequence[float] | None = None) -> list[list[Any]]:
     ]
 
 
+def _called(min_called: int | None) -> tuple[int, ...]:
+    return () if min_called is None else (min_called,) * 10
+
+
 def _counts(
     rows: Sequence[Sequence[Any]], min_called: int | None = _MIN_CALLED
 ) -> dict[tuple[str, str, str, str], experiment.GateCounts]:
     return {
         (row[0], row[1], row[3], row[4]): _GATE_COUNTS._replace(
-            min_called=min_called
+            called=_called(min_called)
         )
         for row in rows
     }
@@ -314,7 +319,7 @@ def test_m2_gate_tolerates_one_precision_crossing_per_seed() -> None:
     assert report["passed"] is True
     precision = report["columns"]["precision"]
     assert precision["tolerance"] == pytest.approx(1 / _MIN_CALLED)
-    assert report["rows"][0]["counts"]["min_called"] == _MIN_CALLED
+    assert report["rows"][0]["counts"]["called"] == (_MIN_CALLED,) * 10
 
 
 def test_m2_gate_fails_on_two_precision_crossings_in_every_seed() -> None:
@@ -328,7 +333,7 @@ def test_m2_gate_summary_names_the_failing_row() -> None:
     rows = _gate_rows()
     counts = _counts(rows)
     tight = (rows[1][0], rows[1][1], rows[1][3], rows[1][4])
-    counts[tight] = _GATE_COUNTS._replace(min_called=400)
+    counts[tight] = _GATE_COUNTS._replace(called=_called(400))
     current = [list(r) for r in rows]
     precision = m2.COLUMNS.index("precision")
     current[0][precision] += 0.004
@@ -344,9 +349,9 @@ def test_m2_gate_summary_names_the_failing_row() -> None:
 @pytest.mark.parametrize(
     "counts",
     [
-        experiment.GateCounts(0, 214, 214, 200),
-        experiment.GateCounts(214, 0, 214, 200),
-        experiment.GateCounts(214, 214, 0, 200),
+        experiment.GateCounts(0, 214, 214, (200,)),
+        experiment.GateCounts(214, 0, 214, (200,)),
+        experiment.GateCounts(214, 214, 0, (200,)),
     ],
 )
 def test_m2_gate_rejects_empty_report_counts(
@@ -504,7 +509,13 @@ def test_m2_gate_passes_the_colab_l4_values() -> None:
 def _no_repeats(
     n: int = 214, min_called: int | None = _MIN_CALLED
 ) -> experiment.GateCounts:
-    return experiment.GateCounts(n, n, n, min_called)
+    return experiment.GateCounts(n, n, n, _called(min_called))
+
+
+def _precision_bound(called: int, crossing: int) -> float:
+    if called < crossing:
+        return 1.0
+    return sum(1 / (called - j) for j in range(crossing))
 
 
 def test_gate_tolerances_without_repeats_equal_the_one_flip_bounds() -> None:
@@ -516,15 +527,15 @@ def test_gate_tolerances_without_repeats_equal_the_one_flip_bounds() -> None:
 def test_gate_tolerances_scale_one_flip_by_repeated_texts() -> None:
     counts = _no_repeats(256, min_called=142)._replace(
         both_label_pairs=8,
+        max_tie_pairs=7,
         max_positive_copies=3,
-        max_negative_copies=2,
         max_copies=3,
         max_pair_copies=2,
         self_pairs=1,
     )
     tolerances = experiment.gate_tolerances(counts)
     pair = (1 + 2) / 256
-    area = (8 + 3 * 2) / (256 * 256)
+    area = (8 + 7) / (256 * 256)
     assert tolerances == {
         "pair_accuracy": pair,
         "pair_lo": pair,
@@ -533,7 +544,7 @@ def test_gate_tolerances_scale_one_flip_by_repeated_texts() -> None:
         "auroc_lo": area,
         "auroc_hi": area,
         "accuracy": 3 / 512,
-        "precision": 3 / (142 - 3 + 1),
+        "precision": _precision_bound(142, 3),
         "recall": 3 / 256,
         "f1": 2 * 3 / 257,
         "tpr_at_fpr": 3 / 256,
@@ -543,7 +554,6 @@ def test_gate_tolerances_scale_one_flip_by_repeated_texts() -> None:
 def test_gate_tolerances_count_threshold_moves_of_select_copies() -> None:
     counts = _no_repeats(256, min_called=182)._replace(
         max_positive_copies=3,
-        max_negative_copies=2,
         max_copies=3,
         threshold_moves=(0,) * 9 + (44,),
         threshold_positive_moves=(0,) * 9 + (22,),
@@ -552,24 +562,90 @@ def test_gate_tolerances_count_threshold_moves_of_select_copies() -> None:
     assert tolerances["recall"] == pytest.approx((2.2 + 3) / 256)
     assert tolerances["accuracy"] == pytest.approx((4.4 + 3) / 512)
     assert tolerances["f1"] == pytest.approx(2 * (4.4 + 3) / 257)
-    assert tolerances["precision"] == pytest.approx(47 / (182 - 47 + 1))
+    per_seed = [_precision_bound(182, 3)] * 9 + [_precision_bound(182, 47)]
+    assert tolerances["precision"] == pytest.approx(sum(per_seed) / 10)
     assert tolerances["tpr_at_fpr"] == pytest.approx(3 / 256)
 
 
-@pytest.mark.parametrize("min_called", [2, None])
-def test_gate_tolerances_keep_precision_strict_below_the_moved_items(
-    min_called: int | None,
+@pytest.mark.parametrize(
+    ("called", "expected"),
+    [
+        ((2,) * 10, 1.0),
+        ((), 1e-6),
+        ((0,) + (200,) * 9, 1e-6),
+    ],
+)
+def test_gate_tolerances_cap_precision_and_stay_strict_without_calls(
+    called: tuple[int, ...], expected: float
 ) -> None:
-    counts = _no_repeats(256, min_called=min_called)._replace(max_copies=3)
-    assert experiment.gate_tolerances(counts)["precision"] == 1e-6
+    counts = _no_repeats(256)._replace(called=called, max_copies=3)
+    assert experiment.gate_tolerances(counts)["precision"] == expected
+
+
+def test_gate_tolerances_bound_precision_seed_by_seed() -> None:
+    counts = _no_repeats(256)._replace(
+        called=(17,) + (200,) * 9,
+        threshold_moves=(0,) * 9 + (20,),
+        threshold_positive_moves=(0,) * 10,
+    )
+    per_seed = (
+        [1 / 17] + [1 / 200] * 8 + [sum(1 / (200 - j) for j in range(21))]
+    )
+    precision = experiment.gate_tolerances(counts)["precision"]
+    assert precision == pytest.approx(sum(per_seed) / 10)
+
+
+def _stimuli(
+    rows: Sequence[tuple[str, int]], groups: Sequence[Sequence[int]]
+) -> StimulusSet:
+    return StimulusSet(
+        texts=tuple(text for text, _ in rows),
+        response_spans=tuple(None for _ in rows),
+        concept_spans=tuple(None for _ in rows),
+        labels=np.array([label for _, label in rows], dtype=np.int64),
+        pairs=np.array(groups, dtype=np.int64),
+        groups=np.array(groups, dtype=np.int64),
+        uids=tuple(f"u{i}" for i in range(len(rows))),
+    )
+
+
+def test_copy_counts_bound_one_tie_between_two_both_label_texts() -> None:
+    items = _stimuli(
+        [("A", 1), ("B", 0), ("B", 1), ("A", 0), ("C", 1), ("D", 0)],
+        [[0, 1], [2, 3], [4, 5]],
+    )
+    counts = experiment.copy_counts(items)
+    assert counts[:3] == (3, 3, 3)
+    assert counts.both_label_pairs == 2
+    assert counts.max_tie_pairs == 2
+    assert counts.max_pair_copies == 2
+    assert counts.max_positive_copies == 1
+    assert counts.max_copies == 2
+    assert counts.self_pairs == 0
+
+
+def test_copy_counts_without_repeats_give_the_one_flip_bounds() -> None:
+    items = _stimuli([("A", 1), ("B", 0), ("C", 1), ("D", 0)], [[0, 1], [2, 3]])
+    counts = experiment.copy_counts(items)._replace(called=(5,))
+    assert experiment.gate_tolerances(counts) == {
+        "pair_accuracy": 1 / 2,
+        "pair_lo": 1 / 2,
+        "pair_hi": 1 / 2,
+        "auroc": 1 / 4,
+        "auroc_lo": 1 / 4,
+        "auroc_hi": 1 / 4,
+        "accuracy": 1 / 4,
+        "precision": 1 / 5,
+        "recall": 1 / 2,
+        "f1": 2 / 3,
+        "tpr_at_fpr": 1 / 2,
+    }
 
 
 def test_m2_gate_fails_beyond_the_repeated_text_bound() -> None:
     rows = _gate_rows()
     counts = {
-        key: _no_repeats()._replace(
-            both_label_pairs=8, max_positive_copies=3, max_negative_copies=2
-        )
+        key: _no_repeats()._replace(both_label_pairs=8, max_tie_pairs=6)
         for key in _counts(rows)
     }
     bound = (8 + 6) / (214 * 214)
@@ -734,16 +810,19 @@ _UTILITY_DELTAS: dict[tuple[str, str, str], tuple[int, dict[str, float]]] = {
     ),
 }
 # Real repeats of the utility report sets (256 pairs, prompts keyed by
-# text): both-label pairs B and the largest positive, negative and total
-# copy counts of one text. No pair repeats and no pair holds one text twice.
+# text and span): both-label pairs B, the most positive/negative copy pairs
+# one tie between two texts reorders, and the largest positive and total
+# copy counts of one prompt. No pair repeats and no pair holds one prompt
+# twice.
 _UTILITY_REPEATS = {
-    "original": (8, 3, 2, 3),
-    "random": (4, 2, 2, 2),
-    "against": (0, 3, 2, 3),
+    "original": (8, 6, 3, 3),
+    "random": (4, 4, 2, 2),
+    "against": (0, 6, 3, 3),
 }
 # Positive report items the select threshold moved in one seed of the
-# `max`/`top_k` cells, read off the recall deltas (22, 21 and 22 positive
-# calls over 10 seeds): the run did not record per-seed moves.
+# `max`/`top_k` cells, read off the recall deltas themselves (22, 21 and 22
+# positive calls over 10 seeds): the run recorded no per-seed moves, so
+# these values are circular and only exercise the tolerance arithmetic.
 _UTILITY_POSITIVE_MOVES = {"original": 22, "random": 21, "against": 22}
 
 
@@ -777,7 +856,7 @@ def _utility_case(
         for column, delta in deltas.items():
             moved[m2.COLUMNS.index(column)] += delta
         current.append(moved)
-        both, c_pos, c_neg, c_all = _UTILITY_REPEATS[condition]
+        both, ties, c_pos, c_all = _UTILITY_REPEATS[condition]
         positive_moves = (0,) * 10
         all_moves = (0,) * 10
         if with_moves and (readout, rule) == ("max", "top_k"):
@@ -788,8 +867,8 @@ def _utility_case(
             256, min_called=min_called
         )._replace(
             both_label_pairs=both,
+            max_tie_pairs=ties,
             max_positive_copies=c_pos,
-            max_negative_copies=c_neg,
             max_copies=c_all,
             threshold_moves=all_moves,
             threshold_positive_moves=positive_moves,
@@ -798,13 +877,22 @@ def _utility_case(
 
 
 def test_m2_gate_passes_the_real_colab_l4_utility_deltas() -> None:
+    """Checks the `gate_tolerances` arithmetic on the real utility deltas.
+
+    The deltas, copy counts and fewest calls are real, but the per-seed
+    threshold moves are read off the recall deltas they must cover, so
+    this test is circular for `copy_thresholds`: it only shows that the
+    formulas cover the real deltas once the moves are known. The Colab
+    pilot checks `copy_thresholds` on real scores, and its m2_gate.json
+    records every per-seed value.
+    """
     current, stored, counts = _utility_case(with_moves=True)
     with pytest.raises(ValueError, match="utility"):
         experiment.check_m2_equality(
             current,
             stored,
             counts={
-                k: _no_repeats(256, c.min_called) for k, c in counts.items()
+                k: _no_repeats(256, min(c.called)) for k, c in counts.items()
             },
         )
     report = experiment.check_m2_equality(current, stored, counts=counts)
@@ -848,8 +936,9 @@ def _brute_thresholds(
     ):
         noisy = scores.copy()
         for idx, order in zip(repeated, orders, strict=True):
+            values = np.sort(scores[idx])
             for rank, j in enumerate(order):
-                noisy[idx[j]] = scores[idx[0]] + 1e-9 * rank
+                noisy[idx[j]] = values[rank]
         found.add(
             stats.threshold_metrics(noisy, labels, noisy, labels).threshold
         )
@@ -864,20 +953,18 @@ def test_copy_thresholds_cover_every_order_of_select_copies(seed: int) -> None:
     texts = [f"t{i}" for i in range(n_unique)]
     labels = list(rng.integers(0, 2, n_unique))
     scores = list(base)
-    for i in rng.choice(n_unique, size=3, replace=False):
-        texts.append(texts[i])
-        labels.append(1 - labels[i])
-        scores.append(base[i])
+    for i in rng.choice(n_unique, size=4, replace=False):
+        for _ in range(int(rng.integers(1, 3))):
+            texts.append(texts[i])
+            labels.append(int(rng.integers(0, 2)))
+            scores.append(base[i])
     labels_arr = np.asarray(labels, dtype=np.int64)
     labels_arr[:2] = (0, 1)
     scores_arr = np.asarray(scores, dtype=np.float64)
+    copies = np.asarray([t in texts[:i] for i, t in enumerate(texts)])
+    noise = 1e-7 * rng.standard_normal(len(texts))
+    scores_arr[copies] += noise[copies]
     reachable = experiment.copy_thresholds(scores_arr, labels_arr, texts)
-    assert (
-        reachable[0]
-        == stats.threshold_metrics(
-            scores_arr, labels_arr, scores_arr, labels_arr
-        ).threshold
-    )
     for threshold in _brute_thresholds(scores_arr, labels_arr, texts):
         assert min(abs(threshold - r) for r in reachable) <= 1e-6 or (
             threshold == -math.inf and -math.inf in reachable
@@ -974,7 +1061,7 @@ def test_run_gates_every_task_before_any_fitting(
     assert events == ["gate:sentiment", "gate:utility"]
 
 
-def test_run_refuses_to_fit_rows_that_differ_from_the_gated_rows(
+def test_run_fits_the_gated_rows_without_extracting_them_again(
     tiny_qwen3: LoadedModel,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -982,27 +1069,53 @@ def test_run_refuses_to_fit_rows_that_differ_from_the_gated_rows(
     cfg, run_dir, events = _gated_run(
         tiny_qwen3, tmp_path, monkeypatch, ("sentiment",)
     )
-    extract = experiment._extract_task_cache
-    caches: list[Any] = []
+    cfg = dataclasses.replace(cfg, sizes=(64,))
+    gated: list[np.ndarray] = []
+    gate_texts: list[str] = []
 
-    def drifting_extract(*args: Any, **kwargs: Any) -> Any:
-        cache = extract(*args, **kwargs)
-        caches.append(cache)
-        if len(caches) == 2:
-            mmap = np.memmap(
-                cache.mmap_path, dtype=np.float32, mode="r+", shape=cache.shape
-            )
-            mmap[0, 0, 0, 0] += 1.0
-            mmap.flush()
-            del mmap
-        return cache
+    def keep_gate(
+        config: experiment.Config,
+        layers: tuple[int, ...],
+        plans: Sequence[Any],
+        caches: Sequence[Any],
+        run_dir: RunDir,
+        gate_log: dict[str, Any],
+    ) -> Path:
+        events.append("gate")
+        cache = caches[0]
+        mmap = np.memmap(
+            cache.mmap_path, dtype=np.float32, mode="r", shape=cache.shape
+        )
+        gated.append(np.array(mmap[:, :, cache.gate_slices[0], :]))
+        gate_texts.extend(plans[0].gate_draws[0].texts)
+        del mmap
+        return tmp_path
 
-    monkeypatch.setattr(experiment, "_extract_task_cache", drifting_extract)
-    with pytest.raises(ValueError, match=r"sentiment.*differ from the rows"):
+    extracted: list[str] = []
+    extract = experiment.mr.extract_readouts_memmap
+
+    def spy_extract(
+        loaded: LoadedModel, texts: Sequence[str], *args: Any, **kwargs: Any
+    ) -> Any:
+        extracted.extend(texts)
+        return extract(loaded, texts, *args, **kwargs)
+
+    fitted: list[np.ndarray] = []
+
+    def capture_fit(*args: Any, **kwargs: Any) -> Any:
+        mmap, tr_idx = args[1], args[5]
+        fitted.append(np.array(mmap[:, :, tr_idx, :]))
+        raise RuntimeError("stop after the first fit")
+
+    monkeypatch.setattr(experiment, "_run_m2_gate", keep_gate)
+    monkeypatch.setattr(experiment.mr, "extract_readouts_memmap", spy_extract)
+    monkeypatch.setattr(experiment, "_stage1_fit_and_oof_multi", capture_fit)
+    with pytest.raises(RuntimeError, match="stop after the first fit"):
         experiment.run(cfg, run_dir)
-    assert events == ["gate:sentiment"]
-    assert len(caches) == 2
-    assert not caches[1].mmap_path.exists()
+    assert events == ["gate"]
+    assert gate_texts
+    assert all(extracted.count(t) == 1 for t in set(gate_texts))
+    assert np.array_equal(fitted[0], gated[0])
 
 
 def test_m5_end_to_end_run_and_plot_on_tiny_qwen3(
@@ -1348,9 +1461,11 @@ def test_m2_gate_records_deltas_before_failing_end_to_end(
     assert pair_tol > 1e-6
     assert tolerances["auroc"]["tolerance"] == pytest.approx(pair_tol**2)
     for row in report["rows"]:
-        min_called = row["counts"]["min_called"]
-        assert isinstance(min_called, int)
-        expected = 1 / min_called if min_called else 1e-6
+        called = row["counts"]["called"]
+        assert len(called) == cfg.n_gate_seeds
+        expected = (
+            sum(1 / c for c in called) / len(called) if min(called) else 1e-6
+        )
         assert row["columns"]["precision"]["tolerance"] == pytest.approx(
             max(1e-6, expected)
         )
@@ -1392,6 +1507,48 @@ def test_m2_gate_records_repeated_text_counts_end_to_end(
             assert row["columns"][column]["tolerance"] == tolerance, column
         repeated += counts.both_label_pairs
     assert repeated > 0
+
+
+def test_m2_gate_records_every_per_seed_value_before_failing_on_utility(
+    tiny_qwen3: LoadedModel,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _, m5_dir, cfg = _gate_end_to_end(
+        tiny_qwen3,
+        tmp_path,
+        monkeypatch,
+        auroc_shift=0.25,
+        reference_device="cuda:0 (NVIDIA GeForce RTX 4070 Laptop GPU)",
+        task="utility",
+    )
+    pattern = (
+        r"M2 gate failed for \('utility', '\w+', '\w+', '\w+'\), auroc: "
+        r"\S+ vs \S+, delta \S+ \(tolerance \S+\)"
+    )
+    with pytest.raises(ValueError, match=pattern):
+        experiment.run(cfg, m5_dir)
+    report = cast(dict[str, Any], m5_dir.read_json("m2_gate"))["utility"]
+    assert report["passed"] is False
+    for row in report["rows"]:
+        counts = row["counts"]
+        for field in (
+            "called",
+            "threshold_moves",
+            "threshold_positive_moves",
+        ):
+            assert len(counts[field]) == cfg.n_gate_seeds, field
+        for field in (
+            "both_label_pairs",
+            "max_tie_pairs",
+            "max_positive_copies",
+            "max_copies",
+            "max_pair_copies",
+            "self_pairs",
+        ):
+            assert isinstance(counts[field], int), field
+        for column in _FLOAT_COLUMNS:
+            assert set(row["columns"][column]) == {"delta", "tolerance"}
 
 
 def test_validate_config_rejects_bad_order_and_vram_budget() -> None:

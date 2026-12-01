@@ -423,41 +423,64 @@ _GATE_ROUNDING = 1e-12
 class GateCounts(NamedTuple):
     """Report counts of one gate row that bound a near-tie flip.
 
-    The defaults describe a report set without repeated texts and a select
-    set whose threshold no copy order can move.
+    The defaults describe a report set without repeated prompts and a
+    select set whose threshold no copy order can move. Per-seed fields
+    follow the seed order of the row.
 
     Attributes:
         n_positive: Report items with label 1.
         n_negative: Report items with label 0.
         n_groups: Evaluation groups (pairs for a paired task).
-        min_called: Fewest report items any seed of the recomputed row
-            calls positive at its balanced threshold; None if unknown.
-        both_label_pairs: Sum over report texts that carry both labels of
-            their positive copies times their negative copies.
-        max_positive_copies: Most positive copies of one report text.
-        max_negative_copies: Most negative copies of one report text.
-        max_copies: Most copies of one report text, both labels together.
-        max_pair_copies: Most copies of one evaluation group (same texts
-            with the same labels).
-        self_pairs: Evaluation groups that hold one text with both labels.
+        called: Per seed, the report items the recomputed row calls
+            positive at its balanced threshold; empty if unknown.
+        both_label_pairs: Sum over report prompts that carry both labels
+            of their positive copies times their negative copies.
+        max_tie_pairs: Most positive/negative copy pairs that one near tie
+            between two distinct prompts u and v reorders,
+            pos[u] neg[v] + pos[v] neg[u].
+        max_positive_copies: Most positive copies of one report prompt.
+        max_copies: Most copies of one report prompt, both labels together.
+        max_pair_copies: Most copies of one evaluation group, keyed by its
+            unordered prompts.
+        self_pairs: Evaluation groups that hold one prompt with both labels.
         threshold_moves: Per seed, the most report items the balanced
             threshold can move across when the order of the select copies
-            changes (`copy_thresholds`).
+            changes (`copy_thresholds`); empty means none.
         threshold_positive_moves: The same count for report positives.
     """
 
     n_positive: int
     n_negative: int
     n_groups: int
-    min_called: int | None = None
+    called: tuple[int, ...] = ()
     both_label_pairs: int = 0
+    max_tie_pairs: int = 1
     max_positive_copies: int = 1
-    max_negative_copies: int = 1
     max_copies: int = 1
     max_pair_copies: int = 1
     self_pairs: int = 0
     threshold_moves: tuple[int, ...] = ()
     threshold_positive_moves: tuple[int, ...] = ()
+
+
+def _precision_change(called: int, crossing: int) -> float:
+    """Largest precision change when `crossing` items cross from `called`.
+
+    Precision is TP / C with C items called positive. One item crossing
+    between C and C + 1 calls changes it by at most 1 / (C + 1). From C_s
+    calls, k crossings never go below C_s - k, so the change is at most
+    the sum over j < k of 1 / (C_s - j), and never more than 1.
+
+    Args:
+        called: Items the seed calls positive, at least 1.
+        crossing: Items that may cross the threshold, at least 1.
+
+    Returns:
+        The bound, capped at 1.0 (also when `called` < `crossing`).
+    """
+    if called < crossing:
+        return 1.0
+    return min(1.0, sum(1.0 / (called - j) for j in range(crossing)))
 
 
 def gate_tolerances(counts: GateCounts | None) -> dict[str, float]:
@@ -473,57 +496,55 @@ def gate_tolerances(counts: GateCounts | None) -> dict[str, float]:
 
     Another device adds float noise to every score, so two items whose
     scores lie within that noise (a near tie) may swap order. Distinct
-    texts rarely tie, and the gate allows one flipped near tie per seed.
-    Repeated texts tie by construction: M2 scores each copy of a text in
-    its own batch of `batch_size` prompts, right padded to the longest
+    prompts rarely tie, and the gate allows one flipped near tie per seed.
+    Repeated prompts tie by construction: M2 scores each copy of a prompt
+    in its own batch of `batch_size` prompts, right padded to the longest
     prompt of that batch, so the copies differ only by padding-dependent
     float noise whose sign is device dependent. The order of copies is
     therefore free on another device, and one near tie moves every copy of
-    the texts involved. With P positives, N negatives, n = P + N items,
-    G groups, B both-label copy pairs (`both_label_pairs`), and c_pos,
-    c_neg and c the largest positive, negative and total copy counts of
-    one text, a seed changes by at most:
+    the prompts involved. With P positives, N negatives, n = P + N items,
+    G groups, B both-label copy pairs (`both_label_pairs`), c_pos and c the
+    largest positive and total copy counts of one prompt, a seed changes
+    by at most:
 
     - `pair_accuracy`, `pair_lo`, `pair_hi`: (S + m) / G for S groups
-      holding one text with both labels, whose credit in [0, 1] is free,
-      and the largest multiplicity m of one group, which one near tie
-      flips in every copy of the group.
-    - `auroc`, `auroc_lo`, `auroc_hi`: (B + c_pos * c_neg) / (P * N). Each
-      positive copy of a both-label text may swap with each of its
-      negative copies, and one near tie between two texts reorders every
-      positive/negative copy pair of them. A swap moves the positive rank
-      sum by at most 1 (1/2 into or out of an average-rank tie).
+      holding one prompt with both labels, whose credit in [0, 1] is free,
+      and the largest multiplicity m of one unordered group, which one
+      near tie flips in every copy of the group.
+    - `auroc`, `auroc_lo`, `auroc_hi`: (B + t) / (P * N). Each positive copy
+      of a both-label prompt may swap with each of its negative copies, and
+      one near tie between prompts u and v reorders the t =
+      pos[u] neg[v] + pos[v] neg[u] copy pairs between them
+      (`max_tie_pairs`). A swap moves the positive rank sum by at most 1
+      (1/2 into or out of an average-rank tie).
     - `accuracy`: (T + c) / n, with T the report items the threshold can
-      cross (below) and c those of the one text crossing it.
+      cross (below) and c those of the one prompt crossing it.
     - `recall`: (T_pos + c_pos) / P with T_pos the positives among T.
     - `f1` = 2 TP / (TP + FP + P): one item crossing changes it by at most
       2 / (D + 1) with D = TP + FP + P >= P, so 2 (T + c) / (P + 1).
     - `tpr_at_fpr`: c_pos / P; its threshold is an order statistic of the
       select negatives, which copy order cannot change beyond the noise.
-    - `precision` = TP / C with C = TP + FP items called positive: one item
-      crossing between C and C + 1 calls changes it by at most 1 / (C + 1).
-      K crossings starting from C_s calls never go below C_s - K, so the
-      change is at most K / (C_s - K + 1), and at most
-      K / (min_s C_s - K + 1) over the seeds (`min_called`), with
-      K = max_s T_s + c. Without `min_called`, or with min_s C_s < K
-      (where one crossing can move precision from 0 to 1), precision stays
-      at `GATE_ABS_TOL`.
+    - `precision`: `_precision_change` of the seed's calls C_s and its
+      k_s = T_s + c crossings. It stays at `GATE_ABS_TOL` without per-seed
+      calls, or when a seed calls nothing (C_s = 0, where one crossing can
+      move precision from 0 to 1).
 
     The balanced threshold of the select scores moves only by the noise
-    itself unless the select set repeats a text with both labels: the
+    itself unless the select set repeats a prompt with both labels: the
     split between its copies scores better with the positive copy on top,
     so their order can move the best split elsewhere. `copy_thresholds`
-    lists the thresholds every such order can reach, and T is per seed the
-    most report items between them and the recomputed threshold
-    (`threshold_moves`); the bounds use the mean of T over seeds, and
-    `precision` its maximum. A threshold jump that no copy order explains
-    has T = 0 and still fails, as it should for a different pipeline.
+    lists the thresholds every such order can reach, and T_s is the most
+    report items between them and the recomputed threshold of seed s
+    (`threshold_moves`). A threshold jump that no copy order explains has
+    T_s = 0 and still fails, as it should for a different pipeline.
 
-    Without repeats every count is at its default and the bounds are the
-    one-flip bounds 1 / G, 1 / (P * N), 1 / n, 1 / P, 2 / (P + 1) and
-    1 / min_s C_s. Every tolerance is at least `GATE_ABS_TOL`. Without
-    counts (the device that made the M2 reference) every float column is
-    held to `GATE_ABS_TOL`.
+    Every bound is per seed, and a column takes the mean over seeds (the
+    seed mean changes by at most the mean change); the interval columns
+    have seed-independent bounds. Without repeats every count is at its
+    default and the bounds are the one-flip bounds 1 / G, 1 / (P * N),
+    1 / n, 1 / P, 2 / (P + 1) and the mean of 1 / C_s. Every tolerance is
+    at least `GATE_ABS_TOL`. Without counts (the device that made the M2
+    reference) every float column is held to `GATE_ABS_TOL`.
 
     Args:
         counts: Report counts of the condition, or None for the strict
@@ -533,7 +554,8 @@ def gate_tolerances(counts: GateCounts | None) -> dict[str, float]:
         Tolerance per float column of `m2.COLUMNS`.
 
     Raises:
-        ValueError: If a class or the groups are empty.
+        ValueError: If a class or the groups are empty, or the per-seed
+            fields disagree in length.
     """
     floats = [c for c in m2.COLUMNS[6:] if c not in _EXACT_GATE_COLUMNS]
     if counts is None:
@@ -542,18 +564,24 @@ def gate_tolerances(counts: GateCounts | None) -> dict[str, float]:
     n_groups = counts.n_groups
     if min(n_pos, n_neg, n_groups) < 1:
         raise ValueError(f"empty report counts for the M2 gate: {counts}")
-    moves = counts.threshold_moves or (0,)
-    positive_moves = counts.threshold_positive_moves or (0,)
+    called = counts.called
+    moves = counts.threshold_moves or (0,) * max(1, len(called))
+    positive_moves = counts.threshold_positive_moves or (0,) * len(moves)
+    if len(positive_moves) != len(moves) or (
+        called and len(called) != len(moves)
+    ):
+        raise ValueError(f"per-seed counts disagree in length: {counts}")
     c_pos, c_all = counts.max_positive_copies, counts.max_copies
-    crossing = float(np.mean(moves)) + c_all
-    most_crossing = max(moves) + c_all
-    min_called = counts.min_called
+    crossing = math.fsum(moves) / len(moves) + c_all
     precision = 0.0
-    if min_called is not None and min_called >= most_crossing:
-        precision = most_crossing / (min_called - most_crossing + 1)
+    if called and min(called) > 0:
+        changes = [
+            _precision_change(c, t + c_all)
+            for c, t in zip(called, moves, strict=True)
+        ]
+        precision = math.fsum(changes) / len(changes)
     pair = (counts.self_pairs + counts.max_pair_copies) / n_groups
-    swaps = counts.both_label_pairs + c_pos * counts.max_negative_copies
-    area = swaps / (n_pos * n_neg)
+    area = (counts.both_label_pairs + counts.max_tie_pairs) / (n_pos * n_neg)
     bounds = {
         "pair_accuracy": pair,
         "pair_lo": pair,
@@ -563,11 +591,56 @@ def gate_tolerances(counts: GateCounts | None) -> dict[str, float]:
         "auroc_hi": area,
         "accuracy": crossing / (n_pos + n_neg),
         "precision": precision,
-        "recall": (float(np.mean(positive_moves)) + c_pos) / n_pos,
+        "recall": (math.fsum(positive_moves) / len(moves) + c_pos) / n_pos,
         "f1": 2.0 * crossing / (n_pos + 1),
         "tpr_at_fpr": c_pos / n_pos,
     }
     return {c: max(GATE_ABS_TOL, bounds[c]) for c in floats}
+
+
+def copy_counts(items: StimulusSet) -> GateCounts:
+    """Repeated-prompt counts of one report set for `gate_tolerances`.
+
+    Copies are keyed by (text, response span), as the extractor
+    deduplicates them: equal keys give equal scores up to batching noise.
+
+    Args:
+        items: Report items of one condition.
+
+    Returns:
+        The counts, with the per-seed fields left empty.
+    """
+    labels = items.labels
+    positive = labels == 1
+    prompts = list(zip(items.texts, items.response_spans, strict=True))
+    index: dict[Hashable, int] = {}
+    for prompt in prompts:
+        index.setdefault(prompt, len(index))
+    rows = np.fromiter((index[p] for p in prompts), dtype=np.int64)
+    pos = np.bincount(rows[positive], minlength=len(index))
+    neg = np.bincount(rows[~positive], minlength=len(index))
+    ties = np.outer(pos, neg) + np.outer(neg, pos)
+    np.fill_diagonal(ties, 0)
+    groups: collections.Counter[tuple[int, ...]] = collections.Counter()
+    self_pairs = 0
+    for group in items.groups:
+        members = [int(i) for i in group if i >= 0]
+        groups[tuple(sorted(int(rows[i]) for i in members))] += 1
+        by_label = [
+            {int(rows[i]) for i in members if labels[i] == y} for y in (0, 1)
+        ]
+        self_pairs += bool(by_label[0] & by_label[1])
+    return GateCounts(
+        n_positive=int(np.count_nonzero(positive)),
+        n_negative=int(np.count_nonzero(~positive)),
+        n_groups=len(items.groups),
+        both_label_pairs=int(pos @ neg),
+        max_tie_pairs=int(ties.max(initial=0)),
+        max_positive_copies=int(pos.max(initial=0)),
+        max_copies=int((pos + neg).max(initial=0)),
+        max_pair_copies=max(groups.values(), default=0),
+        self_pairs=self_pairs,
+    )
 
 
 def _split_objective(
@@ -600,18 +673,19 @@ def _split_objective(
 def copy_thresholds(
     scores: Scores, labels: Indices, prompts: Sequence[Hashable]
 ) -> list[float]:
-    """Balanced thresholds that the order of repeated select texts reaches.
+    """Balanced thresholds that the order of repeated select prompts reaches.
 
-    Copies of one text score alike up to device float noise (see
-    `gate_tolerances`), so on another device they may come in any order.
-    Splits outside a text's copies keep their objective whatever the
-    order. A split inside the copies of a text that carries both labels
-    adds at most its negative copies times P over the split that calls the
-    whole text positive (all positives on top), and it is never better
-    with a negative on top; counting every negative tied at the text's
-    score also covers distinct texts that tie it exactly. So the reachable
-    best splits are the best split with every both-label text tied, and
-    each both-label text whose best inner split can match that objective.
+    Copies of one prompt score alike up to device float noise (see
+    `gate_tolerances`), so on another device they may come in any order,
+    also relative to any item whose score lies between them. A cluster is
+    the span of one prompt's copies (merged with overlapping spans) and
+    every item inside it. With every cluster tied at its mean, splits
+    outside the clusters keep their objective whatever the order. A split
+    inside a cluster that holds both labels adds at most its negatives
+    times P over the split that calls the whole cluster positive (all
+    positives on top). So the reachable best splits are the best split
+    with every cluster tied, and each both-label cluster whose best inner
+    split can match that objective.
 
     Args:
         scores: Select scores of one seed, shape (n,).
@@ -619,34 +693,45 @@ def copy_thresholds(
         prompts: Select prompt of each score; equal prompts are copies.
 
     Returns:
-        The threshold with every both-label text tied first, then the
-        lowest and highest copy score of each both-label text whose order
-        can win the split.
+        The threshold with every cluster tied first, then the lowest and
+        highest score of each both-label cluster whose order can win the
+        split.
     """
     positive = np.asarray(labels) == 1
-    tied = np.asarray(scores, dtype=np.float64).copy()
+    raw = np.asarray(scores, dtype=np.float64)
+    tied = raw.copy()
     rows: dict[Hashable, list[int]] = {}
     for i, prompt in enumerate(prompts):
         rows.setdefault(prompt, []).append(i)
-    mixed = [
-        idx
+    spans = sorted(
+        (raw[idx].min(), raw[idx].max())
         for idx in rows.values()
-        if positive[idx].any() and not positive[idx].all()
+        if len(idx) > 1
+    )
+    merged: list[list[float]] = []
+    for low, high in spans:
+        if merged and low <= merged[-1][1]:
+            merged[-1][1] = max(merged[-1][1], high)
+        else:
+            merged.append([low, high])
+    clusters = [
+        np.flatnonzero((raw >= low) & (raw <= high)) for low, high in merged
     ]
-    for idx in mixed:
-        tied[idx] = tied[idx].mean()
+    for idx in clusters:
+        tied[idx] = raw[idx].mean()
     values, objective = _split_objective(tied, positive)
     best = int(np.argmax(objective))
     reachable = [
         -math.inf if best == 0 else float((values[best - 1] + values[best]) / 2)
     ]
     n_positive = int(positive.sum())
-    for idx in mixed:
+    for idx in clusters:
+        if positive[idx].all() or not positive[idx].any():
+            continue
         split = int(np.searchsorted(values, tied[idx[0]]))
-        n_negative = int(np.count_nonzero(~positive & (tied == values[split])))
+        n_negative = int(np.count_nonzero(~positive[idx]))
         if objective[split] + n_negative * n_positive >= objective[best]:
-            copies = np.asarray(scores, dtype=np.float64)[idx]
-            reachable.extend((float(copies.min()), float(copies.max())))
+            reachable.extend((float(raw[idx].min()), float(raw[idx].max())))
     return reachable
 
 
@@ -738,7 +823,7 @@ def m2_gate_report(
             if not passed and failure is None:
                 failure = (
                     f"M2 gate failed for {key}, {column}: {value!r} vs "
-                    f"{ref!r} (tolerance {tol!r})"
+                    f"{ref!r}, delta {delta!r} (tolerance {tol!r})"
                 )
             summary = columns.setdefault(
                 column,
@@ -918,8 +1003,30 @@ def _extract_task_cache(
     layers: tuple[int, ...],
     plan: _TaskPlan,
     scratch_dir: Path,
+    *,
+    gated: _TaskCache | None = None,
+    stem: str | None = None,
 ) -> _TaskCache:
-    """Extracts exact M2-batched gate/eval sets + deduplicated extra prompts."""
+    """Extracts exact M2-batched gate/eval sets + deduplicated extra prompts.
+
+    Args:
+        config: M5 experiment configuration.
+        loaded: Model to read.
+        layers: Layers read.
+        plan: Task plan; with no sizes, only the gate/eval rows.
+        scratch_dir: Directory of the memmap.
+        gated: Gate-only cache of the same plan, whose gate, select and
+            report rows are copied instead of extracted again, so the fits
+            read exactly the rows the M2 gate checked.
+        stem: Memmap file stem; defaults to the task name.
+
+    Returns:
+        The cache.
+
+    Raises:
+        RuntimeError: If the scratch disk is too small.
+        ValueError: If `gated` does not hold this plan's leading rows.
+    """
     # Exact M2-batched segments are written sequentially so SDPA right-padding
     # matches M2 bit-for-bit on gate draws, select, and each report condition.
     segments: list[tuple[str, Sequence[str], Sequence[Span | None]]] = []
@@ -991,10 +1098,29 @@ def _extract_task_cache(
             f"need {needed_bytes / (1024**3):.2f} GiB, "
             f"have {free_bytes / (1024**3):.2f} GiB free"
         )
-    mmap_path = scratch_dir / f"{plan.task.name}.mmap"
+    if gated is not None and (
+        gated.shape != (*shape[:2], cursor, shape[3])
+        or gated.gate_slices != gate_slices
+        or gated.select_slice != select_slice
+        or gated.report_slices != report_slices
+    ):
+        raise ValueError(f"gate cache does not match the {plan.task.name} plan")
+    mmap_path = scratch_dir / f"{stem or plan.task.name}.mmap"
     mmap = np.memmap(mmap_path, dtype=np.float32, mode="w+", shape=shape)
     try:
         write_pos = 0
+        if gated is not None:
+            source = np.memmap(
+                gated.mmap_path, dtype=np.float32, mode="r", shape=gated.shape
+            )
+            try:
+                for layer in range(shape[0]):
+                    mmap[layer, :, :cursor, :] = source[layer]
+            finally:
+                mr.close_memmap(source)
+                del source
+            write_pos = cursor
+            segments = []
         for _seg_name, texts, spans in segments:
             seg_path = scratch_dir / f"_seg_{plan.task.name}.mmap"
             seg = mr.extract_readouts_memmap(
@@ -1045,31 +1171,6 @@ def _extract_task_cache(
     )
 
 
-def _rows_digest(cache: _TaskCache, n_rows: int) -> str:
-    """SHA-256 of the first `n_rows` cache rows of every layer and readout.
-
-    Args:
-        cache: Activation cache to read.
-        n_rows: Leading rows to hash (the gate, select and report rows).
-
-    Returns:
-        The hex digest.
-    """
-    mmap = np.memmap(
-        cache.mmap_path, dtype=np.float32, mode="r", shape=cache.shape
-    )
-    try:
-        digest = hashlib.sha256()
-        for layer, readout in itertools.product(
-            range(cache.shape[0]), range(cache.shape[1])
-        ):
-            digest.update(mmap[layer, readout, :n_rows, :])
-        return digest.hexdigest()
-    finally:
-        mr.close_memmap(mmap)
-        del mmap
-
-
 def _cross_device(device: str | None, reference: str | None) -> bool:
     """Whether two recorded devices are both known and differ.
 
@@ -1086,12 +1187,10 @@ def _gate_counts(
 ) -> GateCounts:
     """Report counts of one gate row for `gate_tolerances`.
 
-    Copies are keyed by (text, response span), as the extractor
-    deduplicates them: equal keys give equal scores up to batching noise.
-    Each seed calls a report item positive above
-    the balanced threshold of its select scores, as `m2._seed_metrics`
-    does, and `copy_thresholds` gives the thresholds the order of the
-    select copies can reach.
+    Adds the per-seed fields to `copy_counts`. Each seed calls a report
+    item positive above the balanced threshold of its select scores, as
+    `m2._seed_metrics` does, and `copy_thresholds` gives the thresholds the
+    order of the select copies can reach.
 
     Args:
         choices: The seeds of the recomputed row.
@@ -1104,7 +1203,6 @@ def _gate_counts(
     """
     labels = items.labels
     positive = labels == 1
-    prompts = list(zip(items.texts, items.response_spans, strict=True))
     select_prompts = list(
         zip(select_items.texts, select_items.response_spans, strict=True)
     )
@@ -1127,39 +1225,8 @@ def _gate_counts(
         positive_moves.append(
             max(int(np.count_nonzero(c & positive)) for c in crossed)
         )
-    copies_by_label = [
-        collections.Counter(
-            p for p, y in zip(prompts, labels, strict=True) if y == label
-        )
-        for label in (0, 1)
-    ]
-    neg_copies, pos_copies = copies_by_label
-    groups: collections.Counter[tuple[tuple[int, Hashable], ...]] = (
-        collections.Counter()
-    )
-    self_pairs = 0
-    for row in items.groups:
-        members = tuple(
-            sorted(
-                ((int(labels[i]), prompts[i]) for i in row if i >= 0), key=repr
-            )
-        )
-        groups[members] += 1
-        by_label = [{t for y, t in members if y == label} for label in (0, 1)]
-        self_pairs += bool(by_label[0] & by_label[1])
-    return GateCounts(
-        n_positive=int(np.count_nonzero(positive)),
-        n_negative=int(np.count_nonzero(~positive)),
-        n_groups=len(items.groups),
-        min_called=min(called),
-        both_label_pairs=sum(
-            pos_copies[t] * neg_copies[t] for t in pos_copies & neg_copies
-        ),
-        max_positive_copies=max(pos_copies.values(), default=0),
-        max_negative_copies=max(neg_copies.values(), default=0),
-        max_copies=max((pos_copies + neg_copies).values(), default=0),
-        max_pair_copies=max(groups.values(), default=0),
-        self_pairs=self_pairs,
+    return copy_counts(items)._replace(
+        called=tuple(called),
         threshold_moves=tuple(moves),
         threshold_positive_moves=tuple(positive_moves),
     )
@@ -2621,25 +2688,29 @@ def run(config: Config, run_dir: RunDir) -> None:
                     total_vram_bytes=total_vram,
                 )
         timings["phase1_extract_s"] += time.perf_counter() - t_setup
-        # Gate every task before any fit. A gate-only cache holds the exact
-        # M2-batched gate, select and report rows; the full cache below
-        # extracts them again first, and must reproduce them bit for bit.
-        gated: dict[str, str] = {}
+        # Gate every task before any fit. Each gate-only cache holds the
+        # exact M2-batched gate, select and report rows, and its task's full
+        # cache copies them, so the fits read the rows the gate checked.
+        gate_caches: dict[str, _TaskCache] = {}
         if config.m2_root is not None:
             for plan in plans:
                 t_gate = time.perf_counter()
-                gate_cache = _extract_task_cache(
-                    config, loaded, layers, plan._replace(sizes=()), scratch_dir
+                gate_caches[plan.task.name] = _extract_task_cache(
+                    config,
+                    loaded,
+                    layers,
+                    plan._replace(sizes=()),
+                    scratch_dir,
+                    stem=f"{plan.task.name}_gate",
                 )
-                try:
-                    m2_ref = _run_m2_gate(
-                        config, layers, [plan], [gate_cache], run_dir, gate_log
-                    )
-                    gated[plan.task.name] = _rows_digest(
-                        gate_cache, gate_cache.shape[2]
-                    )
-                finally:
-                    gate_cache.mmap_path.unlink(missing_ok=True)
+                m2_ref = _run_m2_gate(
+                    config,
+                    layers,
+                    [plan],
+                    [gate_caches[plan.task.name]],
+                    run_dir,
+                    gate_log,
+                )
                 gate_elapsed = time.perf_counter() - t_gate
                 timings["m2_gate_s"] += gate_elapsed
                 print(
@@ -2659,22 +2730,19 @@ def run(config: Config, run_dir: RunDir) -> None:
                 else load_model(config.model, dtype=torch.float32)
             )
             first = None
-            cache = _extract_task_cache(
-                config, model, layers, plan, scratch_dir
-            )
+            gated = gate_caches.pop(task_name, None)
+            try:
+                cache = _extract_task_cache(
+                    config, model, layers, plan, scratch_dir, gated=gated
+                )
+            finally:
+                if gated is not None:
+                    gated.mmap_path.unlink(missing_ok=True)
             # Free the LLM completely before Phase 2 GPU probe fitting.
             del model
             gc.collect()
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
-            if task_name in gated:
-                n_gated = max(s.stop for s in cache.report_slices.values())
-                if _rows_digest(cache, n_gated) != gated[task_name]:
-                    cache.mmap_path.unlink(missing_ok=True)
-                    raise ValueError(
-                        f"M5 rows of {task_name} differ from the rows the "
-                        "M2 gate checked"
-                    )
             extract_elapsed = time.perf_counter() - t_p1
             timings["phase1_extract_s"] += extract_elapsed
             print(
