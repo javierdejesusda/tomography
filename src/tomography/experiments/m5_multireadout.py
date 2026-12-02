@@ -13,6 +13,7 @@ import json
 import math
 from pathlib import Path
 import shutil
+import sys
 import tempfile
 import time
 from typing import Any
@@ -2199,12 +2200,13 @@ def _build_condition_comparisons(
                     )
 
     # F2 (Multi-readout): multi bundles vs last, base3, best_single_select.
+    # gated_mlp has no single-readout fits, so it only meets the base3 anchor.
     multi_present = [
         b for b in config.bundles if len(mr.READOUT_BUNDLES[b]) >= 2
     ]
     for size in plan.sizes:
         n_d = len(plan.nested_draws[size])
-        for scorer in ("logistic", "mlp"):
+        for scorer in ("logistic", "mlp", "gated_mlp"):
             for rule in LAYER_RULES:
                 if (size, "last", scorer, rule) in store:
                     fkey = f"{task_name}|{cond}|{size}|{scorer}|{rule}|last"
@@ -2680,6 +2682,70 @@ def _check_vram_budget(
         )
 
 
+PEAK_PHASES: tuple[str, ...] = ("extract", "gate", "fit")
+
+
+def _max_rss_bytes() -> int | None:
+    """Returns the process max resident set size in bytes, if known.
+
+    Returns:
+        The peak RSS since process start, or `None` on Windows, where the
+        standard library has no `resource` module.
+    """
+    if sys.platform == "win32":
+        return None
+    # Imported here because `resource` exists on POSIX only.
+    import resource
+
+    peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    # Linux reports kibibytes, macOS reports bytes.
+    return int(peak) if sys.platform == "darwin" else int(peak) * 1024
+
+
+class _PhasePeaks:
+    """Tracks peak GPU memory and host max RSS per run phase.
+
+    GPU peak statistics reset at each phase start, so each phase records its
+    own peak; a phase that runs several times keeps its largest peak. Host
+    max RSS is the process peak since start, read at each phase end.
+    """
+
+    def __init__(self) -> None:
+        self._peaks: dict[str, dict[str, int | None]] = {
+            phase: {"gpu_max_allocated_bytes": None, "host_max_rss_bytes": None}
+            for phase in PEAK_PHASES
+        }
+
+    def start(self) -> None:
+        """Resets the CUDA peak memory statistics at a phase start."""
+        if torch.cuda.is_available():
+            torch.cuda.reset_peak_memory_stats()
+
+    def stop(self, phase: str) -> None:
+        """Records the peaks of one phase run.
+
+        Args:
+            phase: One of `PEAK_PHASES`.
+        """
+        entry = self._peaks[phase]
+        readings = {
+            "gpu_max_allocated_bytes": (
+                int(torch.cuda.max_memory_allocated())
+                if torch.cuda.is_available()
+                else None
+            ),
+            "host_max_rss_bytes": _max_rss_bytes(),
+        }
+        for key, value in readings.items():
+            prev = entry[key]
+            if value is not None:
+                entry[key] = value if prev is None else max(prev, value)
+
+    def as_dict(self) -> dict[str, dict[str, int | None]]:
+        """Returns the recorded peaks keyed by phase."""
+        return {phase: dict(v) for phase, v in self._peaks.items()}
+
+
 def _count_ties(
     ties: dict[str, dict[str, int]], name: str, choices: int, tied: int
 ) -> None:
@@ -2729,11 +2795,13 @@ def run(config: Config, run_dir: RunDir) -> None:
     task_sizes_meta: dict[str, list[int]] = {}
     eval_pairs_meta: dict[str, dict[str, int]] = {}
 
+    peaks = _PhasePeaks()
     with tempfile.TemporaryDirectory(
         prefix="m5_cache_", ignore_cleanup_errors=True
     ) as tmp_name:
         scratch_dir = Path(tmp_name)
         t_setup = time.perf_counter()
+        peaks.start()
         loaded = load_model(config.model, dtype=torch.float32)
         layers = (
             tuple(range(1, loaded.n_layers + 1))
@@ -2757,6 +2825,7 @@ def run(config: Config, run_dir: RunDir) -> None:
                     total_vram_bytes=total_vram,
                 )
         timings["phase1_extract_s"] += time.perf_counter() - t_setup
+        peaks.stop("extract")
         # Gate every task before any fit. Each gate-only cache holds the
         # exact M2-batched gate, select and report rows, and its task's full
         # cache copies them, so the fits read the rows the gate checked.
@@ -2764,6 +2833,7 @@ def run(config: Config, run_dir: RunDir) -> None:
         if config.m2_root is not None:
             for plan in plans:
                 t_gate = time.perf_counter()
+                peaks.start()
                 gate_caches[plan.task.name] = _extract_task_cache(
                     config,
                     loaded,
@@ -2780,6 +2850,7 @@ def run(config: Config, run_dir: RunDir) -> None:
                     run_dir,
                     gate_log,
                 )
+                peaks.stop("gate")
                 gate_elapsed = time.perf_counter() - t_gate
                 timings["m2_gate_s"] += gate_elapsed
                 print(
@@ -2793,6 +2864,7 @@ def run(config: Config, run_dir: RunDir) -> None:
         for plan in plans:
             task_name = plan.task.name
             t_p1 = time.perf_counter()
+            peaks.start()
             model = (
                 first
                 if first is not None
@@ -2812,6 +2884,7 @@ def run(config: Config, run_dir: RunDir) -> None:
             gc.collect()
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
+            peaks.stop("extract")
             extract_elapsed = time.perf_counter() - t_p1
             timings["phase1_extract_s"] += extract_elapsed
             print(
@@ -2821,6 +2894,7 @@ def run(config: Config, run_dir: RunDir) -> None:
             )
 
             t_task = time.perf_counter()
+            peaks.start()
             task_sizes_meta[task_name] = list(plan.sizes)
             eval_pairs_meta[task_name] = {
                 "select": len(plan.select_items.groups),
@@ -3019,6 +3093,7 @@ def run(config: Config, run_dir: RunDir) -> None:
             comparison_rows.extend(
                 _build_comparisons(config, plan, reader_store)
             )
+            peaks.stop("fit")
             task_elapsed = time.perf_counter() - t_task
             timings[f"task_{task_name}_s"] = task_elapsed
             timings["phase2_fit_s"] += task_elapsed
@@ -3048,6 +3123,7 @@ def run(config: Config, run_dir: RunDir) -> None:
             "alpha_ties": alpha_ties,
             "repeat_spreads": repeat_spreads,
             "timings": timings,
+            "peak_memory": peaks.as_dict(),
             "n_table_rows": len(table_rows),
             "n_comparison_rows": len(comparison_rows),
         },

@@ -7,6 +7,7 @@ import hashlib
 import itertools
 import json
 from pathlib import Path
+import sys
 from typing import Any
 from typing import cast
 
@@ -1259,6 +1260,23 @@ def test_m5_end_to_end_run_and_plot_on_tiny_qwen3(
     families = {r[c_idx["family"]] for r in c_rows}
     assert {"F1", "F2", "F3", "F4"} <= families
 
+    # F2 covers gated_mlp only against base3 (no single-readout anchor), and
+    # its Holm family holds every extended bundle present (here plus_min).
+    f2_gated = [
+        r
+        for r in c_rows
+        if r[c_idx["family"]] == "F2" and r[c_idx["scorer"]] == "gated_mlp"
+    ]
+    assert f2_gated
+    for r in f2_gated:
+        assert r[c_idx["baseline_bundle"]] == "base3"
+        assert r[c_idx["bundle"]] == "plus_min"
+        assert r[c_idx["family_size"]] == 1
+    f2_scorers = {
+        r[c_idx["scorer"]] for r in c_rows if r[c_idx["family"]] == "F2"
+    }
+    assert f2_scorers == {"logistic", "mlp", "gated_mlp"}
+
     f4_rows = [r for r in c_rows if r[c_idx["family"]] == "F4"]
     assert f4_rows
     for r in f4_rows:
@@ -1283,6 +1301,21 @@ def test_m5_end_to_end_run_and_plot_on_tiny_qwen3(
         assert ties[name]["choices"] == sum(hist.values())
         assert 0 <= ties[name]["tied"] <= ties[name]["choices"]
     assert "GlobalMaxPooling1D" in summary["global_max_pooling_note"]
+    peaks = summary["peak_memory"]
+    assert set(peaks) == {"extract", "gate", "fit"}
+    for phase in ("extract", "fit"):
+        assert peaks[phase]["gpu_max_allocated_bytes"] is None
+        host = peaks[phase]["host_max_rss_bytes"]
+        if sys.platform == "win32":
+            assert host is None
+        else:
+            assert isinstance(host, int)
+            assert host > 0
+    # m2_root=None: the gate phase never runs.
+    assert peaks["gate"] == {
+        "gpu_max_allocated_bytes": None,
+        "host_max_rss_bytes": None,
+    }
 
     # Scratch memmaps must not remain inside run_dir.
     assert not list(run_dir.path.rglob("*.mmap"))
@@ -1875,3 +1908,43 @@ def test_pick_alpha_breaks_pair_accuracy_ties_by_select_auroc() -> None:
     best, n_tied = experiment._pick_alpha(grid, labels, pairs)
     assert best.tolist() == [1, 0, 2]
     assert n_tied == 2
+
+
+def test_phase_peaks_reset_gpu_stats_and_keep_the_max_per_phase(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    resets: list[int] = []
+    allocated = iter([300, 100, 50])
+    monkeypatch.setattr(experiment.torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(
+        experiment.torch.cuda,
+        "reset_peak_memory_stats",
+        lambda: resets.append(1),
+    )
+    monkeypatch.setattr(
+        experiment.torch.cuda, "max_memory_allocated", lambda: next(allocated)
+    )
+    monkeypatch.setattr(experiment, "_max_rss_bytes", lambda: 7)
+    peaks = experiment._PhasePeaks()
+    peaks.start()
+    peaks.stop("extract")
+    peaks.start()
+    peaks.stop("extract")
+    peaks.start()
+    peaks.stop("fit")
+    assert len(resets) == 3
+    assert peaks.as_dict() == {
+        "extract": {"gpu_max_allocated_bytes": 300, "host_max_rss_bytes": 7},
+        "gate": {"gpu_max_allocated_bytes": None, "host_max_rss_bytes": None},
+        "fit": {"gpu_max_allocated_bytes": 50, "host_max_rss_bytes": 7},
+    }
+
+
+def test_phase_peaks_record_no_gpu_memory_on_cpu(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(experiment.torch.cuda, "is_available", lambda: False)
+    peaks = experiment._PhasePeaks()
+    peaks.start()
+    peaks.stop("gate")
+    assert peaks.as_dict()["gate"]["gpu_max_allocated_bytes"] is None
