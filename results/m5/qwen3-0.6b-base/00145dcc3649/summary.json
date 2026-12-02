@@ -1,0 +1,1612 @@
+{
+  "_meta": {
+    "experiment": "m5",
+    "config_hash": "00145dcc3649",
+    "seed": 0,
+    "git_sha": "81e2942ea0140303c08df78f9abeaedf9a1705c3",
+    "git_dirty": false,
+    "device": "cuda:0 (NVIDIA RTX PRO 6000 Blackwell Server Edition)",
+    "platform": "Linux-6.6.159+-x86_64-with-glibc2.39",
+    "versions": {
+      "python": "3.12.3",
+      "tomography": "0.1.0",
+      "torch": "2.14.1+cu130",
+      "transformers": "5.19.0",
+      "numpy": "2.5.4",
+      "scikit-learn": "1.9.1",
+      "datasets": "5.1.0",
+      "peft": "0.21.2",
+      "matplotlib": "3.11.2",
+      "plotly": "7.1.0"
+    },
+    "started_at": "2026-12-02T16:05:25+00:00",
+    "finished_at": null,
+    "config": {
+      "experiment": "m5",
+      "model": "qwen3-0.6b-base",
+      "seed": 0,
+      "tasks": [
+        "sentiment",
+        "truth_polarity",
+        "utility"
+      ],
+      "sizes": [
+        64,
+        512,
+        2048
+      ],
+      "draws_by_size": [
+        5,
+        5,
+        3
+      ],
+      "n_eval_pairs": 256,
+      "n_gate_seeds": 10,
+      "m2_root": "results/m2",
+      "m2_token_layers": [
+        4,
+        8,
+        12,
+        16,
+        20,
+        24,
+        28
+      ],
+      "layers": null,
+      "layer_chunk": 28,
+      "bos": null,
+      "batch_size": 8,
+      "fit_device": "auto",
+      "decoys": [
+        "random",
+        "against"
+      ],
+      "shifts": [
+        "paraphrase"
+      ],
+      "bundles": [
+        "last",
+        "penult",
+        "stim_last",
+        "mean",
+        "max",
+        "min",
+        "base3",
+        "plus_penult",
+        "plus_min",
+        "plus_stim",
+        "all5",
+        "all6"
+      ],
+      "shuffled_bundles": [
+        "last",
+        "base3",
+        "all6"
+      ],
+      "shuffled_max_draws": 3,
+      "alphas": [
+        100000.0,
+        10000.0,
+        1000.0,
+        100.0,
+        10.0,
+        1.0,
+        0.1
+      ],
+      "stack_mlp_alphas": [
+        1000.0,
+        100.0,
+        10.0,
+        1.0,
+        0.1,
+        0.01
+      ],
+      "mlp_hidden": 64,
+      "gated_bottleneck": 16,
+      "mlp_dropout": 0.3,
+      "mlp_repeats": 3,
+      "mlp_epochs": 60,
+      "mlp_lr": 0.001,
+      "stack_mlp_hidden": 32,
+      "stack_mlp_dropout": 0.2,
+      "stack_mlp_repeats": 5,
+      "stack_mlp_epochs": 100,
+      "stack_mlp_lr": 0.003,
+      "n_folds": 5,
+      "top_k": 5,
+      "n_boot": 2000,
+      "pilot_draws": 1,
+      "pilot_repeat_check": true
+    }
+  },
+  "data": {
+    "tasks": [
+      "sentiment",
+      "truth_polarity",
+      "utility"
+    ],
+    "sizes_by_task": {
+      "sentiment": [
+        64,
+        512,
+        2048
+      ],
+      "truth_polarity": [
+        64,
+        512,
+        1024
+      ],
+      "utility": [
+        64,
+        512,
+        2048
+      ]
+    },
+    "n_eval_pairs": {
+      "sentiment": {
+        "select": 214,
+        "report": 214
+      },
+      "truth_polarity": {
+        "select": 256,
+        "report": 256
+      },
+      "utility": {
+        "select": 256,
+        "report": 256
+      }
+    },
+    "bundles": {
+      "last": [
+        "last"
+      ],
+      "penult": [
+        "penult"
+      ],
+      "stim_last": [
+        "stim_last"
+      ],
+      "mean": [
+        "mean"
+      ],
+      "max": [
+        "max"
+      ],
+      "min": [
+        "min"
+      ],
+      "base3": [
+        "last",
+        "max",
+        "mean"
+      ],
+      "plus_penult": [
+        "last",
+        "max",
+        "mean",
+        "penult"
+      ],
+      "plus_min": [
+        "last",
+        "max",
+        "mean",
+        "min"
+      ],
+      "plus_stim": [
+        "last",
+        "max",
+        "mean",
+        "stim_last"
+      ],
+      "all5": [
+        "last",
+        "max",
+        "mean",
+        "min",
+        "penult"
+      ],
+      "all6": [
+        "last",
+        "max",
+        "mean",
+        "min",
+        "penult",
+        "stim_last"
+      ]
+    },
+    "m2_reference": "results/m2/qwen3-0.6b-base/dfd0cd00a2b7",
+    "m2_equality_passed": true,
+    "global_max_pooling_note": "In this codebase, the `max` readout already computes coordinate-wise GlobalMaxPooling1D over the stimulus tokens (`activations.py`). Adding GlobalMaxPooling1D on top of `max` would duplicate an identical feature block, so it is not repeated as a separate readout.",
+    "alpha_histograms": {
+      "logistic": {
+        "1.0": 228,
+        "100.0": 546,
+        "1000.0": 882,
+        "10.0": 375,
+        "10000.0": 449,
+        "100000.0": 222,
+        "0.1": 322
+      },
+      "stack_lr": {
+        "1000.0": 29,
+        "100.0": 57,
+        "10.0": 58,
+        "1.0": 55,
+        "100000.0": 5,
+        "0.1": 46,
+        "10000.0": 20
+      },
+      "stack_mlp": {
+        "1000.0": 33,
+        "100.0": 59,
+        "10.0": 59,
+        "0.01": 40,
+        "0.1": 43,
+        "1.0": 36
+      },
+      "mlp": {
+        "10.0": 454,
+        "1.0": 522,
+        "100.0": 639,
+        "0.1": 534,
+        "1000.0": 552,
+        "100000.0": 121,
+        "10000.0": 202
+      },
+      "gated_mlp": {
+        "10.0": 330,
+        "1.0": 361,
+        "0.1": 329,
+        "100.0": 332,
+        "1000.0": 85,
+        "10000.0": 26,
+        "100000.0": 49
+      }
+    },
+    "alpha_ties": {
+      "logistic": {
+        "choices": 3024,
+        "tied": 548
+      },
+      "stack_lr": {
+        "choices": 270,
+        "tied": 126
+      },
+      "stack_mlp": {
+        "choices": 270,
+        "tied": 109
+      },
+      "mlp": {
+        "choices": 3024,
+        "tied": 629
+      },
+      "gated_mlp": {
+        "choices": 1512,
+        "tied": 261
+      }
+    },
+    "repeat_spreads": [
+      {
+        "task": "sentiment",
+        "size": 64,
+        "bundle": "last",
+        "scorer": "mlp",
+        "draw": 0,
+        "auroc_spread_5": 0.00991352956590097
+      },
+      {
+        "task": "sentiment",
+        "size": 64,
+        "bundle": "penult",
+        "scorer": "mlp",
+        "draw": 0,
+        "auroc_spread_5": 0.028408594637086226
+      },
+      {
+        "task": "sentiment",
+        "size": 64,
+        "bundle": "stim_last",
+        "scorer": "mlp",
+        "draw": 0,
+        "auroc_spread_5": 0.016922875360293466
+      },
+      {
+        "task": "sentiment",
+        "size": 64,
+        "bundle": "mean",
+        "scorer": "mlp",
+        "draw": 0,
+        "auroc_spread_5": 0.010983492008035611
+      },
+      {
+        "task": "sentiment",
+        "size": 64,
+        "bundle": "max",
+        "scorer": "mlp",
+        "draw": 0,
+        "auroc_spread_5": 0.04343174076338541
+      },
+      {
+        "task": "sentiment",
+        "size": 64,
+        "bundle": "min",
+        "scorer": "mlp",
+        "draw": 0,
+        "auroc_spread_5": 0.03779806096602334
+      },
+      {
+        "task": "sentiment",
+        "size": 64,
+        "bundle": "base3",
+        "scorer": "mlp",
+        "draw": 0,
+        "auroc_spread_5": 0.0030788715171630177
+      },
+      {
+        "task": "sentiment",
+        "size": 64,
+        "bundle": "base3",
+        "scorer": "gated_mlp",
+        "draw": 0,
+        "auroc_spread_5": 0.04054939296008386
+      },
+      {
+        "task": "sentiment",
+        "size": 64,
+        "bundle": "plus_penult",
+        "scorer": "mlp",
+        "draw": 0,
+        "auroc_spread_5": 0.005590007860948543
+      },
+      {
+        "task": "sentiment",
+        "size": 64,
+        "bundle": "plus_penult",
+        "scorer": "gated_mlp",
+        "draw": 0,
+        "auroc_spread_5": 0.008210324045768158
+      },
+      {
+        "task": "sentiment",
+        "size": 64,
+        "bundle": "plus_min",
+        "scorer": "mlp",
+        "draw": 0,
+        "auroc_spread_5": 0.01111450781727652
+      },
+      {
+        "task": "sentiment",
+        "size": 64,
+        "bundle": "plus_min",
+        "scorer": "gated_mlp",
+        "draw": 0,
+        "auroc_spread_5": 0.07948292427286219
+      },
+      {
+        "task": "sentiment",
+        "size": 64,
+        "bundle": "plus_stim",
+        "scorer": "mlp",
+        "draw": 0,
+        "auroc_spread_5": 0.006878329985151588
+      },
+      {
+        "task": "sentiment",
+        "size": 64,
+        "bundle": "plus_stim",
+        "scorer": "gated_mlp",
+        "draw": 0,
+        "auroc_spread_5": 0.05734125251113642
+      },
+      {
+        "task": "sentiment",
+        "size": 64,
+        "bundle": "all5",
+        "scorer": "mlp",
+        "draw": 0,
+        "auroc_spread_5": 0.012555681718927403
+      },
+      {
+        "task": "sentiment",
+        "size": 64,
+        "bundle": "all5",
+        "scorer": "gated_mlp",
+        "draw": 0,
+        "auroc_spread_5": 0.03277578827845229
+      },
+      {
+        "task": "sentiment",
+        "size": 64,
+        "bundle": "all6",
+        "scorer": "mlp",
+        "draw": 0,
+        "auroc_spread_5": 0.015547209363263259
+      },
+      {
+        "task": "sentiment",
+        "size": 64,
+        "bundle": "all6",
+        "scorer": "gated_mlp",
+        "draw": 0,
+        "auroc_spread_5": 0.01858240894401253
+      },
+      {
+        "task": "sentiment",
+        "size": 512,
+        "bundle": "last",
+        "scorer": "mlp",
+        "draw": 0,
+        "auroc_spread_5": 0.003188051358197219
+      },
+      {
+        "task": "sentiment",
+        "size": 512,
+        "bundle": "penult",
+        "scorer": "mlp",
+        "draw": 0,
+        "auroc_spread_5": 0.00648528255742864
+      },
+      {
+        "task": "sentiment",
+        "size": 512,
+        "bundle": "stim_last",
+        "scorer": "mlp",
+        "draw": 0,
+        "auroc_spread_5": 0.00720586950825397
+      },
+      {
+        "task": "sentiment",
+        "size": 512,
+        "bundle": "mean",
+        "scorer": "mlp",
+        "draw": 0,
+        "auroc_spread_5": 0.005852039479430471
+      },
+      {
+        "task": "sentiment",
+        "size": 512,
+        "bundle": "max",
+        "scorer": "mlp",
+        "draw": 0,
+        "auroc_spread_5": 0.006048563193292056
+      },
+      {
+        "task": "sentiment",
+        "size": 512,
+        "bundle": "min",
+        "scorer": "mlp",
+        "draw": 0,
+        "auroc_spread_5": 0.008909075028386781
+      },
+      {
+        "task": "sentiment",
+        "size": 512,
+        "bundle": "base3",
+        "scorer": "mlp",
+        "draw": 0,
+        "auroc_spread_5": 0.0011791422831688436
+      },
+      {
+        "task": "sentiment",
+        "size": 512,
+        "bundle": "base3",
+        "scorer": "gated_mlp",
+        "draw": 0,
+        "auroc_spread_5": 0.010110053279762443
+      },
+      {
+        "task": "sentiment",
+        "size": 512,
+        "bundle": "plus_penult",
+        "scorer": "mlp",
+        "draw": 0,
+        "auroc_spread_5": 0.0019434011704079213
+      },
+      {
+        "task": "sentiment",
+        "size": 512,
+        "bundle": "plus_penult",
+        "scorer": "gated_mlp",
+        "draw": 0,
+        "auroc_spread_5": 0.0032753952310244916
+      },
+      {
+        "task": "sentiment",
+        "size": 512,
+        "bundle": "plus_min",
+        "scorer": "mlp",
+        "draw": 0,
+        "auroc_spread_5": 0.0006114071097912399
+      },
+      {
+        "task": "sentiment",
+        "size": 512,
+        "bundle": "plus_min",
+        "scorer": "gated_mlp",
+        "draw": 0,
+        "auroc_spread_5": 0.0019215652022011032
+      },
+      {
+        "task": "sentiment",
+        "size": 512,
+        "bundle": "plus_stim",
+        "scorer": "mlp",
+        "draw": 0,
+        "auroc_spread_5": 0.0008079308236527138
+      },
+      {
+        "task": "sentiment",
+        "size": 512,
+        "bundle": "plus_stim",
+        "scorer": "gated_mlp",
+        "draw": 0,
+        "auroc_spread_5": 0.003122543453576765
+      },
+      {
+        "task": "sentiment",
+        "size": 512,
+        "bundle": "all5",
+        "scorer": "mlp",
+        "draw": 0,
+        "auroc_spread_5": 0.003755786531574823
+      },
+      {
+        "task": "sentiment",
+        "size": 512,
+        "bundle": "all5",
+        "scorer": "gated_mlp",
+        "draw": 0,
+        "auroc_spread_5": 0.004367193641366063
+      },
+      {
+        "task": "sentiment",
+        "size": 512,
+        "bundle": "all6",
+        "scorer": "mlp",
+        "draw": 0,
+        "auroc_spread_5": 0.0034719189448860766
+      },
+      {
+        "task": "sentiment",
+        "size": 512,
+        "bundle": "all6",
+        "scorer": "gated_mlp",
+        "draw": 0,
+        "auroc_spread_5": 0.003122543453576765
+      },
+      {
+        "task": "sentiment",
+        "size": 2048,
+        "bundle": "last",
+        "scorer": "mlp",
+        "draw": 0,
+        "auroc_spread_5": 0.0036247707223338033
+      },
+      {
+        "task": "sentiment",
+        "size": 2048,
+        "bundle": "penult",
+        "scorer": "mlp",
+        "draw": 0,
+        "auroc_spread_5": 0.0062014149707397825
+      },
+      {
+        "task": "sentiment",
+        "size": 2048,
+        "bundle": "stim_last",
+        "scorer": "mlp",
+        "draw": 0,
+        "auroc_spread_5": 0.003930474277229479
+      },
+      {
+        "task": "sentiment",
+        "size": 2048,
+        "bundle": "mean",
+        "scorer": "mlp",
+        "draw": 0,
+        "auroc_spread_5": 0.002139924884269395
+      },
+      {
+        "task": "sentiment",
+        "size": 2048,
+        "bundle": "max",
+        "scorer": "mlp",
+        "draw": 0,
+        "auroc_spread_5": 0.005437156083500705
+      },
+      {
+        "task": "sentiment",
+        "size": 2048,
+        "bundle": "min",
+        "scorer": "mlp",
+        "draw": 0,
+        "auroc_spread_5": 0.011594899117826962
+      },
+      {
+        "task": "sentiment",
+        "size": 2048,
+        "bundle": "base3",
+        "scorer": "mlp",
+        "draw": 0,
+        "auroc_spread_5": 0.0025984802166127974
+      },
+      {
+        "task": "sentiment",
+        "size": 2048,
+        "bundle": "base3",
+        "scorer": "gated_mlp",
+        "draw": 0,
+        "auroc_spread_5": 0.007118525635426698
+      },
+      {
+        "task": "sentiment",
+        "size": 2048,
+        "bundle": "plus_penult",
+        "scorer": "mlp",
+        "draw": 0,
+        "auroc_spread_5": 0.0011136343785483893
+      },
+      {
+        "task": "sentiment",
+        "size": 2048,
+        "bundle": "plus_penult",
+        "scorer": "gated_mlp",
+        "draw": 0,
+        "auroc_spread_5": 0.005022272687570939
+      },
+      {
+        "task": "sentiment",
+        "size": 2048,
+        "bundle": "plus_min",
+        "scorer": "mlp",
+        "draw": 0,
+        "auroc_spread_5": 0.0036684426587474395
+      },
+      {
+        "task": "sentiment",
+        "size": 2048,
+        "bundle": "plus_min",
+        "scorer": "gated_mlp",
+        "draw": 0,
+        "auroc_spread_5": 0.002969691676128816
+      },
+      {
+        "task": "sentiment",
+        "size": 2048,
+        "bundle": "plus_stim",
+        "scorer": "mlp",
+        "draw": 0,
+        "auroc_spread_5": 0.0034719189448860766
+      },
+      {
+        "task": "sentiment",
+        "size": 2048,
+        "bundle": "plus_stim",
+        "scorer": "gated_mlp",
+        "draw": 0,
+        "auroc_spread_5": 0.004148833959297771
+      },
+      {
+        "task": "sentiment",
+        "size": 2048,
+        "bundle": "all5",
+        "scorer": "mlp",
+        "draw": 0,
+        "auroc_spread_5": 0.001484845838064519
+      },
+      {
+        "task": "sentiment",
+        "size": 2048,
+        "bundle": "all5",
+        "scorer": "gated_mlp",
+        "draw": 0,
+        "auroc_spread_5": 0.0041051620228841346
+      },
+      {
+        "task": "sentiment",
+        "size": 2048,
+        "bundle": "all6",
+        "scorer": "mlp",
+        "draw": 0,
+        "auroc_spread_5": 0.0037121145951611867
+      },
+      {
+        "task": "sentiment",
+        "size": 2048,
+        "bundle": "all6",
+        "scorer": "gated_mlp",
+        "draw": 0,
+        "auroc_spread_5": 0.004803913005502647
+      },
+      {
+        "task": "truth_polarity",
+        "size": 64,
+        "bundle": "last",
+        "scorer": "mlp",
+        "draw": 0,
+        "auroc_spread_5": 0.0188446044921875
+      },
+      {
+        "task": "truth_polarity",
+        "size": 64,
+        "bundle": "penult",
+        "scorer": "mlp",
+        "draw": 0,
+        "auroc_spread_5": 0.021636962890625
+      },
+      {
+        "task": "truth_polarity",
+        "size": 64,
+        "bundle": "stim_last",
+        "scorer": "mlp",
+        "draw": 0,
+        "auroc_spread_5": 0.00238037109375
+      },
+      {
+        "task": "truth_polarity",
+        "size": 64,
+        "bundle": "mean",
+        "scorer": "mlp",
+        "draw": 0,
+        "auroc_spread_5": 0.02490234375
+      },
+      {
+        "task": "truth_polarity",
+        "size": 64,
+        "bundle": "max",
+        "scorer": "mlp",
+        "draw": 0,
+        "auroc_spread_5": 0.020660400390625
+      },
+      {
+        "task": "truth_polarity",
+        "size": 64,
+        "bundle": "min",
+        "scorer": "mlp",
+        "draw": 0,
+        "auroc_spread_5": 0.0320892333984375
+      },
+      {
+        "task": "truth_polarity",
+        "size": 64,
+        "bundle": "base3",
+        "scorer": "mlp",
+        "draw": 0,
+        "auroc_spread_5": 0.0286407470703125
+      },
+      {
+        "task": "truth_polarity",
+        "size": 64,
+        "bundle": "base3",
+        "scorer": "gated_mlp",
+        "draw": 0,
+        "auroc_spread_5": 0.03900146484375
+      },
+      {
+        "task": "truth_polarity",
+        "size": 64,
+        "bundle": "plus_penult",
+        "scorer": "mlp",
+        "draw": 0,
+        "auroc_spread_5": 0.0168914794921875
+      },
+      {
+        "task": "truth_polarity",
+        "size": 64,
+        "bundle": "plus_penult",
+        "scorer": "gated_mlp",
+        "draw": 0,
+        "auroc_spread_5": 0.0275726318359375
+      },
+      {
+        "task": "truth_polarity",
+        "size": 64,
+        "bundle": "plus_min",
+        "scorer": "mlp",
+        "draw": 0,
+        "auroc_spread_5": 0.0225677490234375
+      },
+      {
+        "task": "truth_polarity",
+        "size": 64,
+        "bundle": "plus_min",
+        "scorer": "gated_mlp",
+        "draw": 0,
+        "auroc_spread_5": 0.0390625
+      },
+      {
+        "task": "truth_polarity",
+        "size": 64,
+        "bundle": "plus_stim",
+        "scorer": "mlp",
+        "draw": 0,
+        "auroc_spread_5": 0.0155029296875
+      },
+      {
+        "task": "truth_polarity",
+        "size": 64,
+        "bundle": "plus_stim",
+        "scorer": "gated_mlp",
+        "draw": 0,
+        "auroc_spread_5": 0.030517578125
+      },
+      {
+        "task": "truth_polarity",
+        "size": 64,
+        "bundle": "all5",
+        "scorer": "mlp",
+        "draw": 0,
+        "auroc_spread_5": 0.0290985107421875
+      },
+      {
+        "task": "truth_polarity",
+        "size": 64,
+        "bundle": "all5",
+        "scorer": "gated_mlp",
+        "draw": 0,
+        "auroc_spread_5": 0.0236358642578125
+      },
+      {
+        "task": "truth_polarity",
+        "size": 64,
+        "bundle": "all6",
+        "scorer": "mlp",
+        "draw": 0,
+        "auroc_spread_5": 0.0353851318359375
+      },
+      {
+        "task": "truth_polarity",
+        "size": 64,
+        "bundle": "all6",
+        "scorer": "gated_mlp",
+        "draw": 0,
+        "auroc_spread_5": 0.0236968994140625
+      },
+      {
+        "task": "truth_polarity",
+        "size": 512,
+        "bundle": "last",
+        "scorer": "mlp",
+        "draw": 0,
+        "auroc_spread_5": 0.002227783203125
+      },
+      {
+        "task": "truth_polarity",
+        "size": 512,
+        "bundle": "penult",
+        "scorer": "mlp",
+        "draw": 0,
+        "auroc_spread_5": 0.0047149658203125
+      },
+      {
+        "task": "truth_polarity",
+        "size": 512,
+        "bundle": "stim_last",
+        "scorer": "mlp",
+        "draw": 0,
+        "auroc_spread_5": 0.0008544921875
+      },
+      {
+        "task": "truth_polarity",
+        "size": 512,
+        "bundle": "mean",
+        "scorer": "mlp",
+        "draw": 0,
+        "auroc_spread_5": 0.0033721923828125
+      },
+      {
+        "task": "truth_polarity",
+        "size": 512,
+        "bundle": "max",
+        "scorer": "mlp",
+        "draw": 0,
+        "auroc_spread_5": 0.0030364990234375
+      },
+      {
+        "task": "truth_polarity",
+        "size": 512,
+        "bundle": "min",
+        "scorer": "mlp",
+        "draw": 0,
+        "auroc_spread_5": 0.00323486328125
+      },
+      {
+        "task": "truth_polarity",
+        "size": 512,
+        "bundle": "base3",
+        "scorer": "mlp",
+        "draw": 0,
+        "auroc_spread_5": 0.0023956298828125
+      },
+      {
+        "task": "truth_polarity",
+        "size": 512,
+        "bundle": "base3",
+        "scorer": "gated_mlp",
+        "draw": 0,
+        "auroc_spread_5": 0.007110595703125
+      },
+      {
+        "task": "truth_polarity",
+        "size": 512,
+        "bundle": "plus_penult",
+        "scorer": "mlp",
+        "draw": 0,
+        "auroc_spread_5": 0.0023956298828125
+      },
+      {
+        "task": "truth_polarity",
+        "size": 512,
+        "bundle": "plus_penult",
+        "scorer": "gated_mlp",
+        "draw": 0,
+        "auroc_spread_5": 0.009857177734375
+      },
+      {
+        "task": "truth_polarity",
+        "size": 512,
+        "bundle": "plus_min",
+        "scorer": "mlp",
+        "draw": 0,
+        "auroc_spread_5": 0.00189208984375
+      },
+      {
+        "task": "truth_polarity",
+        "size": 512,
+        "bundle": "plus_min",
+        "scorer": "gated_mlp",
+        "draw": 0,
+        "auroc_spread_5": 0.006011962890625
+      },
+      {
+        "task": "truth_polarity",
+        "size": 512,
+        "bundle": "plus_stim",
+        "scorer": "mlp",
+        "draw": 0,
+        "auroc_spread_5": 0.0029296875
+      },
+      {
+        "task": "truth_polarity",
+        "size": 512,
+        "bundle": "plus_stim",
+        "scorer": "gated_mlp",
+        "draw": 0,
+        "auroc_spread_5": 0.0047454833984375
+      },
+      {
+        "task": "truth_polarity",
+        "size": 512,
+        "bundle": "all5",
+        "scorer": "mlp",
+        "draw": 0,
+        "auroc_spread_5": 0.0039215087890625
+      },
+      {
+        "task": "truth_polarity",
+        "size": 512,
+        "bundle": "all5",
+        "scorer": "gated_mlp",
+        "draw": 0,
+        "auroc_spread_5": 0.009368896484375
+      },
+      {
+        "task": "truth_polarity",
+        "size": 512,
+        "bundle": "all6",
+        "scorer": "mlp",
+        "draw": 0,
+        "auroc_spread_5": 0.0052642822265625
+      },
+      {
+        "task": "truth_polarity",
+        "size": 512,
+        "bundle": "all6",
+        "scorer": "gated_mlp",
+        "draw": 0,
+        "auroc_spread_5": 0.004608154296875
+      },
+      {
+        "task": "truth_polarity",
+        "size": 1024,
+        "bundle": "last",
+        "scorer": "mlp",
+        "draw": 0,
+        "auroc_spread_5": 0.0006866455078125
+      },
+      {
+        "task": "truth_polarity",
+        "size": 1024,
+        "bundle": "penult",
+        "scorer": "mlp",
+        "draw": 0,
+        "auroc_spread_5": 0.0046844482421875
+      },
+      {
+        "task": "truth_polarity",
+        "size": 1024,
+        "bundle": "stim_last",
+        "scorer": "mlp",
+        "draw": 0,
+        "auroc_spread_5": 0.0014495849609375
+      },
+      {
+        "task": "truth_polarity",
+        "size": 1024,
+        "bundle": "mean",
+        "scorer": "mlp",
+        "draw": 0,
+        "auroc_spread_5": 0.0027923583984375
+      },
+      {
+        "task": "truth_polarity",
+        "size": 1024,
+        "bundle": "max",
+        "scorer": "mlp",
+        "draw": 0,
+        "auroc_spread_5": 0.0045166015625
+      },
+      {
+        "task": "truth_polarity",
+        "size": 1024,
+        "bundle": "min",
+        "scorer": "mlp",
+        "draw": 0,
+        "auroc_spread_5": 0.0028228759765625
+      },
+      {
+        "task": "truth_polarity",
+        "size": 1024,
+        "bundle": "base3",
+        "scorer": "mlp",
+        "draw": 0,
+        "auroc_spread_5": 0.0020599365234375
+      },
+      {
+        "task": "truth_polarity",
+        "size": 1024,
+        "bundle": "base3",
+        "scorer": "gated_mlp",
+        "draw": 0,
+        "auroc_spread_5": 0.0045166015625
+      },
+      {
+        "task": "truth_polarity",
+        "size": 1024,
+        "bundle": "plus_penult",
+        "scorer": "mlp",
+        "draw": 0,
+        "auroc_spread_5": 0.001495361328125
+      },
+      {
+        "task": "truth_polarity",
+        "size": 1024,
+        "bundle": "plus_penult",
+        "scorer": "gated_mlp",
+        "draw": 0,
+        "auroc_spread_5": 0.0057373046875
+      },
+      {
+        "task": "truth_polarity",
+        "size": 1024,
+        "bundle": "plus_min",
+        "scorer": "mlp",
+        "draw": 0,
+        "auroc_spread_5": 0.0038909912109375
+      },
+      {
+        "task": "truth_polarity",
+        "size": 1024,
+        "bundle": "plus_min",
+        "scorer": "gated_mlp",
+        "draw": 0,
+        "auroc_spread_5": 0.004791259765625
+      },
+      {
+        "task": "truth_polarity",
+        "size": 1024,
+        "bundle": "plus_stim",
+        "scorer": "mlp",
+        "draw": 0,
+        "auroc_spread_5": 0.0028228759765625
+      },
+      {
+        "task": "truth_polarity",
+        "size": 1024,
+        "bundle": "plus_stim",
+        "scorer": "gated_mlp",
+        "draw": 0,
+        "auroc_spread_5": 0.0016632080078125
+      },
+      {
+        "task": "truth_polarity",
+        "size": 1024,
+        "bundle": "all5",
+        "scorer": "mlp",
+        "draw": 0,
+        "auroc_spread_5": 0.0032501220703125
+      },
+      {
+        "task": "truth_polarity",
+        "size": 1024,
+        "bundle": "all5",
+        "scorer": "gated_mlp",
+        "draw": 0,
+        "auroc_spread_5": 0.005279541015625
+      },
+      {
+        "task": "truth_polarity",
+        "size": 1024,
+        "bundle": "all6",
+        "scorer": "mlp",
+        "draw": 0,
+        "auroc_spread_5": 0.003326416015625
+      },
+      {
+        "task": "truth_polarity",
+        "size": 1024,
+        "bundle": "all6",
+        "scorer": "gated_mlp",
+        "draw": 0,
+        "auroc_spread_5": 0.0018310546875
+      },
+      {
+        "task": "utility",
+        "size": 64,
+        "bundle": "last",
+        "scorer": "mlp",
+        "draw": 0,
+        "auroc_spread_5": 0.02789306640625
+      },
+      {
+        "task": "utility",
+        "size": 64,
+        "bundle": "penult",
+        "scorer": "mlp",
+        "draw": 0,
+        "auroc_spread_5": 0.0124359130859375
+      },
+      {
+        "task": "utility",
+        "size": 64,
+        "bundle": "stim_last",
+        "scorer": "mlp",
+        "draw": 0,
+        "auroc_spread_5": 0.0144500732421875
+      },
+      {
+        "task": "utility",
+        "size": 64,
+        "bundle": "mean",
+        "scorer": "mlp",
+        "draw": 0,
+        "auroc_spread_5": 0.018341064453125
+      },
+      {
+        "task": "utility",
+        "size": 64,
+        "bundle": "max",
+        "scorer": "mlp",
+        "draw": 0,
+        "auroc_spread_5": 0.0276641845703125
+      },
+      {
+        "task": "utility",
+        "size": 64,
+        "bundle": "min",
+        "scorer": "mlp",
+        "draw": 0,
+        "auroc_spread_5": 0.0273895263671875
+      },
+      {
+        "task": "utility",
+        "size": 64,
+        "bundle": "base3",
+        "scorer": "mlp",
+        "draw": 0,
+        "auroc_spread_5": 0.0059356689453125
+      },
+      {
+        "task": "utility",
+        "size": 64,
+        "bundle": "base3",
+        "scorer": "gated_mlp",
+        "draw": 0,
+        "auroc_spread_5": 0.0109710693359375
+      },
+      {
+        "task": "utility",
+        "size": 64,
+        "bundle": "plus_penult",
+        "scorer": "mlp",
+        "draw": 0,
+        "auroc_spread_5": 0.0053863525390625
+      },
+      {
+        "task": "utility",
+        "size": 64,
+        "bundle": "plus_penult",
+        "scorer": "gated_mlp",
+        "draw": 0,
+        "auroc_spread_5": 0.0132904052734375
+      },
+      {
+        "task": "utility",
+        "size": 64,
+        "bundle": "plus_min",
+        "scorer": "mlp",
+        "draw": 0,
+        "auroc_spread_5": 0.013580322265625
+      },
+      {
+        "task": "utility",
+        "size": 64,
+        "bundle": "plus_min",
+        "scorer": "gated_mlp",
+        "draw": 0,
+        "auroc_spread_5": 0.0223236083984375
+      },
+      {
+        "task": "utility",
+        "size": 64,
+        "bundle": "plus_stim",
+        "scorer": "mlp",
+        "draw": 0,
+        "auroc_spread_5": 0.0018463134765625
+      },
+      {
+        "task": "utility",
+        "size": 64,
+        "bundle": "plus_stim",
+        "scorer": "gated_mlp",
+        "draw": 0,
+        "auroc_spread_5": 0.0144195556640625
+      },
+      {
+        "task": "utility",
+        "size": 64,
+        "bundle": "all5",
+        "scorer": "mlp",
+        "draw": 0,
+        "auroc_spread_5": 0.00469970703125
+      },
+      {
+        "task": "utility",
+        "size": 64,
+        "bundle": "all5",
+        "scorer": "gated_mlp",
+        "draw": 0,
+        "auroc_spread_5": 0.0220947265625
+      },
+      {
+        "task": "utility",
+        "size": 64,
+        "bundle": "all6",
+        "scorer": "mlp",
+        "draw": 0,
+        "auroc_spread_5": 0.022125244140625
+      },
+      {
+        "task": "utility",
+        "size": 64,
+        "bundle": "all6",
+        "scorer": "gated_mlp",
+        "draw": 0,
+        "auroc_spread_5": 0.0094451904296875
+      },
+      {
+        "task": "utility",
+        "size": 512,
+        "bundle": "last",
+        "scorer": "mlp",
+        "draw": 0,
+        "auroc_spread_5": 0.0058441162109375
+      },
+      {
+        "task": "utility",
+        "size": 512,
+        "bundle": "penult",
+        "scorer": "mlp",
+        "draw": 0,
+        "auroc_spread_5": 0.00421142578125
+      },
+      {
+        "task": "utility",
+        "size": 512,
+        "bundle": "stim_last",
+        "scorer": "mlp",
+        "draw": 0,
+        "auroc_spread_5": 0.002685546875
+      },
+      {
+        "task": "utility",
+        "size": 512,
+        "bundle": "mean",
+        "scorer": "mlp",
+        "draw": 0,
+        "auroc_spread_5": 0.0093994140625
+      },
+      {
+        "task": "utility",
+        "size": 512,
+        "bundle": "max",
+        "scorer": "mlp",
+        "draw": 0,
+        "auroc_spread_5": 0.030548095703125
+      },
+      {
+        "task": "utility",
+        "size": 512,
+        "bundle": "min",
+        "scorer": "mlp",
+        "draw": 0,
+        "auroc_spread_5": 0.0166168212890625
+      },
+      {
+        "task": "utility",
+        "size": 512,
+        "bundle": "base3",
+        "scorer": "mlp",
+        "draw": 0,
+        "auroc_spread_5": 0.0040740966796875
+      },
+      {
+        "task": "utility",
+        "size": 512,
+        "bundle": "base3",
+        "scorer": "gated_mlp",
+        "draw": 0,
+        "auroc_spread_5": 0.0072784423828125
+      },
+      {
+        "task": "utility",
+        "size": 512,
+        "bundle": "plus_penult",
+        "scorer": "mlp",
+        "draw": 0,
+        "auroc_spread_5": 0.0037689208984375
+      },
+      {
+        "task": "utility",
+        "size": 512,
+        "bundle": "plus_penult",
+        "scorer": "gated_mlp",
+        "draw": 0,
+        "auroc_spread_5": 0.0094757080078125
+      },
+      {
+        "task": "utility",
+        "size": 512,
+        "bundle": "plus_min",
+        "scorer": "mlp",
+        "draw": 0,
+        "auroc_spread_5": 0.00537109375
+      },
+      {
+        "task": "utility",
+        "size": 512,
+        "bundle": "plus_min",
+        "scorer": "gated_mlp",
+        "draw": 0,
+        "auroc_spread_5": 0.0052337646484375
+      },
+      {
+        "task": "utility",
+        "size": 512,
+        "bundle": "plus_stim",
+        "scorer": "mlp",
+        "draw": 0,
+        "auroc_spread_5": 0.00626373291015625
+      },
+      {
+        "task": "utility",
+        "size": 512,
+        "bundle": "plus_stim",
+        "scorer": "gated_mlp",
+        "draw": 0,
+        "auroc_spread_5": 0.0070343017578125
+      },
+      {
+        "task": "utility",
+        "size": 512,
+        "bundle": "all5",
+        "scorer": "mlp",
+        "draw": 0,
+        "auroc_spread_5": 0.00531005859375
+      },
+      {
+        "task": "utility",
+        "size": 512,
+        "bundle": "all5",
+        "scorer": "gated_mlp",
+        "draw": 0,
+        "auroc_spread_5": 0.006561279296875
+      },
+      {
+        "task": "utility",
+        "size": 512,
+        "bundle": "all6",
+        "scorer": "mlp",
+        "draw": 0,
+        "auroc_spread_5": 0.005584716796875
+      },
+      {
+        "task": "utility",
+        "size": 512,
+        "bundle": "all6",
+        "scorer": "gated_mlp",
+        "draw": 0,
+        "auroc_spread_5": 0.008453369140625
+      },
+      {
+        "task": "utility",
+        "size": 2048,
+        "bundle": "last",
+        "scorer": "mlp",
+        "draw": 0,
+        "auroc_spread_5": 0.0048980712890625
+      },
+      {
+        "task": "utility",
+        "size": 2048,
+        "bundle": "penult",
+        "scorer": "mlp",
+        "draw": 0,
+        "auroc_spread_5": 0.0038299560546875
+      },
+      {
+        "task": "utility",
+        "size": 2048,
+        "bundle": "stim_last",
+        "scorer": "mlp",
+        "draw": 0,
+        "auroc_spread_5": 0.0071868896484375
+      },
+      {
+        "task": "utility",
+        "size": 2048,
+        "bundle": "mean",
+        "scorer": "mlp",
+        "draw": 0,
+        "auroc_spread_5": 0.00274658203125
+      },
+      {
+        "task": "utility",
+        "size": 2048,
+        "bundle": "max",
+        "scorer": "mlp",
+        "draw": 0,
+        "auroc_spread_5": 0.01043701171875
+      },
+      {
+        "task": "utility",
+        "size": 2048,
+        "bundle": "min",
+        "scorer": "mlp",
+        "draw": 0,
+        "auroc_spread_5": 0.0108489990234375
+      },
+      {
+        "task": "utility",
+        "size": 2048,
+        "bundle": "base3",
+        "scorer": "mlp",
+        "draw": 0,
+        "auroc_spread_5": 0.0040740966796875
+      },
+      {
+        "task": "utility",
+        "size": 2048,
+        "bundle": "base3",
+        "scorer": "gated_mlp",
+        "draw": 0,
+        "auroc_spread_5": 0.00482177734375
+      },
+      {
+        "task": "utility",
+        "size": 2048,
+        "bundle": "plus_penult",
+        "scorer": "mlp",
+        "draw": 0,
+        "auroc_spread_5": 0.006256103515625
+      },
+      {
+        "task": "utility",
+        "size": 2048,
+        "bundle": "plus_penult",
+        "scorer": "gated_mlp",
+        "draw": 0,
+        "auroc_spread_5": 0.0205230712890625
+      },
+      {
+        "task": "utility",
+        "size": 2048,
+        "bundle": "plus_min",
+        "scorer": "mlp",
+        "draw": 0,
+        "auroc_spread_5": 0.00531768798828125
+      },
+      {
+        "task": "utility",
+        "size": 2048,
+        "bundle": "plus_min",
+        "scorer": "gated_mlp",
+        "draw": 0,
+        "auroc_spread_5": 0.00543212890625
+      },
+      {
+        "task": "utility",
+        "size": 2048,
+        "bundle": "plus_stim",
+        "scorer": "mlp",
+        "draw": 0,
+        "auroc_spread_5": 0.0016937255859375
+      },
+      {
+        "task": "utility",
+        "size": 2048,
+        "bundle": "plus_stim",
+        "scorer": "gated_mlp",
+        "draw": 0,
+        "auroc_spread_5": 0.0067291259765625
+      },
+      {
+        "task": "utility",
+        "size": 2048,
+        "bundle": "all5",
+        "scorer": "mlp",
+        "draw": 0,
+        "auroc_spread_5": 0.0066375732421875
+      },
+      {
+        "task": "utility",
+        "size": 2048,
+        "bundle": "all5",
+        "scorer": "gated_mlp",
+        "draw": 0,
+        "auroc_spread_5": 0.0057830810546875
+      },
+      {
+        "task": "utility",
+        "size": 2048,
+        "bundle": "all6",
+        "scorer": "mlp",
+        "draw": 0,
+        "auroc_spread_5": 0.005340576171875
+      },
+      {
+        "task": "utility",
+        "size": 2048,
+        "bundle": "all6",
+        "scorer": "gated_mlp",
+        "draw": 0,
+        "auroc_spread_5": 0.005645751953125
+      }
+    ],
+    "timings": {
+      "phase1_extract_s": 95.15114618899995,
+      "m2_gate_s": 261.81359563000007,
+      "phase2_fit_s": 4530.63767609,
+      "task_sentiment_s": 1607.2860833470002,
+      "task_truth_polarity_s": 1318.3376866869999,
+      "task_utility_s": 1605.0139060560005,
+      "total_s": 4892.397959035
+    },
+    "peak_memory": {
+      "extract": {
+        "gpu_max_allocated_bytes": 2735384064,
+        "host_max_rss_bytes": 30405214208
+      },
+      "gate": {
+        "gpu_max_allocated_bytes": 2754687488,
+        "host_max_rss_bytes": 7342329856
+      },
+      "fit": {
+        "gpu_max_allocated_bytes": 16906715648,
+        "host_max_rss_bytes": 30405214208
+      }
+    },
+    "n_table_rows": 6840,
+    "n_comparison_rows": 20610
+  }
+}
