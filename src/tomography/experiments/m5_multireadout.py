@@ -13,6 +13,7 @@ import json
 import math
 from pathlib import Path
 import shutil
+import sys
 import tempfile
 import time
 from typing import Any
@@ -158,8 +159,11 @@ class Config(ExperimentConfig):
         bundles: Readout bundles evaluated (single + multi-readout).
         shuffled_bundles: Subset of bundles run under shuffled-label control.
         shuffled_max_draws: Cap on draws per size for shuffled controls.
-        alphas: Stage-1 L2 regularization grid (`alpha = 1/C`), strongest first.
-        stack_mlp_alphas: Stage-2 `stack_mlp` L2 regularization grid.
+        alphas: Stage-1 (and `stack_lr`) L2 regularization grid
+            (`alpha = 1/C`), strongest first. Ties in select pair accuracy
+            break by select AUROC, then by grid order.
+        stack_mlp_alphas: Stage-2 `stack_mlp` L2 regularization grid, with
+            the same tie rule.
         mlp_hidden: Hidden width for Stage-1 `mlp`.
         gated_bottleneck: Per-readout bottleneck width for `gated_mlp`.
         mlp_dropout: Dropout probability for Stage-1 `mlp` and `gated_mlp`.
@@ -197,8 +201,16 @@ class Config(ExperimentConfig):
     bundles: tuple[str, ...] = (*mr.SINGLE_BUNDLES, *mr.MULTI_BUNDLES)
     shuffled_bundles: tuple[str, ...] = ("last", "base3", "all6")
     shuffled_max_draws: int = 3
-    alphas: tuple[float, ...] = (1000.0, 100.0, 10.0, 1.0, 0.1)
-    stack_mlp_alphas: tuple[float, ...] = (100.0, 10.0, 1.0, 0.1, 0.01)
+    alphas: tuple[float, ...] = (
+        100000.0,
+        10000.0,
+        1000.0,
+        100.0,
+        10.0,
+        1.0,
+        0.1,
+    )
+    stack_mlp_alphas: tuple[float, ...] = (1000.0, 100.0, 10.0, 1.0, 0.1, 0.01)
     mlp_hidden: int = 64
     gated_bottleneck: int = 16
     mlp_dropout: float = 0.3
@@ -1424,6 +1436,34 @@ def _pair_accuracy_matrix(
     return group_accuracy(scores, pairs, labels)
 
 
+def _pick_alpha(
+    grid: Scores, labels: Indices, pairs: Indices
+) -> tuple[NDArray[np.int64], int]:
+    """Picks one alpha per row of a `(K, A, n_select)` select score grid.
+
+    The winner has the highest select pair accuracy; ties break by the
+    higher select AUROC, then by grid order (index 0 is the strongest
+    penalty).
+
+    Args:
+        grid: Select scores of shape `(K, A, n_select)`.
+        labels: Binary select labels of shape `(n_select,)`.
+        pairs: Select pair indices of shape `(n_pairs, 2)`.
+
+    Returns:
+        Tuple `(best, n_tied)`: the winning alpha index per row, and the
+        number of rows where two or more alphas share the best pair accuracy.
+    """
+    n_rows, n_alphas, n_items = grid.shape
+    acc = _pair_accuracy_matrix(grid, labels, pairs)
+    auc = auroc(grid.reshape(n_rows * n_alphas, n_items), labels).reshape(
+        n_rows, n_alphas
+    )
+    top = acc == acc.max(axis=1, keepdims=True)
+    best = np.argmax(np.where(top, auc, -np.inf), axis=1)
+    return best.astype(np.int64), int((top.sum(axis=1) > 1).sum())
+
+
 class _Stage1Out(NamedTuple):
     train_scores: Scores
     oof_scores: Scores
@@ -1431,6 +1471,8 @@ class _Stage1Out(NamedTuple):
     report_scores: list[Scores]
     chosen_alphas: list[float]
     repeat_spread: float | None
+    n_tied_alphas: int
+    nested_oof_scores: Scores
 
 
 def _fit_one_scorer_grid(
@@ -1559,8 +1601,14 @@ def _stage1_fit_and_oof_multi(
     """Fits all Stage-1 scorers + 5-fold OOF sharing chunk reads & scaling.
 
     Each layer chunk is gathered from the memmap and standardized once (on
-    `config.fit_device`) for the full draw and once per OOF fold, then reused
-    across `logistic`, `mlp`, and `gated_mlp`.
+    `config.fit_device`) for the full draw, once per OOF fold, and once per
+    pair of folds, then reused across `logistic`, `mlp`, and `gated_mlp`.
+
+    The pair-of-folds fits feed the nested 2nd-level CV of the stackers:
+    `nested_oof_scores[k]` holds, for every row outside fold `k`, the score
+    of the model fit without fold `k` and without the row's own fold, so a
+    stacker evaluated on fold `k` never trains on scores of a Stage-1 model
+    that saw fold `k`. Rows of fold `k` itself stay NaN there.
     """
     n_layers = len(layers)
     n_train = len(train_idx)
@@ -1585,7 +1633,14 @@ def _stage1_fit_and_oof_multi(
         ]
         for s in scorers
     }
+    n_folds = len(folds)
+    nested_fulls = {
+        s: np.full((n_folds, n_train, n_layers), np.nan, dtype=np.float64)
+        for s in scorers
+    }
+    fold_pairs = list(itertools.combinations(range(n_folds), 2))
     chosen_alphas: dict[str, list[float]] = {s: [] for s in scorers}
+    n_tied: dict[str, int] = dict.fromkeys(scorers, 0)
     spreads: dict[str, list[float]] = {s: [] for s in scorers}
 
     for c_start in range(0, n_layers, config.layer_chunk):
@@ -1624,8 +1679,10 @@ def _stage1_fit_and_oof_multi(
             sel_acc = _pair_accuracy_matrix(
                 sel_grid, select_labels, select_pairs
             )
-            # Ties keep index 0 = strongest penalty (alphas are descending).
-            best_a_idx = np.argmax(sel_acc, axis=1)
+            best_a_idx, chunk_tied = _pick_alpha(
+                sel_grid, select_labels, select_pairs
+            )
+            n_tied[scorer] += chunk_tied
             win_alphas = np.array(
                 [config.alphas[int(i)] for i in best_a_idx], dtype=np.float64
             )
@@ -1689,6 +1746,37 @@ def _stage1_fit_and_oof_multi(
                 )
                 oof_fulls[scorer][held_rows, c_start:c_end] = held_logits.T
 
+        # Nested refits without two folds (a, b): the scores of fold a rows
+        # train the stacker held out on fold b, and vice versa.
+        for p_idx, (a, b) in enumerate(fold_pairs):
+            held_a, held_b = folds[a][1], folds[b][1]
+            p_fit = np.setdiff1d(folds[a][0], held_b)
+            p_eval = np.concatenate([held_a, held_b])
+            p_tr_std, [p_eval_std] = mr.standardize_blocks(
+                tr_raw[:, p_fit, :],
+                [tr_raw[:, p_eval, :]],
+                block_widths=block_widths,
+                device=config.fit_device,
+            )
+            for scorer in scorers:
+                p_logits = _fit_one_scorer_per_layer(
+                    config,
+                    scorer,
+                    n_readouts,
+                    p_tr_std,
+                    train_labels[p_fit],
+                    chunk_win_alphas[scorer],
+                    p_eval_std,
+                    n_repeats=config.mlp_repeats,
+                    seed=seeds[scorer]
+                    + c_start * 31
+                    + (n_folds + 1 + p_idx) * 997,
+                )
+                nested = nested_fulls[scorer]
+                n_a = len(held_a)
+                nested[b, held_a, c_start:c_end] = p_logits[:, :n_a].T
+                nested[a, held_b, c_start:c_end] = p_logits[:, n_a:].T
+
     return {
         s: _Stage1Out(
             train_scores=train_fulls[s],
@@ -1697,6 +1785,8 @@ def _stage1_fit_and_oof_multi(
             report_scores=reports_fulls[s],
             chosen_alphas=chosen_alphas[s],
             repeat_spread=float(max(spreads[s])) if spreads[s] else None,
+            n_tied_alphas=n_tied[s],
+            nested_oof_scores=nested_fulls[s],
         )
         for s in scorers
     }
@@ -1711,6 +1801,7 @@ class _DrawRuleResult(NamedTuple):
     select_pair_acc: float
     report_scores: list[Scores]
     chosen_alpha: float | None
+    alpha_tied: bool = False
 
 
 def _stage2_rules(
@@ -1725,9 +1816,16 @@ def _stage2_rules(
     select_labels: Indices,
     select_pairs: Indices,
     *,
+    nested_oof_scores: Scores,
     seed: int,
 ) -> dict[str, _DrawRuleResult]:
-    """Evaluates `best`, `top_k`, `stack_lr`, and `stack_mlp` on one draw."""
+    """Evaluates `best`, `top_k`, `stack_lr`, and `stack_mlp` on one draw.
+
+    The stackers' `oof_auroc` comes from a nested 2nd-level CV: on each
+    fold `k`, a stacker trains on `nested_oof_scores[k]` (scores of Stage-1
+    models that never saw fold `k`), standardized with its own statistics,
+    and scores the fold `k` OOF scores.
+    """
     sel_acc = _pair_accuracy_matrix(
         select_scores.T, select_labels, select_pairs
     )
@@ -1788,16 +1886,28 @@ def _stage2_rules(
     )
     lr_sel_grid = lr_evals[0][0]  # (A, n_select)
     lr_acc = _pair_accuracy_matrix(lr_sel_grid, select_labels, select_pairs)
-    lr_best = int(np.argmax(lr_acc))
+    lr_pick, lr_tied = _pick_alpha(
+        lr_sel_grid[None], select_labels, select_pairs
+    )
+    lr_best = int(lr_pick[0])
     lr_alpha = float(config.alphas[lr_best])
-    # True 2nd-level 5-fold CV for stack_lr oof_auroc (never in-sample).
+    # Nested 2nd-level CV: fold-k stackers train on scores of Stage-1 models
+    # fit without fold k, standardized with training-fold statistics only.
+    stack_folds = [
+        mr.standardize_oof(
+            nested_oof_scores[k][fit_rows], oof_scores[held_rows], []
+        )[:2]
+        for k, (fit_rows, held_rows) in enumerate(folds)
+    ]
     lr_oof2 = np.empty(len(train_labels), dtype=np.float64)
-    for fit_rows, held_rows in folds:
+    for (fit_rows, held_rows), (f_tr, f_held) in zip(
+        folds, stack_folds, strict=True
+    ):
         _, [h_out] = mr.fit_batched_logistic(
-            oof_s[fit_rows][None].astype(np.float32),
+            f_tr[None].astype(np.float32),
             train_labels[fit_rows],
             (lr_alpha,),
-            eval_x=[oof_s[held_rows][None].astype(np.float32)],
+            eval_x=[f_held[None].astype(np.float32)],
             device="cpu",
         )
         lr_oof2[held_rows] = h_out[0, 0]
@@ -1809,6 +1919,7 @@ def _stage2_rules(
         select_pair_acc=float(lr_acc[lr_best]),
         report_scores=[ev[0, lr_best].copy() for ev in lr_evals[1:]],
         chosen_alpha=lr_alpha,
+        alpha_tied=lr_tied > 0,
     )
 
     # 4. stack_mlp (all alphas x repeats batched in one tensor).
@@ -1827,16 +1938,21 @@ def _stage2_rules(
     )
     mlp_sel_grid = mlp_evals[0]  # (A, n_select)
     mlp_acc = _pair_accuracy_matrix(mlp_sel_grid, select_labels, select_pairs)
-    mlp_best = int(np.argmax(mlp_acc))
+    mlp_pick, mlp_tied = _pick_alpha(
+        mlp_sel_grid[None], select_labels, select_pairs
+    )
+    mlp_best = int(mlp_pick[0])
     mlp_alpha = float(config.stack_mlp_alphas[mlp_best])
-    # True 2nd-level 5-fold CV for stack_mlp oof_auroc.
+    # Nested 2nd-level CV for stack_mlp oof_auroc (same folds as stack_lr).
     mlp_oof2 = np.empty(len(train_labels), dtype=np.float64)
-    for f_i, (fit_rows, held_rows) in enumerate(folds):
+    for f_i, ((fit_rows, held_rows), (f_tr, f_held)) in enumerate(
+        zip(folds, stack_folds, strict=True)
+    ):
         _, [h_out] = mr.fit_batched_stack_mlp(
-            oof_s[fit_rows],
+            f_tr,
             train_labels[fit_rows],
             (mlp_alpha,),
-            eval_x=[oof_s[held_rows]],
+            eval_x=[f_held],
             hidden=config.stack_mlp_hidden,
             dropout=config.stack_mlp_dropout,
             n_repeats=config.stack_mlp_repeats,
@@ -1854,6 +1970,7 @@ def _stage2_rules(
         select_pair_acc=float(mlp_acc[mlp_best]),
         report_scores=[ev[mlp_best].copy() for ev in mlp_evals[1:]],
         chosen_alpha=mlp_alpha,
+        alpha_tied=mlp_tied > 0,
     )
     return results
 
@@ -2146,12 +2263,13 @@ def _build_condition_comparisons(
                     )
 
     # F2 (Multi-readout): multi bundles vs last, base3, best_single_select.
+    # gated_mlp has no single-readout fits, so it only meets the base3 anchor.
     multi_present = [
         b for b in config.bundles if len(mr.READOUT_BUNDLES[b]) >= 2
     ]
     for size in plan.sizes:
         n_d = len(plan.nested_draws[size])
-        for scorer in ("logistic", "mlp"):
+        for scorer in ("logistic", "mlp", "gated_mlp"):
             for rule in LAYER_RULES:
                 if (size, "last", scorer, rule) in store:
                     fkey = f"{task_name}|{cond}|{size}|{scorer}|{rule}|last"
@@ -2601,8 +2719,8 @@ def _validate_config(config: Config) -> None:
         raise ValueError("unknown bundle in config.bundles")
     if any(b not in config.bundles for b in config.shuffled_bundles):
         raise ValueError("shuffled_bundles must be a subset of bundles")
-    if config.layer_chunk < 1 or config.n_folds < 2 or config.top_k < 1:
-        raise ValueError("layer_chunk >= 1, n_folds >= 2, top_k >= 1 required")
+    if config.layer_chunk < 1 or config.n_folds < 3 or config.top_k < 1:
+        raise ValueError("layer_chunk >= 1, n_folds >= 3, top_k >= 1 required")
     if config.pilot_draws is not None and config.pilot_draws < 1:
         raise ValueError("pilot_draws must be >= 1")
 
@@ -2625,6 +2743,92 @@ def _check_vram_budget(
             f"for train tensors, exceeding 75% of "
             f"{total_vram_bytes / (1024**3):.2f} GiB VRAM; lower layer_chunk"
         )
+
+
+PEAK_PHASES: tuple[str, ...] = ("extract", "gate", "fit")
+
+
+def _max_rss_bytes() -> int | None:
+    """Returns the process max resident set size in bytes, if known.
+
+    Returns:
+        The peak RSS since process start, or `None` on Windows, where the
+        standard library has no `resource` module.
+    """
+    if sys.platform == "win32":
+        return None
+    # Imported here because `resource` exists on POSIX only.
+    import resource
+
+    peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    # Linux reports kibibytes, macOS reports bytes.
+    return int(peak) if sys.platform == "darwin" else int(peak) * 1024
+
+
+class _PhasePeaks:
+    """Tracks peak GPU memory and host max RSS per run phase.
+
+    GPU peak statistics reset at each phase start, so each phase records its
+    own peak; a phase that runs several times keeps its largest peak. Host
+    max RSS is the process peak since start, read at each phase end.
+    """
+
+    def __init__(self) -> None:
+        self._peaks: dict[str, dict[str, int | None]] = {
+            phase: {"gpu_max_allocated_bytes": None, "host_max_rss_bytes": None}
+            for phase in PEAK_PHASES
+        }
+
+    def start(self, device: torch.device | None = None) -> None:
+        """Resets the CUDA peak memory statistics at a phase start.
+
+        Args:
+            device: The device the phase runs on, or None before the model
+                has loaded. A non-CUDA device resets nothing, and nothing is
+                reset before CUDA is initialized, so a CPU run never creates
+                a CUDA context.
+        """
+        if device is not None and device.type != "cuda":
+            return
+        if not torch.cuda.is_available():
+            return
+        if torch.cuda.is_initialized():  # type: ignore[no-untyped-call]
+            torch.cuda.reset_peak_memory_stats(device)
+
+    def stop(self, phase: str, device: torch.device) -> None:
+        """Records the peaks of one phase run.
+
+        Args:
+            phase: One of `PEAK_PHASES`.
+            device: The device the phase ran on; a non-CUDA device records
+                no GPU peak.
+        """
+        entry = self._peaks[phase]
+        readings = {
+            "gpu_max_allocated_bytes": (
+                int(torch.cuda.max_memory_allocated(device))
+                if device.type == "cuda"
+                else None
+            ),
+            "host_max_rss_bytes": _max_rss_bytes(),
+        }
+        for key, value in readings.items():
+            prev = entry[key]
+            if value is not None:
+                entry[key] = value if prev is None else max(prev, value)
+
+    def as_dict(self) -> dict[str, dict[str, int | None]]:
+        """Returns the recorded peaks keyed by phase."""
+        return {phase: dict(v) for phase, v in self._peaks.items()}
+
+
+def _count_ties(
+    ties: dict[str, dict[str, int]], name: str, choices: int, tied: int
+) -> None:
+    """Adds alpha choices and pair-accuracy ties to the summary counts."""
+    entry = ties.setdefault(name, {"choices": 0, "tied": 0})
+    entry["choices"] += choices
+    entry["tied"] += tied
 
 
 def run(config: Config, run_dir: RunDir) -> None:
@@ -2662,15 +2866,18 @@ def run(config: Config, run_dir: RunDir) -> None:
     table_rows: list[list[Any]] = []
     comparison_rows: list[list[Any]] = []
     alpha_hist: dict[str, dict[str, int]] = {}
+    alpha_ties: dict[str, dict[str, int]] = {}
     repeat_spreads: list[dict[str, Any]] = []
     task_sizes_meta: dict[str, list[int]] = {}
     eval_pairs_meta: dict[str, dict[str, int]] = {}
 
+    peaks = _PhasePeaks()
     with tempfile.TemporaryDirectory(
         prefix="m5_cache_", ignore_cleanup_errors=True
     ) as tmp_name:
         scratch_dir = Path(tmp_name)
         t_setup = time.perf_counter()
+        peaks.start()
         loaded = load_model(config.model, dtype=torch.float32)
         layers = (
             tuple(range(1, loaded.n_layers + 1))
@@ -2694,6 +2901,7 @@ def run(config: Config, run_dir: RunDir) -> None:
                     total_vram_bytes=total_vram,
                 )
         timings["phase1_extract_s"] += time.perf_counter() - t_setup
+        peaks.stop("extract", loaded.device)
         # Gate every task before any fit. Each gate-only cache holds the
         # exact M2-batched gate, select and report rows, and its task's full
         # cache copies them, so the fits read the rows the gate checked.
@@ -2701,6 +2909,7 @@ def run(config: Config, run_dir: RunDir) -> None:
         if config.m2_root is not None:
             for plan in plans:
                 t_gate = time.perf_counter()
+                peaks.start(loaded.device)
                 gate_caches[plan.task.name] = _extract_task_cache(
                     config,
                     loaded,
@@ -2717,6 +2926,7 @@ def run(config: Config, run_dir: RunDir) -> None:
                     run_dir,
                     gate_log,
                 )
+                peaks.stop("gate", loaded.device)
                 gate_elapsed = time.perf_counter() - t_gate
                 timings["m2_gate_s"] += gate_elapsed
                 print(
@@ -2730,12 +2940,14 @@ def run(config: Config, run_dir: RunDir) -> None:
         for plan in plans:
             task_name = plan.task.name
             t_p1 = time.perf_counter()
+            peaks.start()
             model = (
                 first
                 if first is not None
                 else load_model(config.model, dtype=torch.float32)
             )
             first = None
+            model_device = model.device
             gated = gate_caches.pop(task_name, None)
             try:
                 cache = _extract_task_cache(
@@ -2749,6 +2961,7 @@ def run(config: Config, run_dir: RunDir) -> None:
             gc.collect()
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
+            peaks.stop("extract", model_device)
             extract_elapsed = time.perf_counter() - t_p1
             timings["phase1_extract_s"] += extract_elapsed
             print(
@@ -2758,6 +2971,7 @@ def run(config: Config, run_dir: RunDir) -> None:
             )
 
             t_task = time.perf_counter()
+            peaks.start(fit_dev)
             task_sizes_meta[task_name] = list(plan.sizes)
             eval_pairs_meta[task_name] = {
                 "select": len(plan.select_items.groups),
@@ -2870,6 +3084,12 @@ def run(config: Config, run_dir: RunDir) -> None:
                                         for a in s1.chosen_alphas:
                                             k_a = str(a)
                                             hist[k_a] = hist.get(k_a, 0) + 1
+                                        _count_ties(
+                                            alpha_ties,
+                                            scorer,
+                                            len(s1.chosen_alphas),
+                                            s1.n_tied_alphas,
+                                        )
                                         if s1.repeat_spread is not None:
                                             repeat_spreads.append(
                                                 {
@@ -2895,6 +3115,7 @@ def run(config: Config, run_dir: RunDir) -> None:
                                         folds,
                                         sel_y,
                                         plan.select_items.groups,
+                                        nested_oof_scores=s1.nested_oof_scores,
                                         seed=scorer_seeds[scorer],
                                     )
                                     for r_name, res in rule_out.items():
@@ -2911,6 +3132,12 @@ def run(config: Config, run_dir: RunDir) -> None:
                                             )
                                             ka = str(alpha_c)
                                             sh[ka] = sh.get(ka, 0) + 1
+                                            _count_ties(
+                                                alpha_ties,
+                                                r_name,
+                                                1,
+                                                int(res.alpha_tied),
+                                            )
 
                             for scorer in scorers_here:
                                 for r_name, d_list in by_scorer_rule[
@@ -2944,6 +3171,7 @@ def run(config: Config, run_dir: RunDir) -> None:
             comparison_rows.extend(
                 _build_comparisons(config, plan, reader_store)
             )
+            peaks.stop("fit", fit_dev)
             task_elapsed = time.perf_counter() - t_task
             timings[f"task_{task_name}_s"] = task_elapsed
             timings["phase2_fit_s"] += task_elapsed
@@ -2970,8 +3198,10 @@ def run(config: Config, run_dir: RunDir) -> None:
             "m2_equality_passed": m2_ref is not None,
             "global_max_pooling_note": GLOBAL_MAX_POOLING_NOTE,
             "alpha_histograms": alpha_hist,
+            "alpha_ties": alpha_ties,
             "repeat_spreads": repeat_spreads,
             "timings": timings,
+            "peak_memory": peaks.as_dict(),
             "n_table_rows": len(table_rows),
             "n_comparison_rows": len(comparison_rows),
         },

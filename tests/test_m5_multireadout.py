@@ -7,11 +7,13 @@ import hashlib
 import itertools
 import json
 from pathlib import Path
+import sys
 from typing import Any
 from typing import cast
 
 import numpy as np
 import pytest
+import torch
 
 from tomography import cli
 from tomography.datasets.records import Example
@@ -1076,7 +1078,7 @@ def _gated_run(
         shuffled_bundles=(),
         alphas=(10.0,),
         stack_mlp_alphas=(10.0,),
-        n_folds=2,
+        n_folds=3,
         top_k=2,
         n_boot=20,
     )
@@ -1259,6 +1261,23 @@ def test_m5_end_to_end_run_and_plot_on_tiny_qwen3(
     families = {r[c_idx["family"]] for r in c_rows}
     assert {"F1", "F2", "F3", "F4"} <= families
 
+    # F2 covers gated_mlp only against base3 (no single-readout anchor), and
+    # its Holm family holds every extended bundle present (here plus_min).
+    f2_gated = [
+        r
+        for r in c_rows
+        if r[c_idx["family"]] == "F2" and r[c_idx["scorer"]] == "gated_mlp"
+    ]
+    assert f2_gated
+    for r in f2_gated:
+        assert r[c_idx["baseline_bundle"]] == "base3"
+        assert r[c_idx["bundle"]] == "plus_min"
+        assert r[c_idx["family_size"]] == 1
+    f2_scorers = {
+        r[c_idx["scorer"]] for r in c_rows if r[c_idx["family"]] == "F2"
+    }
+    assert f2_scorers == {"logistic", "mlp", "gated_mlp"}
+
     f4_rows = [r for r in c_rows if r[c_idx["family"]] == "F4"]
     assert f4_rows
     for r in f4_rows:
@@ -1278,7 +1297,26 @@ def test_m5_end_to_end_run_and_plot_on_tiny_qwen3(
     summary = cast(dict[str, Any], run_dir.read_json("summary"))
     assert summary["tasks"] == ["sentiment", "utility"]
     assert "alpha_histograms" in summary
+    ties = summary["alpha_ties"]
+    for name, hist in summary["alpha_histograms"].items():
+        assert ties[name]["choices"] == sum(hist.values())
+        assert 0 <= ties[name]["tied"] <= ties[name]["choices"]
     assert "GlobalMaxPooling1D" in summary["global_max_pooling_note"]
+    peaks = summary["peak_memory"]
+    assert set(peaks) == {"extract", "gate", "fit"}
+    for phase in ("extract", "fit"):
+        assert peaks[phase]["gpu_max_allocated_bytes"] is None
+        host = peaks[phase]["host_max_rss_bytes"]
+        if sys.platform == "win32":
+            assert host is None
+        else:
+            assert isinstance(host, int)
+            assert host > 0
+    # m2_root=None: the gate phase never runs.
+    assert peaks["gate"] == {
+        "gpu_max_allocated_bytes": None,
+        "host_max_rss_bytes": None,
+    }
 
     # Scratch memmaps must not remain inside run_dir.
     assert not list(run_dir.path.rglob("*.mmap"))
@@ -1427,7 +1465,7 @@ def _gate_end_to_end(
         stack_mlp_hidden=8,
         stack_mlp_repeats=1,
         stack_mlp_epochs=4,
-        n_folds=2,
+        n_folds=3,
         top_k=2,
         n_boot=20,
     )
@@ -1618,6 +1656,9 @@ def test_validate_config_rejects_bad_order_and_vram_budget() -> None:
                 stack_mlp_alphas=(0.1, 10.0),
             )
         )
+    # Nested cross-fitting trains each stacker fold on a third fold.
+    with pytest.raises(ValueError, match="n_folds >= 3"):
+        experiment._validate_config(experiment.Config(model="tiny", n_folds=2))
     # VRAM guard: chunk=7 fits on 8 GiB, chunk=28 exceeds budget.
     budget_8gib = 8 * 1024**3
     experiment._check_vram_budget(
@@ -1713,7 +1754,7 @@ def test_run_extracts_one_task_cache_at_a_time(
         stack_mlp_hidden=8,
         stack_mlp_repeats=1,
         stack_mlp_epochs=2,
-        n_folds=2,
+        n_folds=3,
         top_k=2,
         n_boot=20,
     )
@@ -1755,19 +1796,14 @@ def test_stage1_shared_scorers_standardize_once_per_chunk_and_fold(
             gated_bottleneck=4,
             mlp_repeats=1,
             mlp_epochs=4,
-            n_folds=2,
+            n_folds=3,
         )
-        tr_idx = np.arange(0, 20, dtype=np.int64)
-        tr_y = np.array([1, 0] * 10, dtype=np.int64)
+        tr_idx = np.arange(0, 21, dtype=np.int64)
+        tr_y = np.array([1, 0] * 10 + [1], dtype=np.int64)
+        parts = np.array_split(tr_idx, 3)
         folds = [
-            (
-                np.arange(0, 10, dtype=np.int64),
-                np.arange(10, 20, dtype=np.int64),
-            ),
-            (
-                np.arange(10, 20, dtype=np.int64),
-                np.arange(0, 10, dtype=np.int64),
-            ),
+            (np.setdiff1d(tr_idx, held), held.astype(np.int64))
+            for held in parts
         ]
         sel_sl = slice(20, 30)
         sel_y = np.array([1, 0] * 5, dtype=np.int64)
@@ -1792,8 +1828,9 @@ def test_stage1_shared_scorers_standardize_once_per_chunk_and_fold(
             seeds=seeds,
         )
         assert set(out) == set(scorers)
-        # 1 chunk * (1 full + 2 folds) = 3 standardizations across 3 scorers.
-        assert calls == 3
+        # 1 chunk * (1 full + 3 folds + 3 fold pairs) = 7 standardizations
+        # shared by the 3 scorers.
+        assert calls == 7
     finally:
         del mmap
 
@@ -1838,10 +1875,204 @@ def test_run_closes_memmap_and_surfaces_original_error(
         shuffled_bundles=(),
         alphas=(10.0,),
         stack_mlp_alphas=(10.0,),
-        n_folds=2,
+        n_folds=3,
         top_k=2,
         n_boot=20,
     )
     run_dir = RunDir.create(cfg, out_root=tmp_path / "runs")
     with pytest.raises(RuntimeError, match="injected stage1 boom"):
         experiment.run(cfg, run_dir)
+
+
+def test_config_defaults_use_the_wider_alpha_grids() -> None:
+    cfg = experiment.Config(model="tiny")
+    assert cfg.alphas == (100000.0, 10000.0, 1000.0, 100.0, 10.0, 1.0, 0.1)
+    assert cfg.stack_mlp_alphas == (1000.0, 100.0, 10.0, 1.0, 0.1, 0.01)
+
+
+def test_pick_alpha_breaks_pair_accuracy_ties_by_select_auroc() -> None:
+    labels = np.array([1, 0, 1, 0], dtype=np.int64)
+    pairs = np.array([[0, 1], [2, 3]], dtype=np.int64)
+    grid = np.array(
+        [
+            # Layer 0: alphas 0 and 1 tie on pair accuracy (1.0); alpha 1
+            # has the higher AUROC (1.0 vs 0.75).
+            [[1.0, 0.5, 0.1, 0.0], [1.0, 0.0, 0.3, 0.2], [0.0, 1.0, 0.0, 1.0]],
+            # Layer 1: all alphas tie on both metrics, so grid order wins.
+            [[1.0, 0.0, 1.0, 0.0], [1.0, 0.0, 1.0, 0.0], [1.0, 0.0, 1.0, 0.0]],
+            # Layer 2: only alpha 2 reaches the best pair accuracy.
+            [[0.0, 1.0, 0.0, 1.0], [0.0, 1.0, 0.0, 1.0], [1.0, 0.0, 1.0, 0.0]],
+        ],
+        dtype=np.float64,
+    )
+    best, n_tied = experiment._pick_alpha(grid, labels, pairs)
+    assert best.tolist() == [1, 0, 2]
+    assert n_tied == 2
+
+
+def test_phase_peaks_reset_gpu_stats_and_keep_the_max_per_phase(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cuda = torch.device("cuda", 0)
+    resets: list[torch.device | None] = []
+    queried: list[torch.device | None] = []
+    allocated = iter([300, 100, 50])
+
+    def max_allocated(device: torch.device | None = None) -> int:
+        queried.append(device)
+        return next(allocated)
+
+    monkeypatch.setattr(experiment.torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(experiment.torch.cuda, "is_initialized", lambda: True)
+    monkeypatch.setattr(
+        experiment.torch.cuda,
+        "reset_peak_memory_stats",
+        lambda device=None: resets.append(device),
+    )
+    monkeypatch.setattr(
+        experiment.torch.cuda, "max_memory_allocated", max_allocated
+    )
+    monkeypatch.setattr(experiment, "_max_rss_bytes", lambda: 7)
+    peaks = experiment._PhasePeaks()
+    peaks.start(cuda)
+    peaks.stop("extract", cuda)
+    peaks.start(cuda)
+    peaks.stop("extract", cuda)
+    peaks.start(cuda)
+    peaks.stop("fit", cuda)
+    assert resets == [cuda, cuda, cuda]
+    assert queried == [cuda, cuda, cuda]
+    assert peaks.as_dict() == {
+        "extract": {"gpu_max_allocated_bytes": 300, "host_max_rss_bytes": 7},
+        "gate": {"gpu_max_allocated_bytes": None, "host_max_rss_bytes": None},
+        "fit": {"gpu_max_allocated_bytes": 50, "host_max_rss_bytes": 7},
+    }
+
+
+def test_phase_peaks_record_no_gpu_memory_on_cpu(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(experiment.torch.cuda, "is_available", lambda: False)
+    cpu = torch.device("cpu")
+    peaks = experiment._PhasePeaks()
+    peaks.start(cpu)
+    peaks.stop("gate", cpu)
+    assert peaks.as_dict()["gate"]["gpu_max_allocated_bytes"] is None
+
+
+def test_phase_peaks_skip_gpu_memory_for_a_cpu_phase_on_a_cuda_host(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    resets: list[torch.device | None] = []
+    initialized = [False]
+    monkeypatch.setattr(experiment.torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(
+        experiment.torch.cuda, "is_initialized", lambda: initialized[0]
+    )
+    monkeypatch.setattr(
+        experiment.torch.cuda,
+        "reset_peak_memory_stats",
+        lambda device=None: resets.append(device),
+    )
+    monkeypatch.setattr(
+        experiment.torch.cuda, "max_memory_allocated", lambda device=None: 123
+    )
+    cpu = torch.device("cpu")
+    peaks = experiment._PhasePeaks()
+    peaks.start()
+    peaks.stop("extract", cpu)
+    initialized[0] = True
+    peaks.start(cpu)
+    peaks.stop("fit", cpu)
+    assert resets == []
+    assert peaks.as_dict()["extract"]["gpu_max_allocated_bytes"] is None
+    assert peaks.as_dict()["fit"]["gpu_max_allocated_bytes"] is None
+
+
+def _random_label_stack_oof(seed: int, tmp_path: Path) -> dict[str, float]:
+    """Runs Stage 1 and Stage 2 on random features with random labels."""
+    rng = np.random.default_rng(seed)
+    n_pairs, n_select, n_layers, width, n_folds = 30, 40, 4, 64, 3
+    n_train = 2 * n_pairs
+    n_rows = n_train + 2 * n_select
+    mmap = np.memmap(
+        tmp_path / f"random_{seed}.mmap",
+        dtype=np.float32,
+        mode="w+",
+        shape=(n_layers, 6, n_rows, width),
+    )
+    try:
+        mmap[:] = rng.standard_normal(mmap.shape).astype(np.float32)
+        mmap.flush()
+        groups = np.arange(n_train, dtype=np.int64).reshape(-1, 2)
+        flip = rng.integers(0, 2, n_pairs)
+        tr_y = np.zeros(n_train, dtype=np.int64)
+        tr_y[groups[:, 0]] = flip
+        tr_y[groups[:, 1]] = 1 - flip
+        sel_pairs = np.arange(n_select, dtype=np.int64).reshape(-1, 2)
+        sel_y = np.array([1, 0] * (n_select // 2), dtype=np.int64)
+        folds = list(
+            experiment.ensembles.pair_folds(
+                groups, n_rows=n_train, n_folds=n_folds, seed=seed
+            )
+        )
+        cfg = experiment.Config(
+            model="tiny",
+            layer_chunk=n_layers,
+            fit_device="cpu",
+            alphas=(1.0,),
+            stack_mlp_alphas=(1.0,),
+            stack_mlp_hidden=8,
+            stack_mlp_repeats=1,
+            stack_mlp_epochs=100,
+            stack_mlp_lr=0.03,
+            n_folds=n_folds,
+            top_k=2,
+        )
+        layers = tuple(range(1, n_layers + 1))
+        s1 = experiment._stage1_fit_and_oof_multi(
+            cfg,
+            mmap,
+            layers,
+            ("last",),
+            ("logistic",),
+            np.arange(n_train, dtype=np.int64),
+            tr_y,
+            folds,
+            slice(n_train, n_train + n_select),
+            sel_y,
+            sel_pairs,
+            [slice(n_train + n_select, n_rows)],
+            seeds={"logistic": seed},
+        )["logistic"]
+        rules = experiment._stage2_rules(
+            cfg,
+            layers,
+            s1.train_scores,
+            s1.oof_scores,
+            s1.select_scores,
+            s1.report_scores,
+            tr_y,
+            folds,
+            sel_y,
+            sel_pairs,
+            nested_oof_scores=s1.nested_oof_scores,
+            seed=seed,
+        )
+    finally:
+        experiment.mr.close_memmap(mmap)
+        del mmap
+    return {name: res.oof_auroc for name, res in rules.items()}
+
+
+def test_stack_oof_auroc_is_unbiased_under_random_labels(
+    tmp_path: Path,
+) -> None:
+    # Labels carry no signal, so every rule's oof_auroc must center at 0.5.
+    # Over 24 seeds the standard error of each mean is about 0.015; the old
+    # 2nd-level CV (stackers trained on scores of Stage-1 models that saw
+    # the held-out fold) gives about 0.62 (stack_lr) and 0.59 (stack_mlp).
+    runs = [_random_label_stack_oof(seed, tmp_path) for seed in range(24)]
+    for rule in ("stack_lr", "stack_mlp"):
+        mean = float(np.mean([r[rule] for r in runs]))
+        assert abs(mean - 0.5) < 0.05, (rule, mean)
