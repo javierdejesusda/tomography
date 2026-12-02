@@ -13,6 +13,7 @@ from typing import cast
 
 import numpy as np
 import pytest
+import torch
 
 from tomography import cli
 from tomography.datasets.records import Example
@@ -1912,26 +1913,35 @@ def test_pick_alpha_breaks_pair_accuracy_ties_by_select_auroc() -> None:
 def test_phase_peaks_reset_gpu_stats_and_keep_the_max_per_phase(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    resets: list[int] = []
+    cuda = torch.device("cuda", 0)
+    resets: list[torch.device | None] = []
+    queried: list[torch.device | None] = []
     allocated = iter([300, 100, 50])
+
+    def max_allocated(device: torch.device | None = None) -> int:
+        queried.append(device)
+        return next(allocated)
+
     monkeypatch.setattr(experiment.torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(experiment.torch.cuda, "is_initialized", lambda: True)
     monkeypatch.setattr(
         experiment.torch.cuda,
         "reset_peak_memory_stats",
-        lambda: resets.append(1),
+        lambda device=None: resets.append(device),
     )
     monkeypatch.setattr(
-        experiment.torch.cuda, "max_memory_allocated", lambda: next(allocated)
+        experiment.torch.cuda, "max_memory_allocated", max_allocated
     )
     monkeypatch.setattr(experiment, "_max_rss_bytes", lambda: 7)
     peaks = experiment._PhasePeaks()
-    peaks.start()
-    peaks.stop("extract")
-    peaks.start()
-    peaks.stop("extract")
-    peaks.start()
-    peaks.stop("fit")
-    assert len(resets) == 3
+    peaks.start(cuda)
+    peaks.stop("extract", cuda)
+    peaks.start(cuda)
+    peaks.stop("extract", cuda)
+    peaks.start(cuda)
+    peaks.stop("fit", cuda)
+    assert resets == [cuda, cuda, cuda]
+    assert queried == [cuda, cuda, cuda]
     assert peaks.as_dict() == {
         "extract": {"gpu_max_allocated_bytes": 300, "host_max_rss_bytes": 7},
         "gate": {"gpu_max_allocated_bytes": None, "host_max_rss_bytes": None},
@@ -1943,10 +1953,40 @@ def test_phase_peaks_record_no_gpu_memory_on_cpu(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(experiment.torch.cuda, "is_available", lambda: False)
+    cpu = torch.device("cpu")
+    peaks = experiment._PhasePeaks()
+    peaks.start(cpu)
+    peaks.stop("gate", cpu)
+    assert peaks.as_dict()["gate"]["gpu_max_allocated_bytes"] is None
+
+
+def test_phase_peaks_skip_gpu_memory_for_a_cpu_phase_on_a_cuda_host(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    resets: list[torch.device | None] = []
+    initialized = [False]
+    monkeypatch.setattr(experiment.torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(
+        experiment.torch.cuda, "is_initialized", lambda: initialized[0]
+    )
+    monkeypatch.setattr(
+        experiment.torch.cuda,
+        "reset_peak_memory_stats",
+        lambda device=None: resets.append(device),
+    )
+    monkeypatch.setattr(
+        experiment.torch.cuda, "max_memory_allocated", lambda device=None: 123
+    )
+    cpu = torch.device("cpu")
     peaks = experiment._PhasePeaks()
     peaks.start()
-    peaks.stop("gate")
-    assert peaks.as_dict()["gate"]["gpu_max_allocated_bytes"] is None
+    peaks.stop("extract", cpu)
+    initialized[0] = True
+    peaks.start(cpu)
+    peaks.stop("fit", cpu)
+    assert resets == []
+    assert peaks.as_dict()["extract"]["gpu_max_allocated_bytes"] is None
+    assert peaks.as_dict()["fit"]["gpu_max_allocated_bytes"] is None
 
 
 def _random_label_stack_oof(seed: int, tmp_path: Path) -> dict[str, float]:
