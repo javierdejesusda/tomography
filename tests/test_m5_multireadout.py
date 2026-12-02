@@ -1077,7 +1077,7 @@ def _gated_run(
         shuffled_bundles=(),
         alphas=(10.0,),
         stack_mlp_alphas=(10.0,),
-        n_folds=2,
+        n_folds=3,
         top_k=2,
         n_boot=20,
     )
@@ -1464,7 +1464,7 @@ def _gate_end_to_end(
         stack_mlp_hidden=8,
         stack_mlp_repeats=1,
         stack_mlp_epochs=4,
-        n_folds=2,
+        n_folds=3,
         top_k=2,
         n_boot=20,
     )
@@ -1655,6 +1655,9 @@ def test_validate_config_rejects_bad_order_and_vram_budget() -> None:
                 stack_mlp_alphas=(0.1, 10.0),
             )
         )
+    # Nested cross-fitting trains each stacker fold on a third fold.
+    with pytest.raises(ValueError, match="n_folds >= 3"):
+        experiment._validate_config(experiment.Config(model="tiny", n_folds=2))
     # VRAM guard: chunk=7 fits on 8 GiB, chunk=28 exceeds budget.
     budget_8gib = 8 * 1024**3
     experiment._check_vram_budget(
@@ -1750,7 +1753,7 @@ def test_run_extracts_one_task_cache_at_a_time(
         stack_mlp_hidden=8,
         stack_mlp_repeats=1,
         stack_mlp_epochs=2,
-        n_folds=2,
+        n_folds=3,
         top_k=2,
         n_boot=20,
     )
@@ -1792,19 +1795,14 @@ def test_stage1_shared_scorers_standardize_once_per_chunk_and_fold(
             gated_bottleneck=4,
             mlp_repeats=1,
             mlp_epochs=4,
-            n_folds=2,
+            n_folds=3,
         )
-        tr_idx = np.arange(0, 20, dtype=np.int64)
-        tr_y = np.array([1, 0] * 10, dtype=np.int64)
+        tr_idx = np.arange(0, 21, dtype=np.int64)
+        tr_y = np.array([1, 0] * 10 + [1], dtype=np.int64)
+        parts = np.array_split(tr_idx, 3)
         folds = [
-            (
-                np.arange(0, 10, dtype=np.int64),
-                np.arange(10, 20, dtype=np.int64),
-            ),
-            (
-                np.arange(10, 20, dtype=np.int64),
-                np.arange(0, 10, dtype=np.int64),
-            ),
+            (np.setdiff1d(tr_idx, held), held.astype(np.int64))
+            for held in parts
         ]
         sel_sl = slice(20, 30)
         sel_y = np.array([1, 0] * 5, dtype=np.int64)
@@ -1829,8 +1827,9 @@ def test_stage1_shared_scorers_standardize_once_per_chunk_and_fold(
             seeds=seeds,
         )
         assert set(out) == set(scorers)
-        # 1 chunk * (1 full + 2 folds) = 3 standardizations across 3 scorers.
-        assert calls == 3
+        # 1 chunk * (1 full + 3 folds + 3 fold pairs) = 7 standardizations
+        # shared by the 3 scorers.
+        assert calls == 7
     finally:
         del mmap
 
@@ -1875,7 +1874,7 @@ def test_run_closes_memmap_and_surfaces_original_error(
         shuffled_bundles=(),
         alphas=(10.0,),
         stack_mlp_alphas=(10.0,),
-        n_folds=2,
+        n_folds=3,
         top_k=2,
         n_boot=20,
     )
@@ -1948,3 +1947,92 @@ def test_phase_peaks_record_no_gpu_memory_on_cpu(
     peaks.start()
     peaks.stop("gate")
     assert peaks.as_dict()["gate"]["gpu_max_allocated_bytes"] is None
+
+
+def _random_label_stack_oof(seed: int, tmp_path: Path) -> dict[str, float]:
+    """Runs Stage 1 and Stage 2 on random features with random labels."""
+    rng = np.random.default_rng(seed)
+    n_pairs, n_select, n_layers, width, n_folds = 30, 40, 4, 64, 3
+    n_train = 2 * n_pairs
+    n_rows = n_train + 2 * n_select
+    mmap = np.memmap(
+        tmp_path / f"random_{seed}.mmap",
+        dtype=np.float32,
+        mode="w+",
+        shape=(n_layers, 6, n_rows, width),
+    )
+    try:
+        mmap[:] = rng.standard_normal(mmap.shape).astype(np.float32)
+        mmap.flush()
+        groups = np.arange(n_train, dtype=np.int64).reshape(-1, 2)
+        flip = rng.integers(0, 2, n_pairs)
+        tr_y = np.zeros(n_train, dtype=np.int64)
+        tr_y[groups[:, 0]] = flip
+        tr_y[groups[:, 1]] = 1 - flip
+        sel_pairs = np.arange(n_select, dtype=np.int64).reshape(-1, 2)
+        sel_y = np.array([1, 0] * (n_select // 2), dtype=np.int64)
+        folds = list(
+            experiment.ensembles.pair_folds(
+                groups, n_rows=n_train, n_folds=n_folds, seed=seed
+            )
+        )
+        cfg = experiment.Config(
+            model="tiny",
+            layer_chunk=n_layers,
+            fit_device="cpu",
+            alphas=(1.0,),
+            stack_mlp_alphas=(1.0,),
+            stack_mlp_hidden=8,
+            stack_mlp_repeats=1,
+            stack_mlp_epochs=100,
+            stack_mlp_lr=0.03,
+            n_folds=n_folds,
+            top_k=2,
+        )
+        layers = tuple(range(1, n_layers + 1))
+        s1 = experiment._stage1_fit_and_oof_multi(
+            cfg,
+            mmap,
+            layers,
+            ("last",),
+            ("logistic",),
+            np.arange(n_train, dtype=np.int64),
+            tr_y,
+            folds,
+            slice(n_train, n_train + n_select),
+            sel_y,
+            sel_pairs,
+            [slice(n_train + n_select, n_rows)],
+            seeds={"logistic": seed},
+        )["logistic"]
+        rules = experiment._stage2_rules(
+            cfg,
+            layers,
+            s1.train_scores,
+            s1.oof_scores,
+            s1.select_scores,
+            s1.report_scores,
+            tr_y,
+            folds,
+            sel_y,
+            sel_pairs,
+            nested_oof_scores=s1.nested_oof_scores,
+            seed=seed,
+        )
+    finally:
+        experiment.mr.close_memmap(mmap)
+        del mmap
+    return {name: res.oof_auroc for name, res in rules.items()}
+
+
+def test_stack_oof_auroc_is_unbiased_under_random_labels(
+    tmp_path: Path,
+) -> None:
+    # Labels carry no signal, so every rule's oof_auroc must center at 0.5.
+    # Over 24 seeds the standard error of each mean is about 0.015; the old
+    # 2nd-level CV (stackers trained on scores of Stage-1 models that saw
+    # the held-out fold) gives about 0.62 (stack_lr) and 0.59 (stack_mlp).
+    runs = [_random_label_stack_oof(seed, tmp_path) for seed in range(24)]
+    for rule in ("stack_lr", "stack_mlp"):
+        mean = float(np.mean([r[rule] for r in runs]))
+        assert abs(mean - 0.5) < 0.05, (rule, mean)

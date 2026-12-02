@@ -1472,6 +1472,7 @@ class _Stage1Out(NamedTuple):
     chosen_alphas: list[float]
     repeat_spread: float | None
     n_tied_alphas: int
+    nested_oof_scores: Scores
 
 
 def _fit_one_scorer_grid(
@@ -1600,8 +1601,14 @@ def _stage1_fit_and_oof_multi(
     """Fits all Stage-1 scorers + 5-fold OOF sharing chunk reads & scaling.
 
     Each layer chunk is gathered from the memmap and standardized once (on
-    `config.fit_device`) for the full draw and once per OOF fold, then reused
-    across `logistic`, `mlp`, and `gated_mlp`.
+    `config.fit_device`) for the full draw, once per OOF fold, and once per
+    pair of folds, then reused across `logistic`, `mlp`, and `gated_mlp`.
+
+    The pair-of-folds fits feed the nested 2nd-level CV of the stackers:
+    `nested_oof_scores[k]` holds, for every row outside fold `k`, the score
+    of the model fit without fold `k` and without the row's own fold, so a
+    stacker evaluated on fold `k` never trains on scores of a Stage-1 model
+    that saw fold `k`. Rows of fold `k` itself stay NaN there.
     """
     n_layers = len(layers)
     n_train = len(train_idx)
@@ -1626,6 +1633,12 @@ def _stage1_fit_and_oof_multi(
         ]
         for s in scorers
     }
+    n_folds = len(folds)
+    nested_fulls = {
+        s: np.full((n_folds, n_train, n_layers), np.nan, dtype=np.float64)
+        for s in scorers
+    }
+    fold_pairs = list(itertools.combinations(range(n_folds), 2))
     chosen_alphas: dict[str, list[float]] = {s: [] for s in scorers}
     n_tied: dict[str, int] = dict.fromkeys(scorers, 0)
     spreads: dict[str, list[float]] = {s: [] for s in scorers}
@@ -1733,6 +1746,37 @@ def _stage1_fit_and_oof_multi(
                 )
                 oof_fulls[scorer][held_rows, c_start:c_end] = held_logits.T
 
+        # Nested refits without two folds (a, b): the scores of fold a rows
+        # train the stacker held out on fold b, and vice versa.
+        for p_idx, (a, b) in enumerate(fold_pairs):
+            held_a, held_b = folds[a][1], folds[b][1]
+            p_fit = np.setdiff1d(folds[a][0], held_b)
+            p_eval = np.concatenate([held_a, held_b])
+            p_tr_std, [p_eval_std] = mr.standardize_blocks(
+                tr_raw[:, p_fit, :],
+                [tr_raw[:, p_eval, :]],
+                block_widths=block_widths,
+                device=config.fit_device,
+            )
+            for scorer in scorers:
+                p_logits = _fit_one_scorer_per_layer(
+                    config,
+                    scorer,
+                    n_readouts,
+                    p_tr_std,
+                    train_labels[p_fit],
+                    chunk_win_alphas[scorer],
+                    p_eval_std,
+                    n_repeats=config.mlp_repeats,
+                    seed=seeds[scorer]
+                    + c_start * 31
+                    + (n_folds + 1 + p_idx) * 997,
+                )
+                nested = nested_fulls[scorer]
+                n_a = len(held_a)
+                nested[b, held_a, c_start:c_end] = p_logits[:, :n_a].T
+                nested[a, held_b, c_start:c_end] = p_logits[:, n_a:].T
+
     return {
         s: _Stage1Out(
             train_scores=train_fulls[s],
@@ -1742,6 +1786,7 @@ def _stage1_fit_and_oof_multi(
             chosen_alphas=chosen_alphas[s],
             repeat_spread=float(max(spreads[s])) if spreads[s] else None,
             n_tied_alphas=n_tied[s],
+            nested_oof_scores=nested_fulls[s],
         )
         for s in scorers
     }
@@ -1771,9 +1816,16 @@ def _stage2_rules(
     select_labels: Indices,
     select_pairs: Indices,
     *,
+    nested_oof_scores: Scores,
     seed: int,
 ) -> dict[str, _DrawRuleResult]:
-    """Evaluates `best`, `top_k`, `stack_lr`, and `stack_mlp` on one draw."""
+    """Evaluates `best`, `top_k`, `stack_lr`, and `stack_mlp` on one draw.
+
+    The stackers' `oof_auroc` comes from a nested 2nd-level CV: on each
+    fold `k`, a stacker trains on `nested_oof_scores[k]` (scores of Stage-1
+    models that never saw fold `k`), standardized with its own statistics,
+    and scores the fold `k` OOF scores.
+    """
     sel_acc = _pair_accuracy_matrix(
         select_scores.T, select_labels, select_pairs
     )
@@ -1839,14 +1891,23 @@ def _stage2_rules(
     )
     lr_best = int(lr_pick[0])
     lr_alpha = float(config.alphas[lr_best])
-    # True 2nd-level 5-fold CV for stack_lr oof_auroc (never in-sample).
+    # Nested 2nd-level CV: fold-k stackers train on scores of Stage-1 models
+    # fit without fold k, standardized with training-fold statistics only.
+    stack_folds = [
+        mr.standardize_oof(
+            nested_oof_scores[k][fit_rows], oof_scores[held_rows], []
+        )[:2]
+        for k, (fit_rows, held_rows) in enumerate(folds)
+    ]
     lr_oof2 = np.empty(len(train_labels), dtype=np.float64)
-    for fit_rows, held_rows in folds:
+    for (fit_rows, held_rows), (f_tr, f_held) in zip(
+        folds, stack_folds, strict=True
+    ):
         _, [h_out] = mr.fit_batched_logistic(
-            oof_s[fit_rows][None].astype(np.float32),
+            f_tr[None].astype(np.float32),
             train_labels[fit_rows],
             (lr_alpha,),
-            eval_x=[oof_s[held_rows][None].astype(np.float32)],
+            eval_x=[f_held[None].astype(np.float32)],
             device="cpu",
         )
         lr_oof2[held_rows] = h_out[0, 0]
@@ -1882,14 +1943,16 @@ def _stage2_rules(
     )
     mlp_best = int(mlp_pick[0])
     mlp_alpha = float(config.stack_mlp_alphas[mlp_best])
-    # True 2nd-level 5-fold CV for stack_mlp oof_auroc.
+    # Nested 2nd-level CV for stack_mlp oof_auroc (same folds as stack_lr).
     mlp_oof2 = np.empty(len(train_labels), dtype=np.float64)
-    for f_i, (fit_rows, held_rows) in enumerate(folds):
+    for f_i, ((fit_rows, held_rows), (f_tr, f_held)) in enumerate(
+        zip(folds, stack_folds, strict=True)
+    ):
         _, [h_out] = mr.fit_batched_stack_mlp(
-            oof_s[fit_rows],
+            f_tr,
             train_labels[fit_rows],
             (mlp_alpha,),
-            eval_x=[oof_s[held_rows]],
+            eval_x=[f_held],
             hidden=config.stack_mlp_hidden,
             dropout=config.stack_mlp_dropout,
             n_repeats=config.stack_mlp_repeats,
@@ -2656,8 +2719,8 @@ def _validate_config(config: Config) -> None:
         raise ValueError("unknown bundle in config.bundles")
     if any(b not in config.bundles for b in config.shuffled_bundles):
         raise ValueError("shuffled_bundles must be a subset of bundles")
-    if config.layer_chunk < 1 or config.n_folds < 2 or config.top_k < 1:
-        raise ValueError("layer_chunk >= 1, n_folds >= 2, top_k >= 1 required")
+    if config.layer_chunk < 1 or config.n_folds < 3 or config.top_k < 1:
+        raise ValueError("layer_chunk >= 1, n_folds >= 3, top_k >= 1 required")
     if config.pilot_draws is not None and config.pilot_draws < 1:
         raise ValueError("pilot_draws must be >= 1")
 
@@ -3038,6 +3101,7 @@ def run(config: Config, run_dir: RunDir) -> None:
                                         folds,
                                         sel_y,
                                         plan.select_items.groups,
+                                        nested_oof_scores=s1.nested_oof_scores,
                                         seed=scorer_seeds[scorer],
                                     )
                                     for r_name, res in rule_out.items():
