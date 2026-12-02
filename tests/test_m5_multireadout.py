@@ -362,12 +362,9 @@ def test_m2_gate_rejects_empty_report_counts(
         experiment.gate_tolerances(counts)
 
 
-@pytest.mark.parametrize("min_called", [0, None])
-def test_m2_gate_keeps_precision_strict_without_called_items(
-    min_called: int | None,
-) -> None:
+def test_m2_gate_keeps_precision_strict_without_called_items() -> None:
     rows = _gate_rows()
-    counts = _counts(rows, min_called=min_called)
+    counts = _counts(rows, min_called=None)
     report = experiment.check_m2_equality(rows, rows, counts=counts)
     assert report["columns"]["precision"]["tolerance"] == 1e-6
     current = _shifted(rows, {"precision": 1e-3})
@@ -573,7 +570,6 @@ def test_gate_tolerances_count_threshold_moves_of_select_copies() -> None:
     [
         ((2,) * 10, 1.0),
         ((), 1e-6),
-        ((0,) + (200,) * 9, 1e-6),
     ],
 )
 def test_gate_tolerances_cap_precision_and_stay_strict_without_calls(
@@ -581,6 +577,46 @@ def test_gate_tolerances_cap_precision_and_stay_strict_without_calls(
 ) -> None:
     counts = _no_repeats(256)._replace(called=called, max_copies=3)
     assert experiment.gate_tolerances(counts)["precision"] == expected
+
+
+# Real Colab A100 vs RTX 4070 gate row of the pilot at git 446632fa:
+# ('truth_polarity', 'paraphrase_2', 'last', 'top_k'), one seed calls nothing.
+_A100_CALLED = (438, 512, 499, 1, 0, 1, 512, 75, 54, 511)
+_A100_PRECISION_DELTA = 0.0001008327847611401
+
+
+def _a100_counts() -> experiment.GateCounts:
+    return _no_repeats(256)._replace(
+        called=_A100_CALLED, threshold_moves=(0,) * 10
+    )
+
+
+def _a100_precision_bound() -> float:
+    per_seed = [1.0 if c == 0 else 1 / c for c in _A100_CALLED]
+    return sum(per_seed) / len(per_seed)
+
+
+def test_gate_tolerances_bound_a_zero_call_seed_at_one() -> None:
+    precision = experiment.gate_tolerances(_a100_counts())["precision"]
+    assert precision == pytest.approx(_a100_precision_bound())
+    assert precision == pytest.approx(0.3042002162053142)
+
+
+def test_m2_gate_passes_the_colab_a100_zero_call_precision_delta() -> None:
+    rows = _gate_rows()
+    counts = {key: _a100_counts() for key in _counts(rows)}
+    bound = _a100_precision_bound()
+    report = experiment.check_m2_equality(
+        _shifted(rows, {"precision": _A100_PRECISION_DELTA}),
+        rows,
+        counts=counts,
+    )
+    assert report["passed"] is True
+    assert report["columns"]["precision"]["tolerance"] == pytest.approx(bound)
+    with pytest.raises(ValueError, match=r"precision: .* \(tolerance "):
+        experiment.check_m2_equality(
+            _shifted(rows, {"precision": bound + 1e-6}), rows, counts=counts
+        )
 
 
 def test_gate_tolerances_bound_precision_seed_by_seed() -> None:
@@ -1537,9 +1573,7 @@ def test_m2_gate_records_deltas_before_failing_end_to_end(
     for row in report["rows"]:
         called = row["counts"]["called"]
         assert len(called) == cfg.n_gate_seeds
-        expected = (
-            sum(1 / c for c in called) / len(called) if min(called) else 1e-6
-        )
+        expected = sum(1 / c if c else 1.0 for c in called) / len(called)
         assert row["columns"]["precision"]["tolerance"] == pytest.approx(
             max(1e-6, expected)
         )

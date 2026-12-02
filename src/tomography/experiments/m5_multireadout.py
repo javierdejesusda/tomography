@@ -484,7 +484,7 @@ def _precision_change(called: int, crossing: int) -> float:
     the sum over j < k of 1 / (C_s - j), and never more than 1.
 
     Args:
-        called: Items the seed calls positive, at least 1.
+        called: Items the seed calls positive (0 gives 1.0).
         crossing: Items that may cross the threshold, at least 1.
 
     Returns:
@@ -537,9 +537,9 @@ def gate_tolerances(counts: GateCounts | None) -> dict[str, float]:
     - `tpr_at_fpr`: c_pos / P; its threshold is an order statistic of the
       select negatives, which copy order cannot change beyond the noise.
     - `precision`: `_precision_change` of the seed's calls C_s and its
-      k_s = T_s + c crossings. It stays at `GATE_ABS_TOL` without per-seed
-      calls, or when a seed calls nothing (C_s = 0, where one crossing can
-      move precision from 0 to 1).
+      k_s = T_s + c crossings. A seed that calls nothing (C_s = 0) gets 1,
+      since one crossing can move its precision from 0 to 1. It stays at
+      `GATE_ABS_TOL` without per-seed calls.
 
     The balanced threshold of the select scores moves only by the noise
     itself unless the select set repeats a prompt with both labels: the
@@ -554,9 +554,10 @@ def gate_tolerances(counts: GateCounts | None) -> dict[str, float]:
     seed mean changes by at most the mean change); the interval columns
     have seed-independent bounds. Without repeats every count is at its
     default and the bounds are the one-flip bounds 1 / G, 1 / (P * N),
-    1 / n, 1 / P, 2 / (P + 1) and the mean of 1 / C_s. Every tolerance is
-    at least `GATE_ABS_TOL`. Without counts (the device that made the M2
-    reference) every float column is held to `GATE_ABS_TOL`.
+    1 / n, 1 / P, 2 / (P + 1) and the mean of 1 / C_s (1 for a seed with
+    C_s = 0). Every tolerance is at least `GATE_ABS_TOL`. Without counts
+    (the device that made the M2 reference) every float column is held to
+    `GATE_ABS_TOL`.
 
     Args:
         counts: Report counts of the condition, or None for the strict
@@ -586,7 +587,7 @@ def gate_tolerances(counts: GateCounts | None) -> dict[str, float]:
     c_pos, c_all = counts.max_positive_copies, counts.max_copies
     crossing = math.fsum(moves) / len(moves) + c_all
     precision = 0.0
-    if called and min(called) > 0:
+    if called:
         changes = [
             _precision_change(c, t + c_all)
             for c, t in zip(called, moves, strict=True)
