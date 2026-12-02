@@ -1,0 +1,94 @@
+{
+  "experiment": "m5",
+  "model": "qwen3-0.6b-base",
+  "seed": 0,
+  "tasks": [
+    "sentiment",
+    "truth_polarity",
+    "utility"
+  ],
+  "sizes": [
+    64,
+    512,
+    2048
+  ],
+  "draws_by_size": [
+    5,
+    5,
+    3
+  ],
+  "n_eval_pairs": 256,
+  "n_gate_seeds": 10,
+  "m2_root": "results/m2",
+  "m2_token_layers": [
+    4,
+    8,
+    12,
+    16,
+    20,
+    24,
+    28
+  ],
+  "layers": null,
+  "layer_chunk": 28,
+  "bos": null,
+  "batch_size": 8,
+  "fit_device": "auto",
+  "decoys": [
+    "random",
+    "against"
+  ],
+  "shifts": [
+    "paraphrase"
+  ],
+  "bundles": [
+    "last",
+    "penult",
+    "stim_last",
+    "mean",
+    "max",
+    "min",
+    "base3",
+    "plus_penult",
+    "plus_min",
+    "plus_stim",
+    "all5",
+    "all6"
+  ],
+  "shuffled_bundles": [
+    "last",
+    "base3",
+    "all6"
+  ],
+  "shuffled_max_draws": 3,
+  "alphas": [
+    1000.0,
+    100.0,
+    10.0,
+    1.0,
+    0.1
+  ],
+  "stack_mlp_alphas": [
+    100.0,
+    10.0,
+    1.0,
+    0.1,
+    0.01
+  ],
+  "mlp_hidden": 64,
+  "gated_bottleneck": 16,
+  "mlp_dropout": 0.3,
+  "mlp_repeats": 3,
+  "mlp_epochs": 60,
+  "mlp_lr": 0.001,
+  "stack_mlp_hidden": 32,
+  "stack_mlp_dropout": 0.2,
+  "stack_mlp_repeats": 5,
+  "stack_mlp_epochs": 100,
+  "stack_mlp_lr": 0.003,
+  "n_folds": 5,
+  "top_k": 5,
+  "n_boot": 2000,
+  "pilot_draws": 1,
+  "pilot_repeat_check": true
+}

@@ -1,0 +1,23 @@
+{
+  "experiment": "m5",
+  "config_hash": "761d4bf3863f",
+  "seed": 0,
+  "git_sha": "de781c6847bdc4d77b5880de7b246f0548c0f4e9",
+  "git_dirty": false,
+  "device": "cuda:0 (NVIDIA RTX PRO 6000 Blackwell Server Edition)",
+  "platform": "Linux-6.6.159+-x86_64-with-glibc2.39",
+  "versions": {
+    "python": "3.12.3",
+    "tomography": "0.1.0",
+    "torch": "2.14.1+cu130",
+    "transformers": "5.19.0",
+    "numpy": "2.5.4",
+    "scikit-learn": "1.9.1",
+    "datasets": "5.1.0",
+    "peft": "0.21.2",
+    "matplotlib": "3.11.2",
+    "plotly": "7.1.0"
+  },
+  "started_at": "2026-12-01T23:34:57+00:00",
+  "finished_at": "2026-12-02T02:09:29+00:00"
+}
