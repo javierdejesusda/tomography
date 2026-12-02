@@ -158,8 +158,11 @@ class Config(ExperimentConfig):
         bundles: Readout bundles evaluated (single + multi-readout).
         shuffled_bundles: Subset of bundles run under shuffled-label control.
         shuffled_max_draws: Cap on draws per size for shuffled controls.
-        alphas: Stage-1 L2 regularization grid (`alpha = 1/C`), strongest first.
-        stack_mlp_alphas: Stage-2 `stack_mlp` L2 regularization grid.
+        alphas: Stage-1 (and `stack_lr`) L2 regularization grid
+            (`alpha = 1/C`), strongest first. Ties in select pair accuracy
+            break by select AUROC, then by grid order.
+        stack_mlp_alphas: Stage-2 `stack_mlp` L2 regularization grid, with
+            the same tie rule.
         mlp_hidden: Hidden width for Stage-1 `mlp`.
         gated_bottleneck: Per-readout bottleneck width for `gated_mlp`.
         mlp_dropout: Dropout probability for Stage-1 `mlp` and `gated_mlp`.
@@ -197,8 +200,16 @@ class Config(ExperimentConfig):
     bundles: tuple[str, ...] = (*mr.SINGLE_BUNDLES, *mr.MULTI_BUNDLES)
     shuffled_bundles: tuple[str, ...] = ("last", "base3", "all6")
     shuffled_max_draws: int = 3
-    alphas: tuple[float, ...] = (1000.0, 100.0, 10.0, 1.0, 0.1)
-    stack_mlp_alphas: tuple[float, ...] = (100.0, 10.0, 1.0, 0.1, 0.01)
+    alphas: tuple[float, ...] = (
+        100000.0,
+        10000.0,
+        1000.0,
+        100.0,
+        10.0,
+        1.0,
+        0.1,
+    )
+    stack_mlp_alphas: tuple[float, ...] = (1000.0, 100.0, 10.0, 1.0, 0.1, 0.01)
     mlp_hidden: int = 64
     gated_bottleneck: int = 16
     mlp_dropout: float = 0.3
@@ -1424,6 +1435,34 @@ def _pair_accuracy_matrix(
     return group_accuracy(scores, pairs, labels)
 
 
+def _pick_alpha(
+    grid: Scores, labels: Indices, pairs: Indices
+) -> tuple[NDArray[np.int64], int]:
+    """Picks one alpha per row of a `(K, A, n_select)` select score grid.
+
+    The winner has the highest select pair accuracy; ties break by the
+    higher select AUROC, then by grid order (index 0 is the strongest
+    penalty).
+
+    Args:
+        grid: Select scores of shape `(K, A, n_select)`.
+        labels: Binary select labels of shape `(n_select,)`.
+        pairs: Select pair indices of shape `(n_pairs, 2)`.
+
+    Returns:
+        Tuple `(best, n_tied)`: the winning alpha index per row, and the
+        number of rows where two or more alphas share the best pair accuracy.
+    """
+    n_rows, n_alphas, n_items = grid.shape
+    acc = _pair_accuracy_matrix(grid, labels, pairs)
+    auc = auroc(grid.reshape(n_rows * n_alphas, n_items), labels).reshape(
+        n_rows, n_alphas
+    )
+    top = acc == acc.max(axis=1, keepdims=True)
+    best = np.argmax(np.where(top, auc, -np.inf), axis=1)
+    return best.astype(np.int64), int((top.sum(axis=1) > 1).sum())
+
+
 class _Stage1Out(NamedTuple):
     train_scores: Scores
     oof_scores: Scores
@@ -1431,6 +1470,7 @@ class _Stage1Out(NamedTuple):
     report_scores: list[Scores]
     chosen_alphas: list[float]
     repeat_spread: float | None
+    n_tied_alphas: int
 
 
 def _fit_one_scorer_grid(
@@ -1586,6 +1626,7 @@ def _stage1_fit_and_oof_multi(
         for s in scorers
     }
     chosen_alphas: dict[str, list[float]] = {s: [] for s in scorers}
+    n_tied: dict[str, int] = dict.fromkeys(scorers, 0)
     spreads: dict[str, list[float]] = {s: [] for s in scorers}
 
     for c_start in range(0, n_layers, config.layer_chunk):
@@ -1624,8 +1665,10 @@ def _stage1_fit_and_oof_multi(
             sel_acc = _pair_accuracy_matrix(
                 sel_grid, select_labels, select_pairs
             )
-            # Ties keep index 0 = strongest penalty (alphas are descending).
-            best_a_idx = np.argmax(sel_acc, axis=1)
+            best_a_idx, chunk_tied = _pick_alpha(
+                sel_grid, select_labels, select_pairs
+            )
+            n_tied[scorer] += chunk_tied
             win_alphas = np.array(
                 [config.alphas[int(i)] for i in best_a_idx], dtype=np.float64
             )
@@ -1697,6 +1740,7 @@ def _stage1_fit_and_oof_multi(
             report_scores=reports_fulls[s],
             chosen_alphas=chosen_alphas[s],
             repeat_spread=float(max(spreads[s])) if spreads[s] else None,
+            n_tied_alphas=n_tied[s],
         )
         for s in scorers
     }
@@ -1711,6 +1755,7 @@ class _DrawRuleResult(NamedTuple):
     select_pair_acc: float
     report_scores: list[Scores]
     chosen_alpha: float | None
+    alpha_tied: bool = False
 
 
 def _stage2_rules(
@@ -1788,7 +1833,10 @@ def _stage2_rules(
     )
     lr_sel_grid = lr_evals[0][0]  # (A, n_select)
     lr_acc = _pair_accuracy_matrix(lr_sel_grid, select_labels, select_pairs)
-    lr_best = int(np.argmax(lr_acc))
+    lr_pick, lr_tied = _pick_alpha(
+        lr_sel_grid[None], select_labels, select_pairs
+    )
+    lr_best = int(lr_pick[0])
     lr_alpha = float(config.alphas[lr_best])
     # True 2nd-level 5-fold CV for stack_lr oof_auroc (never in-sample).
     lr_oof2 = np.empty(len(train_labels), dtype=np.float64)
@@ -1809,6 +1857,7 @@ def _stage2_rules(
         select_pair_acc=float(lr_acc[lr_best]),
         report_scores=[ev[0, lr_best].copy() for ev in lr_evals[1:]],
         chosen_alpha=lr_alpha,
+        alpha_tied=lr_tied > 0,
     )
 
     # 4. stack_mlp (all alphas x repeats batched in one tensor).
@@ -1827,7 +1876,10 @@ def _stage2_rules(
     )
     mlp_sel_grid = mlp_evals[0]  # (A, n_select)
     mlp_acc = _pair_accuracy_matrix(mlp_sel_grid, select_labels, select_pairs)
-    mlp_best = int(np.argmax(mlp_acc))
+    mlp_pick, mlp_tied = _pick_alpha(
+        mlp_sel_grid[None], select_labels, select_pairs
+    )
+    mlp_best = int(mlp_pick[0])
     mlp_alpha = float(config.stack_mlp_alphas[mlp_best])
     # True 2nd-level 5-fold CV for stack_mlp oof_auroc.
     mlp_oof2 = np.empty(len(train_labels), dtype=np.float64)
@@ -1854,6 +1906,7 @@ def _stage2_rules(
         select_pair_acc=float(mlp_acc[mlp_best]),
         report_scores=[ev[mlp_best].copy() for ev in mlp_evals[1:]],
         chosen_alpha=mlp_alpha,
+        alpha_tied=mlp_tied > 0,
     )
     return results
 
@@ -2627,6 +2680,15 @@ def _check_vram_budget(
         )
 
 
+def _count_ties(
+    ties: dict[str, dict[str, int]], name: str, choices: int, tied: int
+) -> None:
+    """Adds alpha choices and pair-accuracy ties to the summary counts."""
+    entry = ties.setdefault(name, {"choices": 0, "tied": 0})
+    entry["choices"] += choices
+    entry["tied"] += tied
+
+
 def run(config: Config, run_dir: RunDir) -> None:
     """Runs the M5 two-phase experiment and writes tables, comparisons, summary.
 
@@ -2662,6 +2724,7 @@ def run(config: Config, run_dir: RunDir) -> None:
     table_rows: list[list[Any]] = []
     comparison_rows: list[list[Any]] = []
     alpha_hist: dict[str, dict[str, int]] = {}
+    alpha_ties: dict[str, dict[str, int]] = {}
     repeat_spreads: list[dict[str, Any]] = []
     task_sizes_meta: dict[str, list[int]] = {}
     eval_pairs_meta: dict[str, dict[str, int]] = {}
@@ -2870,6 +2933,12 @@ def run(config: Config, run_dir: RunDir) -> None:
                                         for a in s1.chosen_alphas:
                                             k_a = str(a)
                                             hist[k_a] = hist.get(k_a, 0) + 1
+                                        _count_ties(
+                                            alpha_ties,
+                                            scorer,
+                                            len(s1.chosen_alphas),
+                                            s1.n_tied_alphas,
+                                        )
                                         if s1.repeat_spread is not None:
                                             repeat_spreads.append(
                                                 {
@@ -2911,6 +2980,12 @@ def run(config: Config, run_dir: RunDir) -> None:
                                             )
                                             ka = str(alpha_c)
                                             sh[ka] = sh.get(ka, 0) + 1
+                                            _count_ties(
+                                                alpha_ties,
+                                                r_name,
+                                                1,
+                                                int(res.alpha_tied),
+                                            )
 
                             for scorer in scorers_here:
                                 for r_name, d_list in by_scorer_rule[
@@ -2970,6 +3045,7 @@ def run(config: Config, run_dir: RunDir) -> None:
             "m2_equality_passed": m2_ref is not None,
             "global_max_pooling_note": GLOBAL_MAX_POOLING_NOTE,
             "alpha_histograms": alpha_hist,
+            "alpha_ties": alpha_ties,
             "repeat_spreads": repeat_spreads,
             "timings": timings,
             "n_table_rows": len(table_rows),

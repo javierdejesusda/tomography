@@ -1278,6 +1278,10 @@ def test_m5_end_to_end_run_and_plot_on_tiny_qwen3(
     summary = cast(dict[str, Any], run_dir.read_json("summary"))
     assert summary["tasks"] == ["sentiment", "utility"]
     assert "alpha_histograms" in summary
+    ties = summary["alpha_ties"]
+    for name, hist in summary["alpha_histograms"].items():
+        assert ties[name]["choices"] == sum(hist.values())
+        assert 0 <= ties[name]["tied"] <= ties[name]["choices"]
     assert "GlobalMaxPooling1D" in summary["global_max_pooling_note"]
 
     # Scratch memmaps must not remain inside run_dir.
@@ -1845,3 +1849,29 @@ def test_run_closes_memmap_and_surfaces_original_error(
     run_dir = RunDir.create(cfg, out_root=tmp_path / "runs")
     with pytest.raises(RuntimeError, match="injected stage1 boom"):
         experiment.run(cfg, run_dir)
+
+
+def test_config_defaults_use_the_wider_alpha_grids() -> None:
+    cfg = experiment.Config(model="tiny")
+    assert cfg.alphas == (100000.0, 10000.0, 1000.0, 100.0, 10.0, 1.0, 0.1)
+    assert cfg.stack_mlp_alphas == (1000.0, 100.0, 10.0, 1.0, 0.1, 0.01)
+
+
+def test_pick_alpha_breaks_pair_accuracy_ties_by_select_auroc() -> None:
+    labels = np.array([1, 0, 1, 0], dtype=np.int64)
+    pairs = np.array([[0, 1], [2, 3]], dtype=np.int64)
+    grid = np.array(
+        [
+            # Layer 0: alphas 0 and 1 tie on pair accuracy (1.0); alpha 1
+            # has the higher AUROC (1.0 vs 0.75).
+            [[1.0, 0.5, 0.1, 0.0], [1.0, 0.0, 0.3, 0.2], [0.0, 1.0, 0.0, 1.0]],
+            # Layer 1: all alphas tie on both metrics, so grid order wins.
+            [[1.0, 0.0, 1.0, 0.0], [1.0, 0.0, 1.0, 0.0], [1.0, 0.0, 1.0, 0.0]],
+            # Layer 2: only alpha 2 reaches the best pair accuracy.
+            [[0.0, 1.0, 0.0, 1.0], [0.0, 1.0, 0.0, 1.0], [1.0, 0.0, 1.0, 0.0]],
+        ],
+        dtype=np.float64,
+    )
+    best, n_tied = experiment._pick_alpha(grid, labels, pairs)
+    assert best.tolist() == [1, 0, 2]
+    assert n_tied == 2
