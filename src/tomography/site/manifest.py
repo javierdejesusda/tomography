@@ -21,6 +21,7 @@ I1_LATEST_STAGE = "mechanism"
 M3_DEFAULT_CELL_SETS = "prompt"
 M3_DEFAULT_LOGISTIC_C = "0.01,0.1,1,10"
 M3_DEFAULT_CELL_HEAD = "linear"
+M5_DEFAULT_ALPHAS = "100000,10000,1000,100,10,1,0.1"
 MODEL_FREE = "none"
 
 
@@ -84,7 +85,7 @@ def _only_task(runs: list[RunInfo], task: str) -> list[RunInfo]:
 
 
 def _grid(values: str) -> list[float]:
-    """Parses a comma separated C grid, such as "0.01,0.1,1,10"."""
+    """Parses a comma separated grid of numbers, such as "0.01,0.1,1,10"."""
     return [float(v) for v in values.split(",")]
 
 
@@ -185,7 +186,10 @@ class Manifest:
         never stands in for the default one, and of the selected `cell_head`
         (`linear` unless another is selected; a run with no such field is
         linear). It keeps the runs of the selected `poolings` or, with none
-        selected, skips the runs whose poolings include `flat`.
+        selected, skips the runs whose poolings include `flat`. The `m5` rule
+        skips the pilot runs (`pilot_draws` set) and keeps the runs of the
+        selected `alphas` grid (the 7-point default grid unless another is
+        selected), so an earlier run of another grid never stands in for it.
 
         Args:
             exp: Experiment id.
@@ -195,7 +199,8 @@ class Manifest:
                 `r8`, and `cell_sets` (comma separated, in config order),
                 `logistic_c` (comma separated numbers, in config order),
                 `cell_head`, `poolings` (comma separated, in config order)
-                and `task` for `m3`.
+                and `task` for `m3`, and `alphas` (comma separated
+                numbers, in config order) for `m5`.
 
         Returns:
             The run directory, or None when the cell has no matching run.
@@ -245,6 +250,14 @@ class Manifest:
                 runs = _only_task(runs, select["task"])
             else:
                 runs = _most_tasks(runs)
+        elif exp == "m5":
+            alphas = _grid(select.get("alphas", M5_DEFAULT_ALPHAS))
+            runs = [
+                r
+                for r in runs
+                if r.config.get("pilot_draws") is None
+                and [float(a) for a in r.config.get("alphas", [])] == alphas
+            ]
         elif exp in LATEST:
             runs = _latest(runs)
         if not runs:

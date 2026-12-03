@@ -14,11 +14,16 @@ RUN_READ = re.compile(EXPERIMENT_ID.pattern + " run read")
 # the experiments (or the I1 mechanism stage) that take their latest run stay
 # committed, but the selection of their row (the default one, or the one
 # `SELECTIONS` names for the row without " earlier run") does not pick them.
+# So do the M5 pilots and the earlier M5 run of the old alpha grid, which the
+# default M5 selection skips.
 UNSELECTED = frozenset(
     {
         "P1",
         "P1 (sentiment)",
         "M2 shuffled-only run",
+        "M5 pilot",
+        "M5 earlier pilot",
+        "M5 earlier run",
         *(
             f"{exp} earlier run"
             for exp in ("C2", "C4", "C5", "M1", "P7", "I1 mechanism")

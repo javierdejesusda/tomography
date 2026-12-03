@@ -298,6 +298,26 @@ def test_m3_skips_flat_runs_unless_poolings_are_selected(
     assert found.run("m3", model, poolings="cellmax") is None
 
 
+M5_GRID = [100000.0, 10000.0, 1000.0, 100.0, 10.0, 1.0, 0.1]
+M5_OLD_GRID = [1000.0, 100.0, 10.0, 1.0, 0.1]
+
+
+def test_m5_skips_pilots_and_is_selected_by_the_alpha_grid(
+    tmp_path: Path,
+) -> None:
+    model = "qwen3-0.6b-base"
+    _run(tmp_path, "m5", model, "p1", alphas=M5_OLD_GRID, pilot_draws=1)
+    old = _run(
+        tmp_path, "m5", model, "f1", alphas=M5_OLD_GRID, pilot_draws=None
+    )
+    _run(tmp_path, "m5", model, "p2", alphas=M5_GRID, pilot_draws=1)
+    full = _run(tmp_path, "m5", model, "f2", alphas=M5_GRID, pilot_draws=None)
+    found = manifest_module.Manifest(tmp_path)
+    assert found.run("m5", model) == full
+    assert found.run("m5", model, alphas="1000,100,10,1,0.1") == old
+    assert found.run("m5", model, alphas="10,1") is None
+
+
 def test_rerun_experiments_take_the_latest_started_run(tmp_path: Path) -> None:
     _run(
         tmp_path, "m1", "qwen3-1.7b", "old", started="2026-10-17T10:00:00+00:00"
