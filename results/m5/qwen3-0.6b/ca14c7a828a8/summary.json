@@ -1,0 +1,315 @@
+{
+  "_meta": {
+    "experiment": "m5",
+    "config_hash": "ca14c7a828a8",
+    "seed": 0,
+    "git_sha": "81e2942ea0140303c08df78f9abeaedf9a1705c3",
+    "git_dirty": false,
+    "device": "cuda:0 (NVIDIA RTX PRO 6000 Blackwell Server Edition)",
+    "platform": "Linux-6.6.159+-x86_64-with-glibc2.39",
+    "versions": {
+      "python": "3.12.3",
+      "tomography": "0.1.0",
+      "torch": "2.14.1+cu130",
+      "transformers": "5.19.0",
+      "numpy": "2.5.4",
+      "scikit-learn": "1.9.1",
+      "datasets": "5.1.0",
+      "peft": "0.21.2",
+      "matplotlib": "3.11.2",
+      "plotly": "7.1.0"
+    },
+    "started_at": "2026-12-02T22:06:37+00:00",
+    "finished_at": null,
+    "config": {
+      "experiment": "m5",
+      "model": "qwen3-0.6b",
+      "seed": 0,
+      "tasks": [
+        "sentiment",
+        "truth_polarity",
+        "utility"
+      ],
+      "sizes": [
+        64,
+        512,
+        2048
+      ],
+      "draws_by_size": [
+        5,
+        5,
+        3
+      ],
+      "n_eval_pairs": 256,
+      "n_gate_seeds": 10,
+      "m2_root": "results/m2",
+      "m2_token_layers": [
+        4,
+        8,
+        12,
+        16,
+        20,
+        24,
+        28
+      ],
+      "layers": null,
+      "layer_chunk": 28,
+      "bos": null,
+      "batch_size": 8,
+      "fit_device": "auto",
+      "decoys": [
+        "random",
+        "against"
+      ],
+      "shifts": [
+        "paraphrase"
+      ],
+      "bundles": [
+        "last",
+        "penult",
+        "stim_last",
+        "mean",
+        "max",
+        "min",
+        "base3",
+        "plus_penult",
+        "plus_min",
+        "plus_stim",
+        "all5",
+        "all6"
+      ],
+      "shuffled_bundles": [
+        "last",
+        "base3",
+        "all6"
+      ],
+      "shuffled_max_draws": 3,
+      "alphas": [
+        100000.0,
+        10000.0,
+        1000.0,
+        100.0,
+        10.0,
+        1.0,
+        0.1
+      ],
+      "stack_mlp_alphas": [
+        1000.0,
+        100.0,
+        10.0,
+        1.0,
+        0.1,
+        0.01
+      ],
+      "mlp_hidden": 64,
+      "gated_bottleneck": 16,
+      "mlp_dropout": 0.3,
+      "mlp_repeats": 3,
+      "mlp_epochs": 60,
+      "mlp_lr": 0.001,
+      "stack_mlp_hidden": 32,
+      "stack_mlp_dropout": 0.2,
+      "stack_mlp_repeats": 5,
+      "stack_mlp_epochs": 100,
+      "stack_mlp_lr": 0.003,
+      "n_folds": 5,
+      "top_k": 5,
+      "n_boot": 2000,
+      "pilot_draws": null,
+      "pilot_repeat_check": false
+    }
+  },
+  "data": {
+    "tasks": [
+      "sentiment",
+      "truth_polarity",
+      "utility"
+    ],
+    "sizes_by_task": {
+      "sentiment": [
+        64,
+        512,
+        2048
+      ],
+      "truth_polarity": [
+        64,
+        512,
+        1024
+      ],
+      "utility": [
+        64,
+        512,
+        2048
+      ]
+    },
+    "n_eval_pairs": {
+      "sentiment": {
+        "select": 214,
+        "report": 214
+      },
+      "truth_polarity": {
+        "select": 256,
+        "report": 256
+      },
+      "utility": {
+        "select": 256,
+        "report": 256
+      }
+    },
+    "bundles": {
+      "last": [
+        "last"
+      ],
+      "penult": [
+        "penult"
+      ],
+      "stim_last": [
+        "stim_last"
+      ],
+      "mean": [
+        "mean"
+      ],
+      "max": [
+        "max"
+      ],
+      "min": [
+        "min"
+      ],
+      "base3": [
+        "last",
+        "max",
+        "mean"
+      ],
+      "plus_penult": [
+        "last",
+        "max",
+        "mean",
+        "penult"
+      ],
+      "plus_min": [
+        "last",
+        "max",
+        "mean",
+        "min"
+      ],
+      "plus_stim": [
+        "last",
+        "max",
+        "mean",
+        "stim_last"
+      ],
+      "all5": [
+        "last",
+        "max",
+        "mean",
+        "min",
+        "penult"
+      ],
+      "all6": [
+        "last",
+        "max",
+        "mean",
+        "min",
+        "penult",
+        "stim_last"
+      ]
+    },
+    "m2_reference": "results/m2/qwen3-0.6b/4f11f2a29935",
+    "m2_equality_passed": true,
+    "global_max_pooling_note": "In this codebase, the `max` readout already computes coordinate-wise GlobalMaxPooling1D over the stimulus tokens (`activations.py`). Adding GlobalMaxPooling1D on top of `max` would duplicate an identical feature block, so it is not repeated as a separate readout.",
+    "alpha_histograms": {
+      "logistic": {
+        "100.0": 2686,
+        "10.0": 1787,
+        "1.0": 1000,
+        "100000.0": 1016,
+        "1000.0": 3463,
+        "0.1": 1515,
+        "10000.0": 1637
+      },
+      "stack_lr": {
+        "100.0": 244,
+        "1000.0": 173,
+        "10.0": 340,
+        "10000.0": 69,
+        "100000.0": 54,
+        "1.0": 201,
+        "0.1": 89
+      },
+      "stack_mlp": {
+        "100.0": 249,
+        "10.0": 282,
+        "1000.0": 144,
+        "0.1": 144,
+        "0.01": 191,
+        "1.0": 160
+      },
+      "mlp": {
+        "0.1": 2616,
+        "10.0": 2006,
+        "1.0": 2527,
+        "100.0": 2239,
+        "10000.0": 1072,
+        "1000.0": 1965,
+        "100000.0": 679
+      },
+      "gated_mlp": {
+        "100.0": 1306,
+        "1.0": 1521,
+        "0.1": 1475,
+        "10.0": 1388,
+        "1000.0": 480,
+        "10000.0": 127,
+        "100000.0": 255
+      }
+    },
+    "alpha_ties": {
+      "logistic": {
+        "choices": 13104,
+        "tied": 2360
+      },
+      "stack_lr": {
+        "choices": 1170,
+        "tied": 432
+      },
+      "stack_mlp": {
+        "choices": 1170,
+        "tied": 345
+      },
+      "mlp": {
+        "choices": 13104,
+        "tied": 2246
+      },
+      "gated_mlp": {
+        "choices": 6552,
+        "tied": 1006
+      }
+    },
+    "repeat_spreads": [],
+    "timings": {
+      "phase1_extract_s": 220.0593042860055,
+      "m2_gate_s": 269.767795846994,
+      "phase2_fit_s": 16185.902434975003,
+      "task_sentiment_s": 5658.355451811003,
+      "task_truth_polarity_s": 4854.113100506998,
+      "task_utility_s": 5673.433882657002,
+      "total_s": 16676.213583781
+    },
+    "peak_memory": {
+      "extract": {
+        "gpu_max_allocated_bytes": 2756162048,
+        "host_max_rss_bytes": 36295516160
+      },
+      "gate": {
+        "gpu_max_allocated_bytes": 2770727936,
+        "host_max_rss_bytes": 7259975680
+      },
+      "fit": {
+        "gpu_max_allocated_bytes": 16906715648,
+        "host_max_rss_bytes": 36295516160
+      }
+    },
+    "n_table_rows": 6840,
+    "n_comparison_rows": 20610
+  }
+}
