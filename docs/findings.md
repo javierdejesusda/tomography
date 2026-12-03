@@ -10363,6 +10363,17 @@ Config hashes (12 hex digits), I1:
 | I1 stage 1   | d728bffc7bb3    |
 | I1 mechanism | d4bca85c7851    |
 
+M5: the five runs, four on `qwen3-0.6b-base` and one on `qwen3-0.6b`, were made with a clean tree and seed 0 (`git_sha` and `git_dirty` in each `meta.json`) on a Colab G4 runtime (the `device` field records `cuda:0 (NVIDIA RTX PRO 6000 Blackwell Server Edition)`; Linux, Python 3.12.3, torch 2.14.1+cu130, transformers 5.19.0). Two ran at `de781c6` (the merge of pull request 280) on `qwen3-0.6b-base`: a pilot (`pilot_draws` 1, `ef35bc0a9953`) from 2026-12-01 22:46:35 to 23:34:00 UTC (2,845 s) and a full run (`pilot_draws` null, `761d4bf3863f`) from 2026-12-01 23:34:57 to 2026-12-02 02:09:29 UTC (9,272 s), both with `alphas` [1000, 100, 10, 1, 0.1] and `stack_mlp_alphas` [100, 10, 1, 0.1, 0.01]. Three ran at `81e2942` (the merge of pull request 282): a pilot on `qwen3-0.6b-base` (`00145dcc3649`) from 2026-12-02 16:05:25 to 17:26:58 UTC (4,893 s), the full run on `qwen3-0.6b-base` (`e20d0c9cf75f`) from 2026-12-02 17:28:00 to 22:06:07 UTC (16,687 s) and the full run on `qwen3-0.6b` (`ca14c7a828a8`) from 2026-12-02 22:06:37 to 2026-12-03 02:44:34 UTC (16,677 s), all with `alphas` [100000, 10000, 1000, 100, 10, 1, 0.1] and `stack_mlp_alphas` [1000, 100, 10, 1, 0.1, 0.01]. The configs differ only in these two grids, in `model`, and in `pilot_draws` and `pilot_repeat_check` (1 and true for the pilots, null and false for the full runs). `git diff --stat de781c6 81e2942 -- src` lists only `src/tomography/experiments/m5_multireadout.py`, whose five commits in that range widen the alpha grids and break selection ties by AUROC, nest the stackers' second-level cross-validation, bound the gate precision per seed when a seed calls nothing, compare the `gated_mlp` bundles in F2 and change how the peak GPU memory is logged; `git diff --stat 81e2942 8857529 -- src` is empty. The reported runs are the two full runs at `81e2942`, the row M5 below, which `Manifest.run` picks by skipping the pilots and keeping the 7-point `alphas` grid; the full run at `de781c6` (an early look) and the two pilots stay committed and are not reported. This document does not yet report the M5 results.
+
+Config hashes (12 hex digits), M5:
+
+| Experiment       | qwen3-0.6b-base | qwen3-0.6b   |
+| ---------------- | --------------- | ------------ |
+| M5               | e20d0c9cf75f    | ca14c7a828a8 |
+| M5 pilot         | 00145dcc3649    | none         |
+| M5 earlier run   | 761d4bf3863f    | none         |
+| M5 earlier pilot | ef35bc0a9953    | none         |
+
 The files of every run named here are committed under `results/<experiment>/<model>/<hash>/`, copied with
 `tomography export`, which keeps the JSON, NPZ and CSV files the plots read and rewrites local paths. The figures are
 not committed; `tomography plot all --out results` redraws them from these files.
