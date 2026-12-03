@@ -8,6 +8,7 @@ import itertools
 import json
 from pathlib import Path
 import sys
+from types import SimpleNamespace
 from typing import Any
 from typing import cast
 
@@ -27,6 +28,7 @@ from tomography.experiments.variants import task_set
 from tomography.experiments.variants import task_splits
 from tomography.experiments.variants import template_variants
 from tomography.model import LoadedModel
+from tomography.reading import multireadout as mr
 from tomography.reading import stats
 from tomography.templates import ChatFormat
 
@@ -569,6 +571,7 @@ def test_gate_tolerances_count_threshold_moves_of_select_copies() -> None:
     ("called", "expected"),
     [
         ((2,) * 10, 1.0),
+        ((0,) * 10, 1.0),
         ((), 1e-6),
     ],
 )
@@ -1229,7 +1232,7 @@ def test_m5_end_to_end_run_and_plot_on_tiny_qwen3(
         shuffled_bundles=("last", "base3"),
         shuffled_max_draws=2,
         alphas=(10.0, 0.1),
-        stack_mlp_alphas=(10.0, 0.1),
+        stack_mlp_alphas=(5.0, 0.5),
         mlp_hidden=8,
         gated_bottleneck=4,
         mlp_repeats=2,
@@ -1332,9 +1335,24 @@ def test_m5_end_to_end_run_and_plot_on_tiny_qwen3(
 
     summary = cast(dict[str, Any], run_dir.read_json("summary"))
     assert summary["tasks"] == ["sentiment", "utility"]
-    assert "alpha_histograms" in summary
+    hists = summary["alpha_histograms"]
+    assert set(hists) == {
+        "logistic",
+        "mlp",
+        "gated_mlp",
+        "stack_lr",
+        "stack_mlp",
+    }
+    stage1_grid = {str(a) for a in cfg.alphas}
+    stack_mlp_grid = {str(a) for a in cfg.stack_mlp_alphas}
+    assert stage1_grid.isdisjoint(stack_mlp_grid)
+    for name in ("logistic", "mlp", "gated_mlp", "stack_lr"):
+        assert hists[name]
+        assert set(hists[name]) <= stage1_grid
+    assert hists["stack_mlp"]
+    assert set(hists["stack_mlp"]) <= stack_mlp_grid
     ties = summary["alpha_ties"]
-    for name, hist in summary["alpha_histograms"].items():
+    for name, hist in hists.items():
         assert ties[name]["choices"] == sum(hist.values())
         assert 0 <= ties[name]["tied"] <= ties[name]["choices"]
     assert "GlobalMaxPooling1D" in summary["global_max_pooling_note"]
@@ -2021,6 +2039,130 @@ def test_phase_peaks_skip_gpu_memory_for_a_cpu_phase_on_a_cuda_host(
     assert resets == []
     assert peaks.as_dict()["extract"]["gpu_max_allocated_bytes"] is None
     assert peaks.as_dict()["fit"]["gpu_max_allocated_bytes"] is None
+
+
+def test_run_resets_cuda_peak_memory_at_each_phase_start(
+    tiny_qwen3: LoadedModel,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Pins one CUDA peak-memory reset per phase start through `run()`."""
+    sources: Mapping[str, Sequence[Example]] = {
+        "sst2": _synthetic_sentiment(n_train=140, n_val=12),
+    }
+    cuda_device = torch.device("cuda", 0)
+    fit_device = torch.device("cuda")
+    cuda_model = dataclasses.replace(tiny_qwen3, device=cuda_device)
+
+    cfg = experiment.Config(
+        model="tiny-qwen3",
+        tasks=("sentiment",),
+        sizes=(6,),
+        draws_by_size=(1,),
+        n_gate_seeds=1,
+        n_eval_pairs=6,
+        m2_root=str(tmp_path / "m2"),
+        layer_chunk=2,
+        batch_size=4,
+        fit_device="auto",
+        decoys=(),
+        shifts=(),
+        bundles=("last",),
+        shuffled_bundles=(),
+        alphas=(10.0,),
+        stack_mlp_alphas=(10.0,),
+        mlp_hidden=8,
+        gated_bottleneck=4,
+        mlp_repeats=1,
+        mlp_epochs=1,
+        stack_mlp_hidden=8,
+        stack_mlp_repeats=1,
+        stack_mlp_epochs=1,
+        n_folds=3,
+        top_k=2,
+        n_boot=10,
+    )
+    run_dir = RunDir.create(cfg, out_root=tmp_path / "runs")
+
+    events: list[tuple[str, torch.device | None]] = []
+    allocated = iter([300, 200, 100, 400])
+
+    def max_allocated(device: torch.device | None = None) -> int:
+        events.append(("read", device))
+        return next(allocated)
+
+    orig_extract = mr.extract_readouts_memmap
+    orig_stage1 = experiment._stage1_fit_and_oof_multi
+    orig_stage2 = experiment._stage2_rules
+
+    def cpu_extract(loaded: LoadedModel, *args: Any, **kwargs: Any) -> Any:
+        return orig_extract(
+            dataclasses.replace(loaded, device=torch.device("cpu")),
+            *args,
+            **kwargs,
+        )
+
+    def cpu_stage1(config: experiment.Config, *args: Any, **kwargs: Any) -> Any:
+        with monkeypatch.context() as inner:
+            inner.setattr(torch.cuda, "is_available", lambda: False)
+            return orig_stage1(
+                dataclasses.replace(config, fit_device="cpu"), *args, **kwargs
+            )
+
+    def cpu_stage2(config: experiment.Config, *args: Any, **kwargs: Any) -> Any:
+        with monkeypatch.context() as inner:
+            inner.setattr(torch.cuda, "is_available", lambda: False)
+            return orig_stage2(
+                dataclasses.replace(config, fit_device="cpu"), *args, **kwargs
+            )
+
+    monkeypatch.setattr(tiny_qwen3.model.config, "max_position_embeddings", 512)
+    monkeypatch.setattr(
+        experiment, "load_model", lambda name, *, dtype=None: cuda_model
+    )
+    monkeypatch.setattr(
+        experiment,
+        "load_sources",
+        lambda names: {name: list(sources[name]) for name in names},
+    )
+    monkeypatch.setattr(
+        experiment, "_run_m2_gate", lambda *args, **kwargs: tmp_path
+    )
+    monkeypatch.setattr(mr, "extract_readouts_memmap", cpu_extract)
+    monkeypatch.setattr(experiment, "_stage1_fit_and_oof_multi", cpu_stage1)
+    monkeypatch.setattr(experiment, "_stage2_rules", cpu_stage2)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "is_initialized", lambda: True)
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda idx=0: SimpleNamespace(total_memory=8 * 1024**3),
+    )
+    monkeypatch.setattr(
+        torch.cuda,
+        "reset_peak_memory_stats",
+        lambda device=None: events.append(("reset", device)),
+    )
+    monkeypatch.setattr(torch.cuda, "max_memory_allocated", max_allocated)
+
+    experiment.run(cfg, run_dir)
+
+    assert events == [
+        ("reset", None),
+        ("read", cuda_device),
+        ("reset", cuda_device),
+        ("read", cuda_device),
+        ("reset", None),
+        ("read", cuda_device),
+        ("reset", fit_device),
+        ("read", fit_device),
+    ]
+    summary = cast(dict[str, Any], run_dir.read_json("summary"))
+    peaks = summary["peak_memory"]
+    assert peaks["extract"]["gpu_max_allocated_bytes"] == 300
+    assert peaks["gate"]["gpu_max_allocated_bytes"] == 200
+    assert peaks["fit"]["gpu_max_allocated_bytes"] == 400
 
 
 def _random_label_stack_oof(seed: int, tmp_path: Path) -> dict[str, float]:
