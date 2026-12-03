@@ -1244,8 +1244,42 @@ def test_m5_end_to_end_run_and_plot_on_tiny_qwen3(
         top_k=2,
         n_boot=40,
     )
+    # Record the alphas each fitter receives, so a scorer fitted on the
+    # other grid fails even when its histogram labels come from the right one.
+    received: dict[str, list[tuple[float, ...]]] = {}
+    fitters = (
+        "fit_batched_logistic",
+        "fit_batched_mlp",
+        "fit_batched_gated_mlp",
+        "fit_batched_stack_mlp",
+    )
+
+    def spy_alphas(name: str) -> None:
+        fit = getattr(mr, name)
+
+        def spy(*args: Any, **kwargs: Any) -> Any:
+            alphas = kwargs["alphas"] if "alphas" in kwargs else args[2]
+            flat = np.asarray(alphas, dtype=np.float64).ravel().tolist()
+            received.setdefault(name, []).append(tuple(flat))
+            return fit(*args, **kwargs)
+
+        monkeypatch.setattr(mr, name, spy)
+
+    for name in fitters:
+        spy_alphas(name)
     run_dir = RunDir.create(cfg, out_root=tmp_path / "runs")
     experiment.run(cfg, run_dir)
+
+    stage1_alphas = tuple(float(a) for a in cfg.alphas)
+    stack_mlp_alphas = tuple(float(a) for a in cfg.stack_mlp_alphas)
+    for name in fitters:
+        grid = (
+            stack_mlp_alphas
+            if name == "fit_batched_stack_mlp"
+            else stage1_alphas
+        )
+        assert grid in received[name]
+        assert {a for call in received[name] for a in call} <= set(grid)
 
     table = cast(dict[str, Any], run_dir.read_json("table"))
     cols = table["columns"]
