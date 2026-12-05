@@ -22,10 +22,10 @@ import numpy as np
 from numpy.typing import NDArray
 
 from tomography.experiments.base import derive_seed
-from tomography.reading import invariance_stats as ist
+from tomography.reading import invariance_stats as inv_stats
 
-FloatArray = ist.FloatArray
-IntArray = ist.IntArray
+FloatArray = inv_stats.FloatArray
+IntArray = inv_stats.IntArray
 BoolArray = NDArray[np.bool_]
 
 TASKS = ("sentiment", "truth_negations", "utility")
@@ -35,8 +35,8 @@ REFERENCE = "Ref"
 LOGISTIC = "LS"
 REFERENCE_CLEAN = "Ref-clean"
 REQUIRED_READERS = (READER, REFERENCE, LOGISTIC, REFERENCE_CLEAN)
-ORIGINAL = ist.CLEAN
-N_RESAMPLES = ist.N_RESAMPLES
+ORIGINAL = inv_stats.CLEAN
+N_RESAMPLES = inv_stats.N_RESAMPLES
 PRECONDITION_MARGIN = 0.02
 COMPARISON_2_MARGIN = 0.02
 DELTAS = ("delta_0", "delta_1", "delta_2")
@@ -46,7 +46,7 @@ ANALYSIS = "analysis result, not a new reader"
 NEGATIVE = "negative result"
 NO_CLAIM = "no positive claim"
 
-_TOL = ist._TOL
+_TOL = inv_stats._TOL
 _SCALE_FLOOR = 1e-8
 
 
@@ -149,7 +149,7 @@ def resample_units(
     Returns:
         Pair weights of shape `(n_resamples, n_pairs)`.
     """
-    counts = ist.resample_pairs(units.n_units, n_resamples, rng)
+    counts = inv_stats.resample_pairs(units.n_units, n_resamples, rng)
     return np.asarray(counts[:, units.of_pair], dtype=np.int64)
 
 
@@ -170,8 +170,10 @@ def task_resamples(
     return resample_units(units, n_resamples, rng)
 
 
-def _estimate(point: float, bootstrap: FloatArray) -> ist.Estimate:
-    return ist.Estimate(float(point), ist._percentile_interval(bootstrap))
+def _estimate(point: float, bootstrap: FloatArray) -> inv_stats.Estimate:
+    return inv_stats.Estimate(
+        float(point), inv_stats._percentile_interval(bootstrap)
+    )
 
 
 def _p_value(bootstrap: FloatArray) -> float:
@@ -212,9 +214,9 @@ class CaseTest:
     auroc_bootstrap: FloatArray
     pair_accuracy: FloatArray
     pair_accuracy_bootstrap: FloatArray
-    delta_0: ist.Estimate
-    delta_1: ist.Estimate
-    delta_2: ist.Estimate
+    delta_0: inv_stats.Estimate
+    delta_1: inv_stats.Estimate
+    delta_2: inv_stats.Estimate
     delta_bootstrap: Mapping[str, FloatArray]
     p_value_1: float
     p_value_2: float
@@ -224,14 +226,14 @@ class CaseTest:
     def _cell(self, reader: str, condition: str) -> tuple[int, int]:
         return self.readers.index(reader), self.conditions.index(condition)
 
-    def auroc_estimate(self, reader: str, condition: str) -> ist.Estimate:
+    def auroc_estimate(self, reader: str, condition: str) -> inv_stats.Estimate:
         """Returns `A(reader, condition)` with its interval."""
         r, c = self._cell(reader, condition)
         return _estimate(self.auroc[r, c], self.auroc_bootstrap[:, r, c])
 
     def pair_accuracy_estimate(
         self, reader: str, condition: str
-    ) -> ist.Estimate:
+    ) -> inv_stats.Estimate:
         """Returns the pair accuracy of a reader and condition."""
         r, c = self._cell(reader, condition)
         return _estimate(
@@ -245,7 +247,7 @@ class CaseTest:
 
     def worst_contrast(
         self, reader: str, against: str = READER
-    ) -> ist.Estimate:
+    ) -> inv_stats.Estimate:
         """Returns `W(reader) - W(against)`, such as a variant minus R."""
         point = self.auroc[self.readers.index(reader)].min()
         point -= self.auroc[self.readers.index(against)].min()
@@ -254,7 +256,7 @@ class CaseTest:
 
     def condition_contrast(
         self, first: tuple[str, str], second: tuple[str, str]
-    ) -> ist.Estimate:
+    ) -> inv_stats.Estimate:
         """Returns `A(first) - A(second)`, each a (reader, condition) cell.
 
         P-D before against P-D after the text, or Ref against Ref-clean on
@@ -269,7 +271,7 @@ class CaseTest:
 
 
 def case_test(
-    checkpoint: str, scores: ist.TaskScores, weights: IntArray
+    checkpoint: str, scores: inv_stats.TaskScores, weights: IntArray
 ) -> CaseTest:
     """Computes the endpoint and the tests of one case on given resamples.
 
@@ -296,7 +298,7 @@ def case_test(
             f"weights need {scores.n_pairs} pairs per resample, got"
             f" {weights.shape}"
         )
-    kernel = ist._Kernel(scores, scores.readers)
+    kernel = inv_stats._Kernel(scores, scores.readers)
     ones = np.ones((1, scores.n_pairs), dtype=np.int64)
     auroc = kernel.aurocs(ones)[0]
     accuracy = kernel.pair_accuracy(ones)[0]
@@ -354,8 +356,8 @@ class Verdict(NamedTuple):
 
 def stage_outcome(
     precondition: bool,
-    comparison_1: ist.PooledEffect,
-    comparison_2: ist.PooledEffect,
+    comparison_1: inv_stats.PooledEffect,
+    comparison_2: inv_stats.PooledEffect,
 ) -> Verdict:
     """Applies the rules in order, stopping at the first failure (6.4).
 
@@ -396,7 +398,7 @@ class Case:
     """
 
     checkpoint: str
-    scores: ist.TaskScores
+    scores: inv_stats.TaskScores
     units: Units
 
 
@@ -421,8 +423,8 @@ class StageDecision:
 
     cases: tuple[CaseTest, ...]
     precondition: bool
-    comparison_1: ist.PooledEffect
-    comparison_2: ist.PooledEffect
+    comparison_1: inv_stats.PooledEffect
+    comparison_2: inv_stats.PooledEffect
     comparison_1_passed: bool | None
     comparison_2_passed: bool | None
     outcome: str
@@ -457,7 +459,7 @@ def _check_stage(cases: Sequence[Case]) -> dict[str, Units]:
 
 def pooled_worst_contrast(
     tests: Sequence[CaseTest], reader: str, against: str = READER
-) -> ist.PooledEffect:
+) -> inv_stats.PooledEffect:
     """Pools `W(reader) - W(against)` over cases with shared resamples.
 
     Args:
@@ -468,7 +470,7 @@ def pooled_worst_contrast(
     Returns:
         The mean contrast with its bootstrap.
     """
-    return ist._pooled(
+    return inv_stats._pooled(
         [t.worst_contrast(reader, against).estimate for t in tests],
         [t.worst_bootstrap(reader) - t.worst_bootstrap(against) for t in tests],
     )
@@ -503,17 +505,17 @@ def stage_test(
         case_test(c.checkpoint, c.scores, weights[c.scores.task]) for c in cases
     )
     precondition = all(t.no_loss for t in tests)
-    comparison_1 = ist._pooled(
+    comparison_1 = inv_stats._pooled(
         [t.delta_1.estimate for t in tests],
         [t.delta_bootstrap["delta_1"] for t in tests],
     )
-    comparison_2 = ist._pooled(
+    comparison_2 = inv_stats._pooled(
         [t.delta_2.estimate for t in tests],
         [t.delta_bootstrap["delta_2"] for t in tests],
     )
     verdict = stage_outcome(precondition, comparison_1, comparison_2)
-    holm_1 = ist.holm_adjust(np.array([t.p_value_1 for t in tests]))
-    holm_2 = ist.holm_adjust(np.array([t.p_value_2 for t in tests]))
+    holm_1 = inv_stats.holm_adjust(np.array([t.p_value_1 for t in tests]))
+    holm_2 = inv_stats.holm_adjust(np.array([t.p_value_2 for t in tests]))
     return StageDecision(
         cases=tests,
         precondition=precondition,
@@ -540,13 +542,13 @@ class TailEffect:
         excluded: Number of resamples left out for holding one label.
     """
 
-    estimate: ist.Estimate
+    estimate: inv_stats.Estimate
     bootstrap: FloatArray
     excluded: int
 
 
 def tail_test(
-    scores: ist.TaskScores,
+    scores: inv_stats.TaskScores,
     tail: str,
     members: BoolArray,
     weights: IntArray,
@@ -575,7 +577,7 @@ def tail_test(
     members = np.asarray(members, dtype=bool)
     if members.shape != (scores.n_pairs, 2) or not members.any(axis=0).all():
         raise ValueError("members need shape (n_pairs, 2) and both labels")
-    kernel = ist._Kernel(scores, scores.readers)
+    kernel = inv_stats._Kernel(scores, scores.readers)
     columns = [scores.conditions.index(tail), scores.conditions.index(ORIGINAL)]
     ones = np.ones((1, scores.n_pairs), dtype=np.int64)
 

@@ -6,7 +6,7 @@ import pytest
 from sklearn.metrics import roc_auc_score
 
 from tomography.experiments.base import derive_seed
-from tomography.reading import invariance_stats as ist
+from tomography.reading import invariance_stats as inv_stats
 from tomography.reading import text_reader_stats as trs
 from tomography.reading.metrics import group_accuracy
 
@@ -35,8 +35,8 @@ def random_task(
     n_draws: int = 3,
     conditions: Sequence[str] = ("clean", POST),
     readers: Sequence[str] = CORE,
-) -> ist.TaskScores:
-    return ist.TaskScores(
+) -> inv_stats.TaskScores:
+    return inv_stats.TaskScores(
         task,
         {
             reader: {
@@ -55,10 +55,10 @@ def flat_task(
     ref: tuple[float, float] = (0.9, 0.7),
     ls: tuple[float, float] = (0.9, 0.7),
     ref_clean: tuple[float, float] = (0.9, 0.6),
-) -> ist.TaskScores:
+) -> inv_stats.TaskScores:
     """Readers get (original AUROC, decoy AUROC), fixed in every resample."""
     specs = {"R": r, "Ref": ref, "LS": ls, "Ref-clean": ref_clean}
-    return ist.TaskScores(
+    return inv_stats.TaskScores(
         task,
         {
             reader: {"clean": flat(clean), POST: flat(decoy)}
@@ -68,7 +68,7 @@ def flat_task(
 
 
 def stage_cases(
-    tasks: dict[tuple[str, str], ist.TaskScores] | None = None,
+    tasks: dict[tuple[str, str], inv_stats.TaskScores] | None = None,
 ) -> list[trs.Case]:
     """The six cases of a stage; `tasks` overrides single cases."""
     tasks = tasks or {}
@@ -102,8 +102,10 @@ def materialized(
     return float(np.mean(aurocs)), float(np.mean(accuracies))
 
 
-def pooled(estimate: float, low: float, high: float) -> ist.PooledEffect:
-    return ist.PooledEffect(estimate, (low, high), np.zeros(1), low > 1e-12)
+def pooled(estimate: float, low: float, high: float) -> inv_stats.PooledEffect:
+    return inv_stats.PooledEffect(
+        estimate, (low, high), np.zeros(1), low > 1e-12
+    )
 
 
 def test_a_subject_moves_all_its_pairs() -> None:
@@ -156,7 +158,7 @@ def test_pair_units_equal_resampled_auroc_bit_for_bit() -> None:
     comparison does not depend on how BLAS blocks kernels of other sizes.
     """
     rng = np.random.default_rng(2)
-    task = ist.TaskScores(
+    task = inv_stats.TaskScores(
         "sentiment",
         {
             reader: {
@@ -169,7 +171,7 @@ def test_pair_units_equal_resampled_auroc_bit_for_bit() -> None:
     weights = trs.resample_units(
         trs.Units.pairs(12), 300, np.random.default_rng(5)
     )
-    counts = ist.resample_pairs(12, 300, np.random.default_rng(5))
+    counts = inv_stats.resample_pairs(12, 300, np.random.default_rng(5))
 
     test = trs.case_test("base", task, weights)
 
@@ -179,11 +181,11 @@ def test_pair_units_equal_resampled_auroc_bit_for_bit() -> None:
             scores = task.scores[reader][condition]
             np.testing.assert_array_equal(
                 test.auroc_bootstrap[:, i, c],
-                ist.resampled_auroc(scores, counts),
+                inv_stats.resampled_auroc(scores, counts),
             )
             np.testing.assert_array_equal(
                 test.pair_accuracy_bootstrap[:, i, c],
-                ist.resampled_pair_accuracy(scores, counts),
+                inv_stats.resampled_pair_accuracy(scores, counts),
             )
 
 
@@ -381,7 +383,7 @@ def test_bootstrap_seed_uses_the_i1_task_identifiers() -> None:
     assert trs.bootstrap_seed("truth_negations") == derive_seed(
         0, "i2", "bootstrap", "truth_negations"
     )
-    expected = ist.resample_pairs(
+    expected = inv_stats.resample_pairs(
         5,
         10,
         np.random.default_rng(derive_seed(0, "i2", "bootstrap", "utility")),
@@ -416,11 +418,11 @@ def test_p_values_are_one_sided_and_holm_runs_over_the_six_cases() -> None:
             assert p_value == (1 + at_most_0) / 41
     np.testing.assert_array_equal(
         result.holm_p_value_1,
-        ist.holm_adjust(np.array([t.p_value_1 for t in result.cases])),
+        inv_stats.holm_adjust(np.array([t.p_value_1 for t in result.cases])),
     )
     np.testing.assert_array_equal(
         result.holm_p_value_2,
-        ist.holm_adjust(np.array([t.p_value_2 for t in result.cases])),
+        inv_stats.holm_adjust(np.array([t.p_value_2 for t in result.cases])),
     )
 
 
@@ -446,7 +448,7 @@ def test_stage_needs_two_checkpoints_the_three_tasks_and_shared_units() -> None:
     moved = trs.Case("post", cases[-1].scores, trs.Units.from_keys("aabc"))
     with pytest.raises(ValueError, match="units"):
         trs.stage_test([*cases[:-1], moved], n_resamples=5)
-    partial = ist.TaskScores(
+    partial = inv_stats.TaskScores(
         "utility", {r: {"clean": flat(0.9)} for r in ("R", "Ref", "LS")}
     )
     with pytest.raises(ValueError, match="Ref-clean"):
