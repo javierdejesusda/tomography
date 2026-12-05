@@ -1,4 +1,5 @@
 from collections.abc import Mapping
+import hashlib
 
 import numpy as np
 from numpy.typing import NDArray
@@ -682,3 +683,76 @@ def test_stage2_is_reproducible_from_its_seed() -> None:
     np.testing.assert_array_equal(
         first.pooled.bootstrap, again.pooled.bootstrap
     )
+
+
+def _digest(values: NDArray[np.float64] | None) -> str:
+    assert values is not None
+    data = np.ascontiguousarray(values, dtype=np.float64).tobytes()
+    return hashlib.sha256(data).hexdigest()[:16]
+
+
+def _integer_scores(
+    rng: np.random.Generator, n_pairs: int
+) -> NDArray[np.float64]:
+    """Four draws of small integer scores, so every AUROC is exact."""
+    return rng.integers(0, 6, size=(4, n_pairs, 2)).astype(np.float64)
+
+
+def test_i1_stage1_numbers_unchanged() -> None:
+    """Pins the I1 statistics, bit for bit, to their values at 9913930f.
+
+    The committed I1 runs keep no scores, so the outputs are frozen on fixed
+    inputs instead. With four draws of integer scores every comparison
+    matrix holds multiples of 1/8, so the weighted sums are exact on any
+    BLAS and the digests do not depend on the platform.
+    """
+    rng = np.random.default_rng(20261205)
+    tasks = [
+        TaskScores(
+            name,
+            {
+                arm: {
+                    "clean": _integer_scores(rng, n),
+                    "wrapped": _integer_scores(rng, n),
+                    "other": _integer_scores(rng, n),
+                }
+                for arm in ARMS
+            },
+        )
+        for name, n in (("sentiment", 24), ("truth", 20), ("utility", 18))
+    ]
+    gate = stage1_gate(tasks, rng=0, n_resamples=500)
+    scores = tasks[0].scores["A6"]["wrapped"]
+    counts = resample_pairs(24, 500, np.random.default_rng(1))
+    names = ("A6", "A5", *BASELINES, "random_direction")
+    report = TaskScores(
+        "sentiment",
+        {
+            name: {
+                "clean": _integer_scores(rng, 24),
+                "wrapped": _integer_scores(rng, 24),
+            }
+            for name in names
+        },
+    )
+    test = bootstrap_combination(
+        Combination("qwen", "c", "A6", report), rng=3, n_resamples=500
+    )
+    assert test.random_contrast is not None
+    contrast = test.random_contrast["A6"]["wrapped"]
+
+    assert (gate.selection.winner, gate.comparator) == ("A7", "A4")
+    assert gate.statistic.hex() == "-0x1.0c35c541c7ca0p-7"
+    assert gate.interval[0].hex() == "-0x1.19ef498d0f258p-4"
+    assert gate.interval[1].hex() == "0x1.b85e423181871p-6"
+    assert _digest(gate.bootstrap) == "3e5bb561ce00aad1"
+    assert _digest(resampled_auroc(scores, counts)) == "8ab4a176e83a9d85"
+    assert (
+        _digest(resampled_pair_accuracy(scores, counts)) == "3c342a8bf2523280"
+    )
+    assert test.delta.hex() == "-0x1.5c71c71c71c80p-6"
+    assert _digest(test.delta_bootstrap) == "5972754d6d3ac987"
+    assert test.p_value.hex() == "0x1.9ad38b7f3bc8dp-1"
+    assert test.clean_lower.hex() == "-0x1.059999999999ap-3"
+    assert _digest(test.secondary_bootstrap) == "2a575650d0296800"
+    assert contrast.interval[0].hex() == "0x1.e693e93e93e88p-7"
