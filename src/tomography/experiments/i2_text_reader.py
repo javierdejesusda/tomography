@@ -2983,7 +2983,14 @@ class _FitRun:
 
 
 def _check_fit_task(fit: _FitRun, task: str, arrays: Arrays) -> None:
-    """Refuses scores of a task with a missing condition, size or array."""
+    """Refuses scores of a task with a missing condition, size or array.
+
+    Every array must hold the declared draws (one for the shuffled
+    control), the pairs of `test_pairs` or `selection_pairs` and the
+    conditions of `scores.json`. The tail arrays are needed only when a
+    test text is in the tail test; without one, the writer stores none and
+    the tail test is reported as unavailable (section 9).
+    """
     where = f"{fit.model} {task}"
     want = [[n, d] for n, d in DRAW_SIZES[task]]
     got = fit.index["sizes"].get(task)
@@ -2997,25 +3004,51 @@ def _check_fit_task(fit: _FitRun, task: str, arrays: Arrays) -> None:
         missing += [c for c in text_first if c not in names[TEXT_FIRST]]
     if missing:
         raise ValueError(f"{where}: the scores lack the conditions {missing}")
+    uids = ["test_pairs", "selection_pairs", "tail_members"]
+    absent = [key for key in uids if key not in arrays]
+    if absent:
+        raise ValueError(f"{where}: the score file lacks {absent}")
+    n_test, n_sel = len(arrays["test_pairs"]), len(arrays["selection_pairs"])
+    shapes: dict[str, tuple[int, ...]] = {
+        "test_pairs": (n_test, 2),
+        "selection_pairs": (n_sel, 2),
+        "tail_members": (n_test, 2),
+    }
+    tail = bool(np.asarray(arrays["tail_members"]).any())
     first = DRAW_SIZES[task][0][0]
-    keys = ["test_pairs", "tail_members"]
-    for size, _ in DRAW_SIZES[task]:
+    for size, n_draws in DRAW_SIZES[task]:
         for reader in fit.readers:
             if reader == SHUFFLED and size != first:
                 continue
-            blocks = ("test", "selection") + (
-                () if reader == TEXT_FIRST else ("tail",)
+            draws_ = 1 if reader == SHUFFLED else n_draws
+            axes = _reader_conditions(reader)
+            shapes[f"test.{size}.{reader}"] = (
+                draws_,
+                n_test,
+                2,
+                len(names[axes["test"]]),
             )
-            keys += [f"{block}.{size}.{reader}" for block in blocks]
-    absent = [key for key in keys if key not in arrays]
+            shapes[f"selection.{size}.{reader}"] = (
+                draws_,
+                n_sel,
+                2,
+                len(names[axes["selection"]]),
+            )
+            if reader != TEXT_FIRST and tail:
+                shapes[f"tail.{size}.{reader}"] = (draws_, n_test, 2)
+    absent = [key for key in shapes if key not in arrays]
     if absent:
         raise ValueError(f"{where}: the score file lacks {absent}")
-    for size, _ in DRAW_SIZES[task]:
-        for reader in fit.readers:
-            key = f"test.{size}.{reader}"
-            axis = names[_reader_conditions(reader)["test"]]
-            if key in arrays and arrays[key].shape[-1] != len(axis):
-                raise ValueError(f"{where}: {key} does not hold {axis}")
+    wrong = [
+        f"{key} has shape {arrays[key].shape}, not {shape}"
+        for key, shape in shapes.items()
+        if arrays[key].shape != shape
+    ]
+    if wrong:
+        raise ValueError(
+            f"{where}: {'; '.join(wrong)} (draws, pairs, 2 and the"
+            " conditions of scores.json; sections 3.3 and 4.4)"
+        )
 
 
 def _read_fit_run(run: RunDir) -> _FitRun:
@@ -3076,6 +3109,19 @@ def _cell(
             invariance_stats.resampled_pair_accuracy(scores, ones)[0],
             invariance_stats.resampled_pair_accuracy(scores, weights),
         ),
+    )
+
+
+def _auroc_contrast(
+    first: Scores, second: Scores, weights: invariance_stats.IntArray
+) -> invariance_stats.Estimate:
+    """`A(first) - A(second)` of `(draws, pairs, 2)` scores, same resamples."""
+    ones = np.ones((1, first.shape[1]), dtype=np.int64)
+    return _estimate(
+        invariance_stats.resampled_auroc(first, ones)[0]
+        - invariance_stats.resampled_auroc(second, ones)[0],
+        invariance_stats.resampled_auroc(first, weights)
+        - invariance_stats.resampled_auroc(second, weights),
     )
 
 
@@ -3172,12 +3218,17 @@ class _Stage:
         }
 
     def decision_rows(self) -> list[Row]:
-        """The three ordered rules of section 6.4 at this size."""
+        """The three ordered rules of section 6.4 at this size.
+
+        Only `N_max` enters a rule (section 6.1): at 512 pairs the rows hold
+        the estimates and intervals, with no test, pass or outcome.
+        """
         d = self.decision
+        rule = self.label == CONFIRMATORY
         common = {
             "size": self.label,
-            "confirmatory": self.label == CONFIRMATORY,
-            "outcome": d.outcome,
+            "confirmatory": rule,
+            "outcome": d.outcome if rule else None,
         }
         lows = [t.delta_0.interval[0] for t in d.cases]
         rows = [
@@ -3187,8 +3238,8 @@ class _Stage:
                 "estimate": None,
                 "low": min(lows),
                 "high": None,
-                "tested": True,
-                "passed": d.precondition,
+                "tested": True if rule else None,
+                "passed": d.precondition if rule else None,
             }
         ]
         for name, pooled, passed in (
@@ -3202,8 +3253,8 @@ class _Stage:
                     "estimate": pooled.estimate,
                     "low": pooled.interval[0],
                     "high": pooled.interval[1],
-                    "tested": passed is not None,
-                    "passed": passed,
+                    "tested": passed is not None if rule else None,
+                    "passed": passed if rule else None,
                 }
             )
         return rows
@@ -3450,70 +3501,94 @@ class _Stage:
         ]
 
     def _reference_rows(self) -> list[Row]:
-        """Ref minus Ref-clean on every condition."""
-        return [
-            self._comparison(
-                "ref_minus_ref_clean",
-                "A(Ref) - A(Ref-clean)",
-                t.checkpoint,
-                t.task,
-                t.condition_contrast(
-                    (trs.REFERENCE, c), (trs.REFERENCE_CLEAN, c)
-                ),
-                reader=trs.REFERENCE,
-                against=trs.REFERENCE_CLEAN,
-                condition=c,
-            )
-            for t in self.decision.cases
-            for c in t.conditions
-        ]
+        """Ref minus Ref-clean on every test condition (section 6.6).
+
+        The endpoint conditions use the resamples of the decision; the
+        verbatim decoys, outside the endpoint, the same shared resamples.
+        """
+        rows = []
+        for fit in self.fits:
+            for task in TASKS:
+                t = self.tests[(fit.model, task)]
+                size = self.size[task]
+                for c in fit.index["conditions"][task]["test"]:
+                    if c in t.conditions:
+                        value = t.condition_contrast(
+                            (trs.REFERENCE, c), (trs.REFERENCE_CLEAN, c)
+                        )
+                    else:
+                        column = fit.column(task, c)
+                        value = _auroc_contrast(
+                            fit.test(task, size, trs.REFERENCE)[..., column],
+                            fit.test(task, size, trs.REFERENCE_CLEAN)[
+                                ..., column
+                            ],
+                            self.weights[task],
+                        )
+                    rows.append(
+                        self._comparison(
+                            "ref_minus_ref_clean",
+                            "A(Ref) - A(Ref-clean)",
+                            fit.model,
+                            task,
+                            value,
+                            reader=trs.REFERENCE,
+                            against=trs.REFERENCE_CLEAN,
+                            condition=c,
+                        )
+                    )
+        return rows
 
     def _tail_rows(self) -> list[Row]:
-        """The tail test of section 6.6, on the shared resample sets."""
+        """The tail test of section 6.6, on the shared resample sets.
+
+        Only the scores of texts outside the tail test are masked; a reader
+        with a score of a member text that is not finite is reported as
+        unavailable, as is every reader when a label has no member.
+        """
         rows = []
         for fit in self.fits:
             for task in TASKS:
                 size = self.size[task]
                 readers = [r for r in TAIL_READERS if r in fit.readers]
                 members = np.asarray(fit.arrays[task]["tail_members"], bool)
+                why: dict[str, str] = {}
+                tails: dict[str, Scores] = {}
                 if not members.any(axis=0).all():
-                    rows += [
-                        self._comparison(
-                            "tail",
-                            "A(tail) - A(clean)",
-                            fit.model,
-                            task,
-                            None,
-                            reader=r,
-                            note=_note(
-                                task,
-                                "unavailable: a label has no text in the tail"
-                                " test",
-                            ),
+                    why = dict.fromkeys(
+                        readers, "a label has no text in the tail test"
+                    )
+                else:
+                    for r in readers:
+                        tail = np.asarray(
+                            fit.arrays[task][f"tail.{size}.{r}"],
+                            dtype=np.float64,
                         )
-                        for r in readers
-                    ]
-                    continue
-                clean = fit.column(task, trs.ORIGINAL)
-                scores = invariance_stats.TaskScores(
-                    task,
-                    {
-                        r: {
-                            trs.ORIGINAL: fit.test(task, size, r)[..., clean],
-                            "tail": np.nan_to_num(
-                                np.asarray(
-                                    fit.arrays[task][f"tail.{size}.{r}"],
-                                    dtype=np.float64,
-                                ),
-                                nan=0.0,
-                            ),
-                        }
-                        for r in readers
-                    },
-                )
-                effects = trs.tail_test(
-                    scores, "tail", members, self.weights[task]
-                )
+                        if np.isfinite(tail[:, members]).all():
+                            tails[r] = np.where(members, tail, 0.0)
+                        else:
+                            why[r] = (
+                                "a score of a text in the tail test is not"
+                                " finite"
+                            )
+                effects = {}
+                if tails:
+                    clean = fit.column(task, trs.ORIGINAL)
+                    scores = invariance_stats.TaskScores(
+                        task,
+                        {
+                            r: {
+                                trs.ORIGINAL: fit.test(task, size, r)[
+                                    ..., clean
+                                ],
+                                "tail": tail,
+                            }
+                            for r, tail in tails.items()
+                        },
+                    )
+                    effects = trs.tail_test(
+                        scores, "tail", members, self.weights[task]
+                    )
                 rows += [
                     self._comparison(
                         "tail",
@@ -3523,6 +3598,16 @@ class _Stage:
                         effects[r].estimate,
                         reader=r,
                         excluded=effects[r].excluded,
+                    )
+                    if r in effects
+                    else self._comparison(
+                        "tail",
+                        "A(tail) - A(clean)",
+                        fit.model,
+                        task,
+                        None,
+                        reader=r,
+                        note=_note(task, f"unavailable: {why[r]}"),
                     )
                     for r in readers
                 ]
@@ -3619,10 +3704,11 @@ def _text_first_report(fits: Sequence[_FitRun]) -> dict[str, Any]:
             continue
         out[fit.model] = {}
         for task in TASKS:
+            # Shifts name the segment keys of the fit: block, then rendering.
             shifts = [
                 s
                 for s in fit.checks[task].get("shifts", [])
-                if s["condition"].startswith(TEXT_FIRST)
+                if s["condition"].startswith(f"{TEST_BLOCK}/{TEXT_FIRST}/")
             ]
             gaps = [
                 float(np.abs(test[..., 0] - test[..., 1]).max())
@@ -3665,12 +3751,13 @@ def _analysis(run_dir: RunDir, config: Config) -> None:
     for rank, label in enumerate(SIZE_LABELS):
         analysed = _Stage(fits, units, weights, rank)
         d = analysed.decision
-        outcomes[label] = outcome_record(
-            d.precondition,
-            trs.Verdict(
-                d.comparison_1_passed, d.comparison_2_passed, d.outcome
-            ),
-        )
+        if label == CONFIRMATORY:
+            outcomes[label] = outcome_record(
+                d.precondition,
+                trs.Verdict(
+                    d.comparison_1_passed, d.comparison_2_passed, d.outcome
+                ),
+            )
         tables["decision"] += analysed.decision_rows()
         tables["cases"] += analysed.case_rows()
         tables["table"] += analysed.table_rows()

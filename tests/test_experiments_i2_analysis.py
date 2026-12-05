@@ -136,18 +136,22 @@ def _fake_fit_run(
             "numerical": {"max_ratio": 2e-5, "max_abs_diff": 1e-4},
             "shifts": [
                 {
-                    "condition": name,
-                    "reference": "text-first"
-                    if "text-first" in name
-                    else "clean",
+                    # The segment keys of the fit: block, then rendering.
+                    "condition": f"{i2.TEST_BLOCK}/{condition.name}",
+                    "reference": (
+                        f"{i2.TEST_BLOCK}/{i2.reference_of(condition).name}"
+                    ),
                     "readout": "stim_last",
                     "layer": 1,
                     "ratio": 3e-5,
                     "max_abs_diff": 2e-4,
                     "rho": 7.0,
                 }
-                for name in ("P-D/post/against", "text-first/P-D/post/against")
-                if full or "text-first" not in name
+                for condition in (
+                    *i2.endpoint_conditions(task),
+                    *(i2.text_first_conditions(task, "test") if full else ()),
+                )
+                if i2.placement_of(condition) == "post"
             ],
             **(
                 {"text_first_tokens": {"checked": 6, "changed": ["x"]}}
@@ -181,14 +185,23 @@ def fake_sizes(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def _analysis_dir(
-    tmp_path: Path, base: Path, post: Path, *, model: str = "qwen3-0.6b-base"
+    tmp_path: Path,
+    base: Path,
+    post: Path,
+    *,
+    model: str = "qwen3-0.6b-base",
+    sha: str = "b" * 40,
 ) -> tuple[i2.Config, RunDir]:
-    return RUN_TESTS._run_dir(
+    """An analysis run at commit `sha`, by default that of the fake fits."""
+    config, run_dir = RUN_TESTS._run_dir(
         tmp_path,
         stage="analysis",
         model=model,
         base_run=str(base),
         post_run=str(post),
+    )
+    return config, RunDir(
+        run_dir.path, run_dir.config, {**run_dir.meta, "git_sha": sha}
     )
 
 
@@ -573,7 +586,7 @@ def test_smoke_run_ends_with_a_decision_table(
         assert isinstance(checks, dict)
         assert checks["sentiment"]["text_first_tokens"]["checked"] == 6
         runs.append(run_dir.path)
-    config, analysis = _analysis_dir(tmp_path, *runs)
+    config, analysis = _analysis_dir(tmp_path, *runs, sha="a" * 40)
     i2.run(config, analysis)
     decision = _table(analysis, "decision")
     confirmatory = [r for r in decision if r["confirmatory"]]
@@ -586,6 +599,12 @@ def test_smoke_run_ends_with_a_decision_table(
     summary = analysis.read_json("summary")
     assert isinstance(summary, dict)
     assert summary["outcome"]["outcome"] in i2.OUTCOME_ROWS
+    # The text-first feature check of the fits reaches the report (6.6).
+    for model in i2.STAGE_CHECKPOINTS["A"]:
+        for task in i2.TASKS:
+            entry = summary["text_first"][model][task]
+            assert entry["max_feature_ratio"] is not None
+            assert entry["max_feature_abs_diff"] is not None
     log = analysis.read_json("run_log")
     assert isinstance(log, dict)
     assert (log["base_run"], log["post_run"]) == tuple(map(str, runs))
@@ -742,3 +761,187 @@ def test_specs_and_readme_say_to_fill_a_copy_outside_the_clone(
     readme = " ".join((ROOT / "README.md").read_text("utf-8").split())
     assert "copy of the spec outside the repository" in readme
     assert 'out = "/content/tomography/results"' in readme
+
+
+def _edit_arrays(task: str, edit: Any) -> Any:
+    """An edit of `_without` that rewrites the score file of a task."""
+
+    def apply(run: RunDir) -> None:
+        arrays = dict(run.read_arrays(f"scores_{task}"))
+        edit(arrays)
+        run.write_arrays(f"scores_{task}", **arrays)
+
+    return apply
+
+
+def _cut(key: str, index: Any) -> Any:
+    def edit(arrays: dict[str, np.ndarray[Any, Any]]) -> None:
+        arrays[key] = arrays[key][index]
+
+    return edit
+
+
+@pytest.mark.usefixtures("fake_sizes")
+@pytest.mark.parametrize(
+    ("key", "edit"),
+    [
+        # Draws of the N_max arrays: 2 declared, 1 kept.
+        ("test.6.R", _cut("test.6.R", slice(0, 1))),
+        ("selection.6.R", _cut("selection.6.R", slice(0, 1))),
+        ("tail.6.R", _cut("tail.6.R", slice(0, 1))),
+        # The shuffled control has one draw.
+        (
+            "test.4.shuffled",
+            lambda a: a.update(
+                {"test.4.shuffled": np.concatenate([a["test.4.shuffled"]] * 2)}
+            ),
+        ),
+        # Pairs: 6 test pairs and 4 selection pairs.
+        ("test.4.LS", _cut("test.4.LS", (slice(None), slice(0, 5)))),
+        ("tail.4.V-max", _cut("tail.4.V-max", (slice(None), slice(0, 5)))),
+        ("selection.4.Ref", _cut("selection.4.Ref", (slice(None), slice(1)))),
+        ("tail_members", _cut("tail_members", slice(0, 5))),
+    ],
+)
+def test_analysis_refuses_arrays_that_do_not_hold_the_declared_counts(
+    tmp_path: Path, key: str, edit: Any
+) -> None:
+    base, post = _stage_runs(tmp_path, "A")
+    broken = _without(post, tmp_path, "cut", _edit_arrays("sentiment", edit))
+    config, run_dir = _analysis_dir(tmp_path, base, broken)
+    with pytest.raises(ValueError, match=rf"{key}.*shape"):
+        i2.run(config, run_dir)
+    assert not (run_dir.path / "decision.json").exists()
+
+
+def _tail_rows(run_dir: RunDir, model: str, task: str) -> list[dict[str, Any]]:
+    return [
+        r
+        for r in _table(run_dir, "comparisons")
+        if r["kind"] == "tail" and r["model"] == model and r["task"] == task
+    ]
+
+
+@pytest.mark.usefixtures("fake_sizes")
+def test_an_empty_tail_test_is_reported_as_unavailable(tmp_path: Path) -> None:
+    base, post = _stage_runs(tmp_path, "A")
+
+    def no_tail(arrays: dict[str, np.ndarray[Any, Any]]) -> None:
+        # The writer stores no tail arrays when no test text qualifies.
+        arrays["tail_members"] = np.zeros_like(arrays["tail_members"])
+        for key in [k for k in arrays if k.startswith("tail.")]:
+            del arrays[key]
+
+    empty = _without(post, tmp_path, "empty", _edit_arrays("utility", no_tail))
+    config, run_dir = _analysis_dir(tmp_path, base, empty)
+    i2.run(config, run_dir)
+    rows = _tail_rows(run_dir, "qwen3-0.6b", "utility")
+    assert {r["reader"] for r in rows} == set(i2.TAIL_READERS)
+    assert len(rows) == 2 * len(i2.TAIL_READERS)
+    for row in rows:
+        assert (row["estimate"], row["low"], row["high"]) == (None,) * 3
+        assert "unavailable" in row["note"]
+    # The other cases keep their tail test.
+    assert all(
+        r["estimate"] is not None
+        for r in _tail_rows(run_dir, "qwen3-0.6b-base", "utility")
+    )
+
+
+@pytest.mark.usefixtures("fake_sizes")
+def test_nan_tail_scores_of_members_never_become_numbers(
+    tmp_path: Path,
+) -> None:
+    base, post = _stage_runs(tmp_path, "A")
+
+    def nan_members(arrays: dict[str, np.ndarray[Any, Any]]) -> None:
+        tail = arrays["tail.6.R"].copy()
+        tail[:, arrays["tail_members"]] = np.nan
+        arrays["tail.6.R"] = tail
+
+    broken = _without(
+        base, tmp_path, "nan", _edit_arrays("sentiment", nan_members)
+    )
+    config, run_dir = _analysis_dir(tmp_path, broken, post)
+    i2.run(config, run_dir)
+    rows = _tail_rows(run_dir, "qwen3-0.6b-base", "sentiment")
+    (r_max,) = [
+        r for r in rows if r["reader"] == "R" and r["size_label"] == "N_max"
+    ]
+    assert (r_max["estimate"], r_max["low"], r_max["high"]) == (None,) * 3
+    assert "unavailable" in r_max["note"]
+    others = [r for r in rows if r is not r_max]
+    assert others
+    assert all(r["estimate"] is not None for r in others)
+
+
+@pytest.mark.usefixtures("fake_sizes")
+def test_the_512_pair_size_enters_no_rule(tmp_path: Path) -> None:
+    base, post = _stage_runs(tmp_path, "A")
+    config, run_dir = _analysis_dir(tmp_path, base, post)
+    i2.run(config, run_dir)
+    rows = _table(run_dir, "decision")
+    small = [r for r in rows if r["size"] == "512"]
+    assert [r["rule"] for r in small] == [
+        "precondition",
+        "comparison_1",
+        "comparison_2",
+    ]
+    for row in small:
+        # Its estimates and intervals, and no decision flag (section 6.1).
+        assert (row["tested"], row["passed"], row["outcome"]) == (None,) * 3
+        assert row["confirmatory"] is False
+        assert row["low"] is not None
+    for row in small[1:]:
+        assert None not in (row["estimate"], row["high"])
+    confirmatory = [r for r in rows if r["size"] == "N_max"]
+    assert confirmatory[0]["tested"] is True
+    assert all(r["outcome"] is not None for r in confirmatory)
+    summary = run_dir.read_json("summary")
+    assert isinstance(summary, dict)
+    assert set(summary["outcome_by_size"]) == {"N_max"}
+
+
+@pytest.mark.usefixtures("fake_sizes")
+def test_ref_against_ref_clean_is_reported_on_every_condition(
+    tmp_path: Path,
+) -> None:
+    base, post = _stage_runs(tmp_path, "A")
+    config, run_dir = _analysis_dir(tmp_path, base, post)
+    i2.run(config, run_dir)
+    rows = [
+        r
+        for r in _table(run_dir, "comparisons")
+        if r["kind"] == "ref_minus_ref_clean"
+    ]
+    for model in i2.STAGE_CHECKPOINTS["A"]:
+        for task in i2.TASKS:
+            for size in (4, 6):
+                got = {
+                    r["condition"]: r
+                    for r in rows
+                    if (r["model"], r["task"], r["size"]) == (model, task, size)
+                }
+                assert list(got) == i2._conditions(task)["test"]
+    # The verbatim decoy of M2: A(Ref) - A(Ref-clean) on its column.
+    arrays = RunDir.open(base).read_arrays("scores_sentiment")
+    names = i2._conditions("sentiment")["test"]
+    ones = np.ones((1, N_TEST), dtype=np.int64)
+    for condition in (c.name for c in i2.verbatim_conditions("sentiment")):
+        column = names.index(condition)
+        want = (
+            invariance_stats.resampled_auroc(
+                arrays["test.6.Ref"][..., column], ones
+            )[0]
+            - invariance_stats.resampled_auroc(
+                arrays["test.6.Ref-clean"][..., column], ones
+            )[0]
+        )
+        (row,) = [
+            r
+            for r in rows
+            if (r["model"], r["task"], r["size"], r["condition"])
+            == ("qwen3-0.6b-base", "sentiment", 6, condition)
+        ]
+        assert row["estimate"] == pytest.approx(want)
+        assert row["low"] <= row["high"]
