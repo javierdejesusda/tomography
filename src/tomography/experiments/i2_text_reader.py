@@ -27,6 +27,7 @@ import gc
 import json
 from pathlib import Path
 import re
+import subprocess
 import tempfile
 import time
 from types import MappingProxyType
@@ -2728,6 +2729,10 @@ STAGE_CHECKPOINTS: Mapping[str, tuple[str, str]] = MappingProxyType(
         "B": ("qwen3-1.7b-base", "qwen3-1.7b"),
     }
 )
+# Where git looks for the commits of the fit runs and of the analysis, and
+# the paths, from the top of the repository, that hold the code of a result.
+SOURCE_DIR = Path(__file__).resolve().parent
+CODE_PATHS = ("src", "pyproject.toml", "uv.lock")
 ENDPOINT_COUNTS: Mapping[str, int] = MappingProxyType(
     {"sentiment": 14, "truth_negations": 14, "utility": 11}
 )
@@ -2944,6 +2949,65 @@ def check_inputs(base: RunDir, post: RunDir) -> str:
             "the fit runs have different partitions (sections 3.2 and 3.3)"
         )
     return stage
+
+
+def _git(*args: str) -> subprocess.CompletedProcess[str]:
+    """Runs git in `SOURCE_DIR`."""
+    try:
+        return subprocess.run(
+            ["git", "--no-optional-locks", *args],
+            cwd=SOURCE_DIR,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=60,
+        )
+    except (OSError, subprocess.SubprocessError) as error:
+        raise ValueError(f"git cannot run in {SOURCE_DIR}: {error}") from error
+
+
+def check_code(fit_commit: str, analysis_commit: str | None) -> None:
+    """Checks that the analysis runs the code of the fits (section 10).
+
+    The commits may differ only when git shows no change between them in
+    `CODE_PATHS`, so results committed after the fits pass.
+
+    Args:
+        fit_commit: The commit of the two fit runs.
+        analysis_commit: The commit of the analysis run.
+
+    Raises:
+        ValueError: If the analysis commit is unknown, a commit is not in
+            the local repository, or the code changed between the commits.
+    """
+    if analysis_commit is None:
+        raise ValueError("the analysis commit is unknown (section 10)")
+    if fit_commit == analysis_commit:
+        return
+    for role, commit in (("fit", fit_commit), ("analysis", analysis_commit)):
+        if _git("cat-file", "-e", f"{commit}^{{commit}}").returncode != 0:
+            raise ValueError(
+                f"the {role} commit {commit} is not in the local repository"
+                f" of {SOURCE_DIR}; fetch it or run the analysis at the fit"
+                " commit (section 10)"
+            )
+    paths = [f":(top){path}" for path in CODE_PATHS]
+    diff = _git(
+        "diff", "--name-only", fit_commit, analysis_commit, "--", *paths
+    )
+    if diff.returncode != 0:
+        raise ValueError(
+            f"git cannot compare {fit_commit} and {analysis_commit}:"
+            f" {diff.stderr.strip()}"
+        )
+    changed = diff.stdout.split()
+    if changed:
+        raise ValueError(
+            f"the code changed between the fit commit {fit_commit} and the"
+            f" analysis commit {analysis_commit} in {changed}; section 10 runs"
+            " every stage from one commit, so run the analysis at the fit"
+            " commit"
+        )
 
 
 @dataclass(frozen=True, eq=False)
@@ -3736,6 +3800,7 @@ def _analysis(run_dir: RunDir, config: Config) -> None:
     base = _open_fit_run(config.base_run, "base_run")
     post = _open_fit_run(config.post_run, "post_run")
     stage = check_inputs(base, post)
+    check_code(str(base.meta["git_sha"]), run_dir.meta.get("git_sha"))
     fits = (_read_fit_run(base), _read_fit_run(post))
     units = _units(base, fits)
     weights: dict[str, invariance_stats.IntArray] = {
@@ -3837,8 +3902,9 @@ def run(config: Config, run_dir: RunDir) -> None:
     run adds the text-first token comparison (section 4.5, reported only).
 
     Files of `analysis`, which reads the fit runs `base_run` and `post_run`
-    of one stage (same commit and partitions, every reader, condition and
-    size present). Each table is `{"columns": [...], "rows": [[...]]}`:
+    of one stage (same commit and partitions, no change of the code since
+    that commit, every reader, condition, size and array shape present).
+    Each table is `{"columns": [...], "rows": [[...]]}`:
 
     - `decision.json`: the precondition and the two comparisons of section
       6.4 at both sizes, `N_max` being the confirmatory one;

@@ -945,3 +945,78 @@ def test_ref_against_ref_clean_is_reported_on_every_condition(
         ]
         assert row["estimate"] == pytest.approx(want)
         assert row["low"] <= row["high"]
+
+
+@pytest.fixture
+def code_history(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Any:
+    """A repository with a fit commit and later commits, as the source.
+
+    Returns:
+        Commit by name: `fit`, `results` (only `results/` changed), and one
+        commit per code path (`src`, `pyproject.toml`, `uv.lock`), each on
+        top of `results`.
+    """
+    for variable in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"):
+        monkeypatch.delenv(variable, raising=False)
+    repo = tmp_path / "code"
+    (repo / "src" / "tomography").mkdir(parents=True)
+    files = {
+        "src": repo / "src" / "tomography" / "module.py",
+        "pyproject.toml": repo / "pyproject.toml",
+        "uv.lock": repo / "uv.lock",
+    }
+    for path in files.values():
+        path.write_text("x = 1\n", encoding="utf-8")
+    _git(repo, "init", "-q")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-q", "-m", "code")
+    commits = {"fit": _git(repo, "rev-parse", "HEAD")}
+    (repo / "results").mkdir()
+    (repo / "results" / "fit.json").write_text("{}\n", encoding="utf-8")
+    _git(repo, "add", "results")
+    _git(repo, "commit", "-q", "-m", "results")
+    commits["results"] = _git(repo, "rev-parse", "HEAD")
+    for name, path in files.items():
+        _git(repo, "checkout", "-q", commits["results"])
+        path.write_text("x = 2\n", encoding="utf-8")
+        _git(repo, "commit", "-q", "-am", name)
+        commits[name] = _git(repo, "rev-parse", "HEAD")
+    monkeypatch.setattr(i2, "SOURCE_DIR", repo / "src" / "tomography")
+    return commits
+
+
+@pytest.mark.usefixtures("fake_sizes")
+def test_analysis_refuses_fits_made_with_other_code(
+    tmp_path: Path, code_history: dict[str, str]
+) -> None:
+    fit = code_history["fit"]
+    runs = [
+        _fake_fit_run(tmp_path / "fits", model, sha=fit)
+        for model in i2.STAGE_CHECKPOINTS["A"]
+    ]
+    # The fit commit itself, and a later commit that only adds results.
+    for name in ("fit", "results"):
+        config, run_dir = _analysis_dir(
+            tmp_path / name, *runs, sha=code_history[name]
+        )
+        i2.run(config, run_dir)
+        assert (run_dir.path / "decision.json").exists()
+    for name in ("src", "pyproject.toml", "uv.lock"):
+        config, run_dir = _analysis_dir(
+            tmp_path / name, *runs, sha=code_history[name]
+        )
+        with pytest.raises(ValueError, match="code changed") as error:
+            i2.run(config, run_dir)
+        assert fit in str(error.value)
+        assert not (run_dir.path / "decision.json").exists()
+    # A fit commit the local repository does not hold.
+    unknown = [
+        _fake_fit_run(tmp_path / "unknown", model, sha="c" * 40)
+        for model in i2.STAGE_CHECKPOINTS["A"]
+    ]
+    config, run_dir = _analysis_dir(
+        tmp_path / "unknown-fit", *unknown, sha=code_history["results"]
+    )
+    with pytest.raises(ValueError, match="not in the local repository"):
+        i2.run(config, run_dir)
+    assert not (run_dir.path / "decision.json").exists()
