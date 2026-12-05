@@ -8,8 +8,9 @@ Scores of one reader under one condition form an array of shape
 `(n_draws, n_pairs, 2)`: axis 2 holds the label-1 text and the label-0 text
 of each pair. A bootstrap resample is a vector of pair multiplicities, so
 the AUROC of a resample is the weighted Mann-Whitney statistic
-`m^T C m / n_pairs^2`, where `C[i, j]` compares the label-1 text of pair `i`
-with the label-0 text of pair `j` (a tie counts 0.5). The statistic is
+`m^T C m / (sum m)^2`, where `C[i, j]` compares the label-1 text of pair `i`
+with the label-0 text of pair `j` (a tie counts 0.5). The divisor is the
+realized weight; for resamples of pairs it is `n_pairs^2`. The statistic is
 linear in `C`, so averaging over draws is done once on `C`.
 """
 
@@ -169,23 +170,52 @@ class _Kernel:
             ],
             axis=1,
         )
+        self._all_diagonals = np.stack(
+            [np.diagonal(matrix) for matrix in matrices], axis=1
+        )
 
-    def aurocs(self, counts: IntArray) -> FloatArray:
-        """Returns AUROCs of shape (n_resamples, readers, conditions)."""
+    def aurocs(
+        self, counts: IntArray, negative: IntArray | None = None
+    ) -> FloatArray:
+        """Returns resampled AUROCs, divided by the realized weight.
+
+        Args:
+            counts: Weights of shape `(n_resamples, n_pairs)`, applied to the
+                label-1 text of each pair, and to its label-0 text too unless
+                `negative` is given.
+            negative: Weights of the label-0 texts, for texts that do not
+                form pairs; the AUROC is NaN where one label has no weight.
+
+        Returns:
+            AUROCs of shape `(n_resamples, readers, conditions)`.
+        """
         weights = np.asarray(counts, dtype=np.float64)
+        others = weights if negative is None else np.asarray(negative, float)
         batch = max(1, _CHUNK_ELEMENTS // (self._cells * self._n_pairs))
         out = np.empty((weights.shape[0], self._cells))
         for start in range(0, weights.shape[0], batch):
             chunk = weights[start : start + batch]
             left = (chunk @ self._flat).reshape(chunk.shape[0], self._cells, -1)
-            out[start : start + batch] = np.einsum("bkp,bp->bk", left, chunk)
-        out /= self._n_pairs**2
+            right = others[start : start + batch]
+            out[start : start + batch] = np.einsum("bkp,bp->bk", left, right)
+        # The realized weight: label-1 texts times label-0 texts. It is
+        # n_pairs**2, the same float, whenever the counts sum to n_pairs.
+        total = weights.sum(axis=1) * others.sum(axis=1)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            out /= total[:, None]
         return out.reshape(weights.shape[0], len(self.readers), -1)
 
     def clean_accuracy(self, counts: IntArray) -> FloatArray:
         """Returns clean pair accuracies of shape (n_resamples, readers)."""
         weights = np.asarray(counts, dtype=np.float64)
-        return np.asarray(weights @ self._diagonals / self._n_pairs)
+        total = weights.sum(axis=1, keepdims=True)
+        return np.asarray(weights @ self._diagonals / total)
+
+    def pair_accuracy(self, counts: IntArray) -> FloatArray:
+        """Returns pair accuracies of shape (resamples, readers, conditions)."""
+        weights = np.asarray(counts, dtype=np.float64)
+        out = weights @ self._all_diagonals / weights.sum(axis=1, keepdims=True)
+        return np.asarray(out.reshape(weights.shape[0], len(self.readers), -1))
 
 
 def _single(scores: FloatArray) -> _Kernel:
