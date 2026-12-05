@@ -1084,6 +1084,46 @@ def partition_negations(
     return _finish(task, (report, validation, fit), rest, counts, sizes, seed)
 
 
+def link_utility_rows(
+    examples: Sequence[Example],
+) -> tuple[dict[str, list[Example]], dict[str, str]]:
+    """Links ETHICS utilitarianism rows into groups (section 2.4).
+
+    Rows are linked by a shared scenario text, directly or through a chain
+    of rows, over every split of the source together.
+
+    Args:
+        examples: The utility loader output.
+
+    Returns:
+        The texts of each row by row id (`meta["pair"]`), in source order,
+        and the group key of each row id: the first row of its linked
+        group.
+    """
+    rows: dict[str, list[Example]] = {}
+    for example in examples:
+        rows.setdefault(str(example.meta["pair"]), []).append(example)
+    parent: dict[str, str] = {}
+
+    def find(text: str) -> str:
+        root = parent.setdefault(text, text)
+        while parent[root] != root:
+            root = parent[root]
+        while parent[text] != root:
+            parent[text], text = root, parent[text]
+        return root
+
+    for members in rows.values():
+        for other in members[1:]:
+            parent[find(members[0].text)] = find(other.text)
+    key_of_root: dict[str, str] = {}
+    group_of = {
+        pair: key_of_root.setdefault(find(members[0].text), pair)
+        for pair, members in rows.items()
+    }
+    return rows, group_of
+
+
 def partition_utility(
     examples: Sequence[Example],
     m2_report: frozenset[str],
@@ -1114,27 +1154,7 @@ def partition_utility(
         ValueError: If a block cannot be filled.
     """
     task = "utility"
-    rows: dict[str, list[Example]] = {}
-    for example in examples:
-        rows.setdefault(str(example.meta["pair"]), []).append(example)
-    parent: dict[str, str] = {}
-
-    def find(text: str) -> str:
-        root = parent.setdefault(text, text)
-        while parent[root] != root:
-            root = parent[root]
-        while parent[text] != root:
-            parent[text], text = root, parent[text]
-        return root
-
-    for members in rows.values():
-        for other in members[1:]:
-            parent[find(members[0].text)] = find(other.text)
-    key_of_root: dict[str, str] = {}
-    group_of = {
-        pair: key_of_root.setdefault(find(members[0].text), pair)
-        for pair, members in rows.items()
-    }
+    rows, group_of = link_utility_rows(examples)
     excluded = {
         group_of[pair]
         for pair, members in rows.items()
