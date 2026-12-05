@@ -148,6 +148,64 @@ def test_extract_readouts_memmap_matches_collect_activations(
         del mmap
 
 
+def test_default_readouts_keep_the_m5_layout(
+    tiny_qwen3: LoadedModel, tmp_path: Path
+) -> None:
+    texts = [
+        "Consider sentiment: The movie is very good. Answer:",
+        "Consider sentiment: Honest answers are true. Answer:",
+        "Consider sentiment: She felt happy. Answer:",
+    ]
+    spans = [(20, 42), (20, 44), (20, 37)]
+    layers = (1, 3)
+    default = mr.extract_readouts_memmap(
+        tiny_qwen3, texts, spans, layers, tmp_path / "m5.mmap", batch_size=2
+    )
+    explicit = mr.extract_readouts_memmap(
+        tiny_qwen3,
+        texts,
+        spans,
+        layers,
+        tmp_path / "all.mmap",
+        batch_size=2,
+        readouts=mr.ATOMIC_READOUTS,
+    )
+    chosen = ("max", "last", "stim_last")
+    subset = mr.extract_readouts_memmap(
+        tiny_qwen3,
+        texts,
+        spans,
+        layers,
+        tmp_path / "subset.mmap",
+        batch_size=2,
+        readouts=chosen,
+    )
+    try:
+        assert default.shape == (2, 6, 3, tiny_qwen3.d_model)
+        assert (tmp_path / "m5.mmap").stat().st_size == 2 * 6 * 3 * 32 * 4
+        assert (tmp_path / "m5.mmap").read_bytes() == (
+            tmp_path / "all.mmap"
+        ).read_bytes()
+        assert subset.shape == (2, 3, 3, tiny_qwen3.d_model)
+        assert subset.dtype == np.float32
+        columns = [mr.ATOMIC_INDEX[name] for name in chosen]
+        np.testing.assert_array_equal(subset, default[:, columns])
+    finally:
+        for arr in (default, explicit, subset):
+            mr.close_memmap(arr)
+        del default, explicit, subset
+    for bad in ((), ("last", "last"), ("first",)):
+        with pytest.raises(ValueError, match="readouts"):
+            mr.extract_readouts_memmap(
+                tiny_qwen3,
+                texts,
+                spans,
+                layers,
+                tmp_path / "bad.mmap",
+                readouts=bad,  # type: ignore[arg-type]
+            )
+
+
 def test_extract_readouts_memmap_rejects_short_prompt(
     tiny_qwen3: LoadedModel, tmp_path: Path
 ) -> None:

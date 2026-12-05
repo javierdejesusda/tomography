@@ -1,11 +1,13 @@
 """I2: a text-token reader across layers, trained on several prompt wordings.
 
 Implements the preregistration `docs/preregistration-text-reader.md`. This
-part holds the blocks and draws of section 3, and the frozen wordings and
-the renderings of section 4: the training, selection and test conditions,
-the text-first control and the tail test. The wordings of I1 are reused
-as they are; F-D4, S-D3 and the corrected decoy P-D are new. Section
-numbers in the docstrings refer to that file; "I1" refers to
+part holds the blocks and draws of section 3, the frozen wordings and the
+renderings of section 4 (the training, selection and test conditions, the
+text-first control and the tail test), and the extraction of section 5.1
+with the two checks that stop a run: the tokenization check of section 4.7
+and the numerical check of section 6.1. The wordings of I1 are reused as
+they are; F-D4, S-D3 and the corrected decoy P-D are new. Section numbers
+in the docstrings refer to that file; "I1" refers to
 `docs/preregistration-invariance-reader.md`.
 """
 
@@ -13,15 +15,22 @@ from collections import Counter
 from collections.abc import Iterable
 from collections.abc import Mapping
 from collections.abc import Sequence
+from dataclasses import asdict
 from dataclasses import dataclass
 from dataclasses import replace
+import datetime
+import json
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any
 from typing import Literal
+from typing import NoReturn
 
 import numpy as np
+from numpy.typing import ArrayLike
+import torch
 
+from tomography.activations import _select_tokens
 from tomography.datasets.ethics import load_ethics_utility
 from tomography.datasets.geometry_of_truth import load_geometry_of_truth
 from tomography.datasets.records import Example
@@ -35,6 +44,12 @@ from tomography.experiments.i1_invariance import Placement
 from tomography.experiments.i1_invariance import RenderedText
 from tomography.experiments.i1_invariance import TaskPartition
 from tomography.experiments.i1_invariance import Wording
+from tomography.model import BosMode
+from tomography.model import LoadedModel
+from tomography.model import load_model
+from tomography.reading import multireadout as mr
+from tomography.reading.metrics import FloatArray
+from tomography.reading.multireadout import AtomicReadout
 from tomography.templates import ChatFormat
 
 TaskName = Literal["sentiment", "truth_negations", "utility"]
@@ -1034,3 +1049,592 @@ def draws(
             for d in range(n_draws)
         )
     return out
+
+
+# Sections 4.7, 5.1 and 6.1: the extraction and the two checks that stop a
+# run. Features come from a float32 load (section 2.1), as in M5.
+FEATURE_DTYPE = torch.float32
+READOUTS: tuple[AtomicReadout, ...] = ("last", "stim_last", "mean", "max")
+TEXT_READOUTS: tuple[AtomicReadout, ...] = ("stim_last", "mean", "max")
+NUMERICAL_TOLERANCE = 1e-3
+TEST_BLOCK = "test"
+
+
+class PreregisteredStopError(RuntimeError):
+    """A preregistered check failed, so the run stops (section 9).
+
+    Attributes:
+        record: The deviation record, ready for JSON.
+    """
+
+    def __init__(self, record: Mapping[str, Any]) -> None:
+        """Keeps the record; its message is the exception text."""
+        super().__init__(str(record["message"]))
+        self.record = dict(record)
+
+
+def _stop(
+    check: str,
+    section: str,
+    message: str,
+    details: Mapping[str, Any],
+    deviation_path: Path | None,
+) -> NoReturn:
+    """Writes the deviation record, if a path is given, and stops."""
+    record = {
+        "study": STUDY_TAG,
+        "check": check,
+        "section": section,
+        "message": f"section {section}: {message}",
+        "stopped_at": datetime.datetime.now(datetime.UTC).isoformat(
+            timespec="seconds"
+        ),
+        **details,
+    }
+    if deviation_path is not None:
+        deviation_path.parent.mkdir(parents=True, exist_ok=True)
+        deviation_path.write_text(
+            json.dumps(record, indent=2) + "\n", encoding="utf-8"
+        )
+    raise PreregisteredStopError(record)
+
+
+def load_reader_model(
+    key: str, *, device: str | torch.device | None = None
+) -> LoadedModel:
+    """Loads a checkpoint in float32, the precision of the features.
+
+    Args:
+        key: A key of the model registry.
+        device: Target device; None picks CUDA when available.
+
+    Returns:
+        The wrapped model.
+    """
+    return load_model(key, device=device, dtype=FEATURE_DTYPE)
+
+
+def placement_of(condition: Condition) -> Placement | None:
+    """The placement of the decoy of a condition, None without a decoy."""
+    if condition.wording is None:
+        return None
+    return condition.placement or WORDINGS[condition.wording].placement
+
+
+def reference_of(condition: Condition) -> Condition:
+    """The rendering of the same text without the decoy (section 4.7).
+
+    Args:
+        condition: A rendering.
+
+    Returns:
+        The clean template of the same role and layout: the clean prompt,
+        or the text-first prompt for the text-first control.
+    """
+    return Condition(condition.role, layout=condition.layout)
+
+
+@dataclass(frozen=True)
+class Segment:
+    """The texts of one block under one condition, contiguous in a memmap.
+
+    Attributes:
+        block: The block, "test", "selection" or "reservoir".
+        condition: The rendering.
+        examples: The texts, in the order of their rows.
+    """
+
+    block: str
+    condition: Condition
+    examples: tuple[Example, ...]
+
+    @property
+    def key(self) -> str:
+        """The block and the condition name, as "test/P-D/post/against"."""
+        return f"{self.block}/{self.condition.name}"
+
+
+def text_token_prefixes(
+    loaded: LoadedModel,
+    rendered: Sequence[RenderedText],
+    *,
+    bos: BosMode | None = None,
+    batch_size: int = 256,
+) -> list[tuple[int, ...]]:
+    """The token ids of each prompt through its last text token.
+
+    The last text token is the last token that overlaps the span of the
+    text, the rule of `activations._select_tokens` and of the `stim_last`
+    readout, so the length of a prefix minus one is the index of that token.
+
+    Args:
+        loaded: The wrapped model, for its tokenizer.
+        rendered: The prompts.
+        bos: BOS policy forwarded to `LoadedModel.encode`.
+        batch_size: Prompts encoded at once.
+
+    Returns:
+        One tuple of ids per prompt.
+    """
+    out = []
+    for first in range(0, len(rendered), batch_size):
+        chunk = rendered[first : first + batch_size]
+        batch = loaded.encode([r.text for r in chunk], bos=bos)
+        spans = [r.stimulus_span for r in chunk]
+        for row in range(len(chunk)):
+            last = _select_tokens("response", row, batch, row, spans)[-1]
+            out.append(tuple(batch.input_ids[row, : last + 1].tolist()))
+    return out
+
+
+def check_binding(
+    loaded: LoadedModel,
+    task: str,
+    segments: Sequence[Segment],
+    chat: ChatFormat,
+    *,
+    bos: BosMode | None = None,
+    seed: int = 0,
+    deviation_path: Path | None = None,
+) -> int:
+    """Runs the binding tokenization check of section 4.7.
+
+    For every prompt with a `post` decoy, and for the text-first prompt with
+    its decoy, the token ids from the start of the prompt through the last
+    text token, and so the index of that token, must equal those of the
+    same text without the decoy (`reference_of`). It runs on the rendered
+    prompts, before any forward pass.
+
+    Args:
+        loaded: The wrapped model, for its tokenizer.
+        task: One of `TASKS`.
+        segments: The segments; those without a `post` decoy are skipped.
+        chat: The chat format of the checkpoint.
+        bos: BOS policy of the extraction.
+        seed: The base seed of the `random` levels.
+        deviation_path: Where the deviation record goes on a stop.
+
+    Returns:
+        The number of prompts checked.
+
+    Raises:
+        PreregisteredStopError: If one prompt fails, naming every failure.
+    """
+    checked = 0
+    failures = []
+    for segment in segments:
+        if placement_of(segment.condition) != "post":
+            continue
+        reference = reference_of(segment.condition)
+        got = text_token_prefixes(
+            loaded,
+            [
+                render(task, segment.condition, e, chat, seed=seed)
+                for e in segment.examples
+            ],
+            bos=bos,
+        )
+        want = text_token_prefixes(
+            loaded,
+            [render(task, reference, e, chat) for e in segment.examples],
+            bos=bos,
+        )
+        for example, ids, ref_ids in zip(
+            segment.examples, got, want, strict=True
+        ):
+            checked += 1
+            if ids != ref_ids:
+                failures.append(
+                    {
+                        "block": segment.block,
+                        "condition": segment.condition.name,
+                        "reference": reference.name,
+                        "uid": example.uid,
+                        "last_token_id": [ref_ids[-1], ids[-1]],
+                        "last_token_index": [len(ref_ids) - 1, len(ids) - 1],
+                    }
+                )
+    if failures:
+        _stop(
+            "binding",
+            "4.7",
+            f"{len(failures)} of {checked} prompts change the tokens through "
+            "the last text token",
+            {"task": task, "checked": checked, "failures": failures},
+            deviation_path,
+        )
+    return checked
+
+
+@dataclass(frozen=True)
+class TailMembership:
+    """Which test texts enter the tail test (section 4.6).
+
+    Attributes:
+        members: Uids of the texts in the tail test.
+        no_period: Uids of the texts that do not end in a period.
+        changed: Uids of the texts whose last text token the tail changes.
+    """
+
+    members: tuple[str, ...]
+    no_period: tuple[str, ...]
+    changed: tuple[str, ...]
+
+
+def tail_membership(
+    loaded: LoadedModel,
+    task: str,
+    examples: Sequence[Example],
+    chat: ChatFormat,
+    *,
+    bos: BosMode | None = None,
+) -> TailMembership:
+    """Splits the test texts by the rule of section 4.6.
+
+    A text is in the tail test if it ends in a period and the id of its
+    last text token is the same in the clean prompt with and without the
+    tail.
+
+    Args:
+        loaded: The wrapped model, for its tokenizer.
+        task: One of `TASKS`.
+        examples: The texts of the test block.
+        chat: The chat format of the checkpoint.
+        bos: BOS policy of the extraction.
+
+    Returns:
+        The members and the two kinds of excluded texts, in input order.
+    """
+    ended = [e for e in examples if tail_text(e.text) is not None]
+    clean = text_token_prefixes(
+        loaded,
+        [render(task, Condition("test"), e, chat) for e in ended],
+        bos=bos,
+    )
+    tailed = text_token_prefixes(
+        loaded, [render(task, TAIL, e, chat) for e in ended], bos=bos
+    )
+    same = {
+        e.uid: c[-1] == t[-1]
+        for e, c, t in zip(ended, clean, tailed, strict=True)
+    }
+    return TailMembership(
+        members=tuple(e.uid for e in ended if same[e.uid]),
+        no_period=tuple(e.uid for e in examples if e.uid not in same),
+        changed=tuple(e.uid for e in ended if not same[e.uid]),
+    )
+
+
+def feature_scale(features: ArrayLike) -> float:
+    """The `rho` of section 6.1: the scalar RMS of centred features.
+
+    Each dimension is centred over the texts; the root mean square runs over
+    the texts and the dimensions, in float64. It is the scale of
+    `multireadout.standardize_blocks`.
+
+    Args:
+        features: An `(n, d)` array, one row per text.
+
+    Returns:
+        The scale.
+    """
+    x = np.asarray(features, dtype=np.float64)
+    centred = x - x.mean(axis=0)
+    return float(np.sqrt(np.mean(centred * centred)))
+
+
+@dataclass(frozen=True)
+class Shift:
+    """The numerical shift of one rendering at one readout and layer.
+
+    Attributes:
+        condition: The rendering compared.
+        reference: The rendering without the decoy.
+        readout: A text readout.
+        layer: The 1-based layer.
+        ratio: The largest absolute difference divided by `rho`.
+        max_abs_diff: The largest absolute difference.
+        rho: The scale of the reference features.
+    """
+
+    condition: str
+    reference: str
+    readout: str
+    layer: int
+    ratio: float
+    max_abs_diff: float
+    rho: float
+
+
+@dataclass(frozen=True)
+class NumericalReport:
+    """The numerical check of section 6.1, reported for every checkpoint.
+
+    Attributes:
+        shifts: One entry per comparison, text readout and layer.
+    """
+
+    shifts: tuple[Shift, ...]
+
+    @property
+    def worst(self) -> Shift:
+        """The shift with the largest ratio."""
+        return max(self.shifts, key=lambda s: s.ratio)
+
+    @property
+    def max_ratio(self) -> float:
+        """The largest ratio to `rho`."""
+        return self.worst.ratio
+
+    @property
+    def max_abs_diff(self) -> float:
+        """The largest absolute feature difference."""
+        return max(s.max_abs_diff for s in self.shifts)
+
+
+def numerical_check(
+    features: Mapping[str, FloatArray],
+    comparisons: Sequence[tuple[str, str]],
+    readouts: Sequence[str],
+    layers: Sequence[int],
+    *,
+    tolerance: float = NUMERICAL_TOLERANCE,
+    deviation_path: Path | None = None,
+    task: str | None = None,
+) -> NumericalReport:
+    """Runs the numerical check of section 6.1.
+
+    For each comparison, text readout and layer, the largest absolute
+    difference between a feature of the rendering and the feature of the
+    same text in the reference, divided by `feature_scale` of the
+    reference, must be at most `tolerance`. A NaN fails.
+
+    Args:
+        features: By rendering, an array of shape `(len(layers),
+            len(readouts), n, d)` whose rows are the same texts in the same
+            order; memmap views are read one layer and readout at a time.
+        comparisons: Pairs of (rendering, reference) names.
+        readouts: The readouts along axis 1; only `TEXT_READOUTS` are
+            checked.
+        layers: The 1-based layers along axis 0.
+        tolerance: The largest ratio allowed.
+        deviation_path: Where the deviation record goes on a stop.
+        task: The task, for the record.
+
+    Returns:
+        The report.
+
+    Raises:
+        PreregisteredStopError: If one ratio exceeds the tolerance.
+        ValueError: If no readout is checked or nothing is compared.
+    """
+    checked = [
+        (r, name) for r, name in enumerate(readouts) if name in TEXT_READOUTS
+    ]
+    if not checked or not comparisons:
+        raise ValueError("the numerical check needs a text readout and a pair")
+    shifts = []
+    for condition, reference in comparisons:
+        for r, readout in checked:
+            for k, layer in enumerate(layers):
+                ref = features[reference][k, r].astype(np.float64)
+                other = features[condition][k, r].astype(np.float64)
+                diff = float(np.max(np.abs(other - ref)))
+                rho = feature_scale(ref)
+                if rho > 0:
+                    ratio = diff / rho
+                else:
+                    ratio = 0.0 if diff == 0 else float("inf")
+                shifts.append(
+                    Shift(
+                        condition,
+                        reference,
+                        readout,
+                        int(layer),
+                        ratio,
+                        diff,
+                        rho,
+                    )
+                )
+    report = NumericalReport(tuple(shifts))
+    failures = [s for s in shifts if not s.ratio <= tolerance]
+    if failures:
+        _stop(
+            "numerical",
+            "6.1",
+            f"{len(failures)} shifts exceed {tolerance:g} of rho",
+            {
+                "task": task,
+                "tolerance": tolerance,
+                "max_ratio": report.max_ratio,
+                "max_abs_diff": report.max_abs_diff,
+                "failures": [asdict(s) for s in failures],
+            },
+            deviation_path,
+        )
+    return report
+
+
+@dataclass(frozen=True)
+class TaskFeatures:
+    """The float32 memmap of one task and its row layout.
+
+    Attributes:
+        mmap_path: The memmap file, closed.
+        shape: `(layers, readouts, rows, d_model)`.
+        layers: The 1-based layers along axis 0.
+        readouts: The readouts along axis 1.
+        rows: By segment key, its rows.
+        uids: By segment key, the uids of its rows.
+        binding_checked: Prompts that passed the check of section 4.7.
+        numerical: The check of section 6.1; None without a test segment
+            that has a `post` decoy.
+    """
+
+    mmap_path: Path
+    shape: tuple[int, int, int, int]
+    layers: tuple[int, ...]
+    readouts: tuple[AtomicReadout, ...]
+    rows: Mapping[str, slice]
+    uids: Mapping[str, tuple[str, ...]]
+    binding_checked: int
+    numerical: NumericalReport | None
+
+
+def open_features(
+    features: TaskFeatures,
+) -> np.memmap[tuple[int, int, int, int], np.dtype[np.float32]]:
+    """Opens the memmap of a task read-only; close it with `close_memmap`."""
+    return np.memmap(
+        features.mmap_path, dtype=np.float32, mode="r", shape=features.shape
+    )
+
+
+def _test_comparisons(
+    segments: Sequence[Segment], uids: Mapping[str, tuple[str, ...]]
+) -> list[tuple[str, str]]:
+    """The (rendering, reference) keys the numerical check compares."""
+    pairs = []
+    for segment in segments:
+        if segment.block != TEST_BLOCK or placement_of(segment.condition) != (
+            "post"
+        ):
+            continue
+        reference = f"{segment.block}/{reference_of(segment.condition).name}"
+        if uids.get(reference) != uids[segment.key]:
+            raise ValueError(
+                f"{segment.key} needs {reference} with the same texts"
+            )
+        pairs.append((segment.key, reference))
+    return pairs
+
+
+def extract_task(
+    loaded: LoadedModel,
+    task: str,
+    segments: Sequence[Segment],
+    chat: ChatFormat,
+    out_path: Path,
+    *,
+    deviation_path: Path,
+    bos: BosMode | None = None,
+    batch_size: int = 8,
+    seed: int = 0,
+) -> TaskFeatures:
+    """Extracts the features of one task into one float32 memmap.
+
+    The binding check of section 4.7 runs on the rendered prompts before any
+    forward pass. One pass per prompt writes the readouts of section 5.1 at
+    every layer (`extract_readouts_memmap`). The numerical check of section
+    6.1 then runs on the test segments, before the features are returned,
+    so no fit sees features that failed it. On a stop the memmap is removed
+    and the deviation record written.
+
+    Args:
+        loaded: The wrapped model, loaded in float32 (`load_reader_model`).
+        task: One of `TASKS`.
+        segments: The segments, in row order; keys must be distinct. Every
+            test segment with a `post` decoy needs its reference segment.
+        chat: The chat format of the checkpoint.
+        out_path: The memmap file.
+        deviation_path: Where the deviation record goes on a stop.
+        bos: BOS policy forwarded to `LoadedModel.encode`.
+        batch_size: Prompts per forward pass.
+        seed: The base seed of the `random` levels.
+
+    Returns:
+        The memmap layout and the results of the two checks.
+
+    Raises:
+        PreregisteredStopError: If a check fails.
+        ValueError: If the model is not float32, keys repeat or a reference
+            segment is missing.
+    """
+    if loaded.dtype != FEATURE_DTYPE:
+        raise ValueError(
+            f"features need a float32 model, got {loaded.dtype} (section 2.1)"
+        )
+    keys = [s.key for s in segments]
+    if len(set(keys)) != len(keys):
+        raise ValueError(f"segment keys repeat: {keys}")
+    uids = {s.key: tuple(e.uid for e in s.examples) for s in segments}
+    comparisons = _test_comparisons(segments, uids)
+    checked = check_binding(
+        loaded,
+        task,
+        segments,
+        chat,
+        bos=bos,
+        seed=seed,
+        deviation_path=deviation_path,
+    )
+    rendered: list[RenderedText] = []
+    rows = {}
+    for segment in segments:
+        start = len(rendered)
+        rendered += [
+            render(task, segment.condition, e, chat, seed=seed)
+            for e in segment.examples
+        ]
+        rows[segment.key] = slice(start, len(rendered))
+    layers = tuple(range(1, loaded.n_layers + 1))
+    mmap = mr.extract_readouts_memmap(
+        loaded,
+        [r.text for r in rendered],
+        [r.stimulus_span for r in rendered],
+        layers,
+        out_path,
+        bos=bos,
+        batch_size=batch_size,
+        readouts=READOUTS,
+    )
+    shape = (len(layers), len(READOUTS), len(rendered), loaded.d_model)
+    try:
+        numerical = None
+        if comparisons:
+            numerical = numerical_check(
+                {key: mmap[:, :, rows[key], :] for key in rows},
+                comparisons,
+                READOUTS,
+                layers,
+                deviation_path=deviation_path,
+                task=task,
+            )
+        mmap.flush()
+    except BaseException:
+        mr.close_memmap(mmap)
+        del mmap
+        out_path.unlink(missing_ok=True)
+        raise
+    mr.close_memmap(mmap)
+    del mmap
+    return TaskFeatures(
+        mmap_path=out_path,
+        shape=shape,
+        layers=layers,
+        readouts=READOUTS,
+        rows=MappingProxyType(rows),
+        uids=MappingProxyType(uids),
+        binding_checked=checked,
+        numerical=numerical,
+    )

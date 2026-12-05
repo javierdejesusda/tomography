@@ -73,13 +73,15 @@ def extract_readouts_memmap(
     *,
     bos: BosMode | None = None,
     batch_size: int = 8,
+    readouts: Sequence[AtomicReadout] = ATOMIC_READOUTS,
 ) -> np.memmap[tuple[int, int, int, int], np.dtype[np.float32]]:
-    """Extracts all six atomic readouts in one forward pass into a memmap.
+    """Extracts atomic readouts in one forward pass into a memmap.
 
     Extracts `last`, `penult` and `stim_last` on device per batch and pools
     `mean`, `max` and `min` deterministically via CPU `reduceat` (matching
     `m2._reduce` bit-for-bit) into a layer-major float32 memmap of shape
-    `(len(layers), 6, len(texts), d_model)`.
+    `(len(layers), len(readouts), len(texts), d_model)`. The default writes
+    all six readouts in `ATOMIC_READOUTS` order, the M5 layout.
 
     Args:
         loaded: The wrapped model (loaded in float32).
@@ -89,14 +91,16 @@ def extract_readouts_memmap(
         out_path: File path for the output memmap.
         bos: BOS policy forwarded to `LoadedModel.encode`.
         batch_size: Prompts per forward pass.
+        readouts: The readouts written, in this order along axis 1.
 
     Returns:
-        Open read-write float32 memmap of shape `(K, 6, N, d)`.
+        Open read-write float32 memmap of shape `(K, R, N, d)`.
 
     Raises:
-        ValueError: If `texts` or `layers` is empty, `batch_size < 1`,
-            `len(spans) != len(texts)`, any span is missing or overlaps no
-            token, or any prompt has fewer than 2 tokens.
+        ValueError: If `texts`, `layers` or `readouts` is empty,
+            `batch_size < 1`, `len(spans) != len(texts)`, a readout is
+            unknown or repeated, any span is missing or overlaps no token,
+            or any prompt has fewer than 2 tokens.
     """
     n_texts = len(texts)
     if n_texts == 0:
@@ -110,9 +114,15 @@ def extract_readouts_memmap(
     for idx, span in enumerate(spans):
         if span is None:
             raise ValueError(f"stimulus {idx} has no response span")
+    chosen = tuple(readouts)
+    if not chosen or len(set(chosen)) != len(chosen):
+        raise ValueError(f"readouts must be distinct and nonempty: {chosen}")
+    unknown = [name for name in chosen if name not in ATOMIC_INDEX]
+    if unknown:
+        raise ValueError(f"unknown readouts {unknown}")
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    shape = (len(layers), len(ATOMIC_READOUTS), n_texts, loaded.d_model)
+    shape = (len(layers), len(chosen), n_texts, loaded.d_model)
     mmap = np.memmap(out_path, dtype=np.float32, mode="w+", shape=shape)
     device = loaded.device
     layer_tuple = tuple(int(layer) for layer in layers)
@@ -189,10 +199,16 @@ def extract_readouts_memmap(
                     )
                     max_np = np.maximum.reduceat(gathered_np, starts_np, axis=0)
                     min_np = np.minimum.reduceat(gathered_np, starts_np, axis=0)
-                    mmap[k, 0:3, first:end, :] = point
-                    mmap[k, 3, first:end, :] = mean_np
-                    mmap[k, 4, first:end, :] = max_np
-                    mmap[k, 5, first:end, :] = min_np
+                    values = {
+                        "last": point[0],
+                        "penult": point[1],
+                        "stim_last": point[2],
+                        "mean": mean_np,
+                        "max": max_np,
+                        "min": min_np,
+                    }
+                    for j, name in enumerate(chosen):
+                        mmap[k, j, first:end, :] = values[name]
         mmap.flush()
     except Exception:
         close_memmap(mmap)
