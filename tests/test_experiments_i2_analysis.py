@@ -52,9 +52,23 @@ RUN_TESTS = _load_run_module()
 study = RUN_TESTS.study
 
 
+def _fake_pairs(task: str, block: str) -> list[list[str]]:
+    """The uid pairs of a fake block, as `I2Partition.item_ids` stores them."""
+    if block == "test":
+        return [[f"{task}-{i}a", f"{task}-{i}b"] for i in range(N_TEST)]
+    return [[f"{task}-s{i}a", f"{task}-s{i}b"] for i in range(N_SELECTION)]
+
+
 def _fake_partitions() -> dict[str, Any]:
     return {
-        task: {"counts": {"test": N_TEST}, "test_units": FAKE_UNITS[task]}
+        task: {
+            "blocks": {
+                block: {"pairs": _fake_pairs(task, block)}
+                for block in ("test", "selection")
+            },
+            "counts": {"test_pairs": N_TEST, "selection_pairs": N_SELECTION},
+            "test_units": FAKE_UNITS[task],
+        }
         for task in i2.TASKS
     }
 
@@ -75,12 +89,8 @@ def _task_arrays(
     members = np.zeros((N_TEST, 2), dtype=bool)
     members[:4] = True
     arrays: dict[str, np.ndarray[Any, Any]] = {
-        "test_pairs": np.array(
-            [[f"{task}-{i}a", f"{task}-{i}b"] for i in range(N_TEST)]
-        ),
-        "selection_pairs": np.array(
-            [[f"{task}-s{i}a", f"{task}-s{i}b"] for i in range(N_SELECTION)]
-        ),
+        "test_pairs": np.array(_fake_pairs(task, "test")),
+        "selection_pairs": np.array(_fake_pairs(task, "selection")),
         "tail_members": members,
     }
     first = FAKE_SIZES[task][0][0]
@@ -814,6 +824,44 @@ def test_analysis_refuses_arrays_that_do_not_hold_the_declared_counts(
     assert not (run_dir.path / "decision.json").exists()
 
 
+def _drop_last_pair(block: str) -> Any:
+    """Drops the last pair of a block from its uids and every score array."""
+    linked = {
+        "test": ("test.", "tail.", "test_pairs", "tail_members"),
+        "selection": ("selection.", "selection_pairs"),
+    }[block]
+
+    def edit(arrays: dict[str, np.ndarray[Any, Any]]) -> None:
+        for key in [k for k in arrays if k.startswith(linked)]:
+            axis = 0 if key.endswith(("_pairs", "_members")) else 1
+            arrays[key] = np.delete(arrays[key], -1, axis=axis)
+
+    return edit
+
+
+@pytest.mark.usefixtures("fake_sizes")
+@pytest.mark.parametrize("block", ["selection", "test"])
+def test_analysis_refuses_pairs_that_differ_from_the_declared_partition(
+    tmp_path: Path, block: str
+) -> None:
+    # Pairs and scores are cut together, so every shape agrees with the
+    # uids in the score file; only partitions.json still has every pair.
+    base, post = _stage_runs(tmp_path, "A")
+    edit = _edit_arrays("sentiment", _drop_last_pair(block))
+    broken = _without(post, tmp_path, "cut", edit)
+    arrays = RunDir.open(broken).read_arrays("scores_sentiment")
+    assert (
+        len(arrays[f"{block}_pairs"])
+        == len(_fake_pairs("sentiment", block)) - 1
+    )
+    config, run_dir = _analysis_dir(tmp_path, base, broken)
+    with pytest.raises(
+        ValueError, match=rf"{block}_pairs .* partitions\.json declares"
+    ):
+        i2.run(config, run_dir)
+    assert not (run_dir.path / "decision.json").exists()
+
+
 def _tail_rows(run_dir: RunDir, model: str, task: str) -> list[dict[str, Any]]:
     return [
         r
@@ -876,11 +924,33 @@ def test_nan_tail_scores_of_members_never_become_numbers(
 
 
 @pytest.mark.usefixtures("fake_sizes")
-def test_the_512_pair_size_enters_no_rule(tmp_path: Path) -> None:
+def test_the_512_pair_size_enters_no_rule(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    verdicts: list[tuple[float, float]] = []
+    stage_outcome = trs.stage_outcome
+
+    def spy(
+        precondition: bool,
+        comparison_1: invariance_stats.PooledEffect,
+        comparison_2: invariance_stats.PooledEffect,
+    ) -> trs.Verdict:
+        verdicts.append((comparison_1.estimate, comparison_2.estimate))
+        return stage_outcome(precondition, comparison_1, comparison_2)
+
+    monkeypatch.setattr(trs, "stage_outcome", spy)
     base, post = _stage_runs(tmp_path, "A")
     config, run_dir = _analysis_dir(tmp_path, base, post)
     i2.run(config, run_dir)
     rows = _table(run_dir, "decision")
+    # The rules of section 6.4 are applied once, to the N_max decision.
+    assert verdicts == [
+        tuple(
+            r["estimate"]
+            for r in rows
+            if r["size"] == "N_max" and r["rule"] != "precondition"
+        )
+    ]
     small = [r for r in rows if r["size"] == "512"]
     assert [r["rule"] for r in small] == [
         "precondition",
@@ -894,6 +964,17 @@ def test_the_512_pair_size_enters_no_rule(tmp_path: Path) -> None:
         assert row["low"] is not None
     for row in small[1:]:
         assert None not in (row["estimate"], row["high"])
+    # The per-case statistics stay at 512 (sections 6.3 and 6.5).
+    cases = [r for r in _table(run_dir, "cases") if r["size_label"] == "512"]
+    assert len(cases) == 6
+    for case in cases:
+        for key in (
+            "holm_reject_1",
+            "holm_reject_2",
+            "no_loss",
+            "reaches_margin",
+        ):
+            assert isinstance(case[key], bool)
     confirmatory = [r for r in rows if r["size"] == "N_max"]
     assert confirmatory[0]["tested"] is True
     assert all(r["outcome"] is not None for r in confirmatory)

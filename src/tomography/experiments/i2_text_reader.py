@@ -3007,14 +3007,28 @@ class _FitRun:
         return int(self.index["conditions"][task]["test"].index(condition))
 
 
-def _check_fit_task(fit: _FitRun, task: str, arrays: Arrays) -> None:
+def _check_fit_task(
+    fit: _FitRun, task: str, arrays: Arrays, declared: Mapping[str, Any]
+) -> None:
     """Refuses scores of a task with a missing condition, size or array.
 
-    Every array must hold the declared draws (one for the shuffled
-    control), the pairs of `test_pairs` or `selection_pairs` and the
-    conditions of `scores.json`. The tail arrays are needed only when a
-    test text is in the tail test; without one, the writer stores none and
-    the tail test is reported as unavailable (section 9).
+    `test_pairs` and `selection_pairs` must hold, in order, the pairs of
+    the test and selection blocks that the partition record of the fit
+    run declares. Every array must hold the declared draws (one for the
+    shuffled control), those pairs and the conditions of `scores.json`.
+    The tail arrays are needed only when a test text is in the tail test;
+    without one, the writer stores none and the tail test is reported as
+    unavailable (section 9).
+
+    Args:
+        fit: The fit run.
+        task: The task.
+        arrays: The arrays of `scores_<task>.npz`.
+        declared: The entry of the task in the `partitions.json` of the
+            fit run.
+
+    Raises:
+        ValueError: On any missing or mismatched part.
     """
     where = f"{fit.model} {task}"
     want = [[n, d] for n, d in DRAW_SIZES[task]]
@@ -3033,6 +3047,16 @@ def _check_fit_task(fit: _FitRun, task: str, arrays: Arrays) -> None:
     absent = [key for key in uids if key not in arrays]
     if absent:
         raise ValueError(f"{where}: the score file lacks {absent}")
+    for block in ("test", "selection"):
+        key = f"{block}_pairs"
+        want = declared["blocks"][block]["pairs"]
+        stored = np.asarray(arrays[key], dtype=str)
+        if stored.tolist() != want:
+            raise ValueError(
+                f"{where}: {key} holds {len(stored)} pairs that differ from"
+                f" the {len(want)} {block} pairs partitions.json declares, in"
+                " order (sections 3.2 and 3.3)"
+            )
     n_test, n_sel = len(arrays["test_pairs"]), len(arrays["selection_pairs"])
     shapes: dict[str, tuple[int, ...]] = {
         "test_pairs": (n_test, 2),
@@ -3095,8 +3119,9 @@ def _read_fit_run(run: RunDir) -> _FitRun:
         checks=cast(dict[str, Any], run.read_json("checks")),
         arrays={t: run.read_arrays(f"scores_{t}") for t in TASKS},
     )
+    partitions = cast(dict[str, Any], run.read_json("partitions"))
     for task in TASKS:
-        _check_fit_task(fit, task, fit.arrays[task])
+        _check_fit_task(fit, task, fit.arrays[task], partitions[task])
     return fit
 
 
@@ -3162,6 +3187,9 @@ class _Stage:
     ) -> None:
         """Runs the decision of the stage at the size of a rank.
 
+        Only `N_max` enters a rule (section 6.1), so the verdict of section
+        6.4 is applied at `N_max` alone; at 512 pairs it is None.
+
         Args:
             fits: The base and the post-trained fit runs.
             units: The units of each test block.
@@ -3174,6 +3202,9 @@ class _Stage:
         self.label = SIZE_LABELS[rank]
         self.size: dict[str, int] = {t: DRAW_SIZES[t][rank][0] for t in TASKS}
         self.decision = self._stage_test(self._endpoint)
+        self.verdict = (
+            self.decision.verdict() if self.label == CONFIRMATORY else None
+        )
         self.tests = {(t.checkpoint, t.task): t for t in self.decision.cases}
 
     def _endpoint(self, fit: _FitRun, task: str, reader: str) -> tr.Scores:
@@ -3242,12 +3273,12 @@ class _Stage:
         Only `N_max` enters a rule (section 6.1): at 512 pairs the rows hold
         the estimates and intervals, with no test, pass or outcome.
         """
-        d = self.decision
-        rule = self.label == CONFIRMATORY
+        d, verdict = self.decision, self.verdict
+        rule = verdict is not None
         common = {
             "size": self.label,
             "confirmatory": rule,
-            "outcome": d.outcome if rule else None,
+            "outcome": verdict.outcome if verdict else None,
         }
         lows = [t.delta_0.interval[0] for t in d.cases]
         rows = [
@@ -3261,9 +3292,14 @@ class _Stage:
                 "passed": d.precondition if rule else None,
             }
         ]
+        passes = (
+            (verdict.comparison_1, verdict.comparison_2)
+            if verdict
+            else (None, None)
+        )
         for name, pooled, passed in (
-            ("comparison_1", d.comparison_1, d.comparison_1_passed),
-            ("comparison_2", d.comparison_2, d.comparison_2_passed),
+            ("comparison_1", d.comparison_1, passes[0]),
+            ("comparison_2", d.comparison_2, passes[1]),
         ):
             rows.append(
                 {
@@ -3784,13 +3820,9 @@ def _analysis(run_dir: RunDir, config: Config) -> None:
     outcomes = {}
     for rank, label in enumerate(SIZE_LABELS):
         analysed = _Stage(fits, units, weights, rank)
-        d = analysed.decision
-        if label == CONFIRMATORY:
+        if analysed.verdict is not None:
             outcomes[label] = outcome_record(
-                d.precondition,
-                trs.Verdict(
-                    d.comparison_1_passed, d.comparison_2_passed, d.outcome
-                ),
+                analysed.decision.precondition, analysed.verdict
             )
         for name, (_, rows_of) in _ANALYSIS_TABLES.items():
             tables[name] += rows_of(analysed)

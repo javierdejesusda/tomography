@@ -302,7 +302,7 @@ def test_precondition_needs_every_case() -> None:
     )
 
     assert held.precondition
-    assert held.outcome == trs.NEW_READER
+    assert held.verdict().outcome == trs.NEW_READER
     assert [case.no_loss for case in failed.cases] == [
         True,
         False,
@@ -312,9 +312,7 @@ def test_precondition_needs_every_case() -> None:
         True,
     ]
     assert not failed.precondition
-    assert failed.comparison_1_passed is None
-    assert failed.comparison_2_passed is None
-    assert failed.outcome == trs.NO_CLAIM
+    assert failed.verdict() == (None, None, trs.NO_CLAIM)
     assert failed.comparison_1.estimate == pytest.approx(0.1)
 
 
@@ -331,10 +329,42 @@ def test_stage_without_the_margin_is_an_analysis_result() -> None:
 
     assert result.comparison_2.estimate == pytest.approx(0.015)
     assert result.comparison_2.above_zero
-    assert result.comparison_1_passed
-    assert result.comparison_2_passed is False
-    assert result.outcome == trs.ANALYSIS
+    assert result.verdict() == (True, False, trs.ANALYSIS)
     assert not any(case.reaches_margin for case in result.cases)
+
+
+def test_stage_test_applies_the_rules_only_when_asked(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[bool] = []
+    stage_outcome = trs.stage_outcome
+
+    def spy(
+        precondition: bool,
+        comparison_1: inv_stats.PooledEffect,
+        comparison_2: inv_stats.PooledEffect,
+    ) -> trs.Verdict:
+        calls.append(precondition)
+        return stage_outcome(precondition, comparison_1, comparison_2)
+
+    monkeypatch.setattr(trs, "stage_outcome", spy)
+    cases = stage_cases(
+        {
+            (checkpoint, task): flat_task(task, ls=(0.9, 0.785))
+            for checkpoint in CHECKPOINTS
+            for task in trs.TASKS
+        }
+    )
+
+    result = trs.stage_test(cases, n_resamples=20)
+
+    # Estimates, intervals and per-case tests need no verdict (6.1).
+    assert calls == []
+    assert result.comparison_2.estimate == pytest.approx(0.015)
+    assert result.verdict() == stage_outcome(
+        result.precondition, result.comparison_1, result.comparison_2
+    )
+    assert calls == [True]
 
 
 def test_pooled_mean_shares_resamples() -> None:

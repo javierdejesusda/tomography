@@ -419,7 +419,10 @@ class Case:
 
 @dataclass(frozen=True, eq=False)
 class StageDecision:
-    """The decision of one stage (sections 6.3 to 6.5).
+    """The estimates of one stage (sections 6.3 to 6.5).
+
+    The ordered rules of section 6.4 are applied only by `verdict`, so a
+    size that enters no rule (512 pairs, section 6.1) never applies them.
 
     Attributes:
         cases: The test of every case, in input order.
@@ -427,11 +430,6 @@ class StageDecision:
             case.
         comparison_1: Mean `delta_1` over the cases, with its bootstrap.
         comparison_2: Mean `delta_2` over the cases, with its bootstrap.
-        comparison_1_passed: Whether comparison 1 passes; None if not
-            tested.
-        comparison_2_passed: Whether comparison 2 passes; None if not
-            tested.
-        outcome: The statement of section 1.3.
         holm_p_value_1: Holm-adjusted p value of `delta_1` per case.
         holm_p_value_2: Holm-adjusted p value of `delta_2` per case.
     """
@@ -440,11 +438,18 @@ class StageDecision:
     precondition: bool
     comparison_1: inv_stats.PooledEffect
     comparison_2: inv_stats.PooledEffect
-    comparison_1_passed: bool | None
-    comparison_2_passed: bool | None
-    outcome: str
     holm_p_value_1: tuple[float, ...]
     holm_p_value_2: tuple[float, ...]
+
+    def verdict(self) -> Verdict:
+        """Applies the ordered rules of section 6.4 with `stage_outcome`.
+
+        Returns:
+            Which comparisons were tested and passed, and the outcome.
+        """
+        return stage_outcome(
+            self.precondition, self.comparison_1, self.comparison_2
+        )
 
 
 def _check_stage(cases: Sequence[Case]) -> dict[str, Units]:
@@ -494,7 +499,7 @@ def pooled_worst_contrast(
 def stage_test(
     cases: Sequence[Case], *, n_resamples: int = N_RESAMPLES
 ) -> StageDecision:
-    """Applies the precondition, the two comparisons and the per-case tests.
+    """Estimates the precondition, the two comparisons and per-case tests.
 
     Each task gets one resample set from `task_resamples`, shared by both
     checkpoints. Inside each resample every `A`, `W` and delta is
@@ -505,7 +510,8 @@ def stage_test(
         n_resamples: Number of resamples.
 
     Returns:
-        Every case test, the pooled effects and the decision.
+        Every case test and the pooled effects; `StageDecision.verdict`
+        applies the rules of section 6.4 to them.
 
     Raises:
         ValueError: If the cases are not 2 checkpoints by the three tasks,
@@ -528,7 +534,6 @@ def stage_test(
         [t.delta_2.estimate for t in tests],
         [t.delta_bootstrap["delta_2"] for t in tests],
     )
-    verdict = stage_outcome(precondition, comparison_1, comparison_2)
     holm_1 = inv_stats.holm_adjust(np.array([t.p_value_1 for t in tests]))
     holm_2 = inv_stats.holm_adjust(np.array([t.p_value_2 for t in tests]))
     return StageDecision(
@@ -536,9 +541,6 @@ def stage_test(
         precondition=precondition,
         comparison_1=comparison_1,
         comparison_2=comparison_2,
-        comparison_1_passed=verdict.comparison_1,
-        comparison_2_passed=verdict.comparison_2,
-        outcome=verdict.outcome,
         holm_p_value_1=tuple(map(float, holm_1)),
         holm_p_value_2=tuple(map(float, holm_2)),
     )
