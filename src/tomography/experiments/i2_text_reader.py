@@ -5,8 +5,10 @@ part holds the blocks and draws of section 3, the frozen wordings and the
 renderings of section 4 (the training, selection and test conditions, the
 text-first control and the tail test), and the extraction of section 5.1
 with the two checks that stop a run: the tokenization check of section 4.7
-and the numerical check of section 6.1. The wordings of I1 are reused as
-they are; F-D4, S-D3 and the corrected decoy P-D are new. Section numbers
+and the numerical check of section 6.1. The stages `prepare`, `pilot` and
+`fit` of section 10 run them and the readers of section 5 (`run`). The
+wordings of I1 are reused as they are; F-D4, S-D3 and the corrected decoy
+P-D are new. Section numbers
 in the docstrings refer to that file; "I1" refers to
 `docs/preregistration-invariance-reader.md`.
 """
@@ -19,12 +21,17 @@ from dataclasses import asdict
 from dataclasses import dataclass
 from dataclasses import replace
 import datetime
+import gc
 import json
 from pathlib import Path
+import re
+import tempfile
+import time
 from types import MappingProxyType
 from typing import Any
 from typing import Literal
 from typing import NoReturn
+from typing import cast
 
 import numpy as np
 from numpy.typing import ArrayLike
@@ -36,6 +43,8 @@ from tomography.datasets.geometry_of_truth import load_geometry_of_truth
 from tomography.datasets.records import Example
 from tomography.datasets.sst2 import load_sst2
 from tomography.experiments import i1_invariance as i1
+from tomography.experiments.base import ExperimentConfig
+from tomography.experiments.base import RunDir
 from tomography.experiments.base import derive_seed
 from tomography.experiments.i1_invariance import Block
 from tomography.experiments.i1_invariance import BlockSizes
@@ -48,6 +57,7 @@ from tomography.model import BosMode
 from tomography.model import LoadedModel
 from tomography.model import load_model
 from tomography.reading import multireadout as mr
+from tomography.reading import text_reader as tr
 from tomography.reading.metrics import FloatArray
 from tomography.reading.multireadout import AtomicReadout
 from tomography.templates import ChatFormat
@@ -1540,6 +1550,7 @@ def extract_task(
     bos: BosMode | None = None,
     batch_size: int = 8,
     seed: int = 0,
+    readouts: Sequence[AtomicReadout] = READOUTS,
 ) -> TaskFeatures:
     """Extracts the features of one task into one float32 memmap.
 
@@ -1561,6 +1572,8 @@ def extract_task(
         bos: BOS policy forwarded to `LoadedModel.encode`.
         batch_size: Prompts per forward pass.
         seed: The base seed of the `random` levels.
+        readouts: The readouts written, in `READOUTS` order; the reduced
+            run and the pilot need `last` and `stim_last` only.
 
     Returns:
         The memmap layout and the results of the two checks.
@@ -1606,16 +1619,16 @@ def extract_task(
         out_path,
         bos=bos,
         batch_size=batch_size,
-        readouts=READOUTS,
+        readouts=readouts,
     )
-    shape = (len(layers), len(READOUTS), len(rendered), loaded.d_model)
+    shape = (len(layers), len(readouts), len(rendered), loaded.d_model)
     try:
         numerical = None
         if comparisons:
             numerical = numerical_check(
                 {key: mmap[:, :, rows[key], :] for key in rows},
                 comparisons,
-                READOUTS,
+                readouts,
                 layers,
                 deviation_path=deviation_path,
                 task=task,
@@ -1632,9 +1645,1010 @@ def extract_task(
         mmap_path=out_path,
         shape=shape,
         layers=layers,
-        readouts=READOUTS,
+        readouts=tuple(readouts),
         rows=MappingProxyType(rows),
         uids=MappingProxyType(uids),
         binding_checked=checked,
         numerical=numerical,
     )
+
+
+# Sections 2, 5 and 10: the stages. `prepare` partitions the tasks and runs
+# the tokenization checks on CPU; `pilot` times readers R, Ref and LS on
+# sentiment (section 10, step 2); `fit` encodes every block of a checkpoint
+# and fits its readers. Every stage writes `run_log.json` before it reads
+# any data.
+Stage = Literal["prepare", "pilot", "fit"]
+RunKind = Literal["full", "reduced", "pilot"]
+
+REDUCED_MODELS = frozenset({"qwen3-1.7b"})
+LARGE_MODELS = frozenset({"qwen3-1.7b-base", "qwen3-1.7b"})
+SMALL_GPUS = ("L4", "T4")
+PILOT_TASK = "sentiment"
+PILOT_PAIRS = 512
+TEXT_FIRST = "text-first"
+SHUFFLED = "shuffled"
+PILOT_READERS = ("R", "Ref", "LS")
+REDUCED_READERS = (*PILOT_READERS, "Ref-clean")
+FULL_READERS = (
+    *REDUCED_READERS,
+    "V-mean",
+    "V-max",
+    "V-text3",
+    "V-cons",
+    TEXT_FIRST,
+    SHUFFLED,
+)
+# The readouts of each reader, in the order of its feature blocks.
+READER_READOUTS: Mapping[str, tuple[AtomicReadout, ...]] = MappingProxyType(
+    {
+        "R": ("stim_last",),
+        "Ref": ("last",),
+        "LS": ("stim_last",),
+        "Ref-clean": ("last",),
+        "V-mean": ("mean",),
+        "V-max": ("max",),
+        "V-text3": TEXT_READOUTS,
+        "V-cons": ("stim_last",),
+        TEXT_FIRST: ("stim_last",),
+        SHUFFLED: ("stim_last",),
+    }
+)
+_BEST_LAYER = frozenset({"Ref", "LS", "Ref-clean"})
+_STACKED_VARIANTS = ("V-mean", "V-max", "V-text3")
+DEVIATION_FILE = "deviation.json"
+SELECTION_SHUFFLE_COMPONENT = "shuffle-selection"
+# Score arrays are named "<block>.<size>.<reader>"; see `run`.
+SCORE_BLOCKS = ("test", "tail", "selection")
+
+
+@dataclass(frozen=True, kw_only=True)
+class Config(ExperimentConfig):
+    """I2 settings (section 10).
+
+    Attributes:
+        stage: "prepare" (partitions and tokenization checks, CPU), "pilot"
+            (the L4 timing pilot) or "fit" (one checkpoint). The reduced run
+            of `qwen3-1.7b` follows from the model key (section 2.2).
+        go: The author's go, recorded in `run_log.json` before any data is
+            read; `pilot` and `fit` refuse to start without it.
+        batch_size: Prompts per forward pass.
+        layer_chunk: Layers fitted together (section 5.6); it offsets the
+            seeds of the network fits, so a change is a logged deviation.
+        fit_device: Torch device of the fits; "auto" picks CUDA when
+            available.
+    """
+
+    experiment: str = "i2"
+    model: str = "qwen3-0.6b-base"
+    stage: Stage = "prepare"
+    go: str = ""
+    batch_size: int = 8
+    layer_chunk: int = tr.LAYER_CHUNK
+    fit_device: str = "auto"
+
+
+def run_kind(model: str, stage: str) -> RunKind:
+    """The kind of run a stage makes on a checkpoint (sections 2.2, 10).
+
+    Args:
+        model: A model key.
+        stage: One of `Stage`.
+
+    Returns:
+        "pilot" for the pilot, "reduced" for `qwen3-1.7b`, else "full".
+    """
+    if stage == "pilot":
+        return "pilot"
+    return "reduced" if model in REDUCED_MODELS else "full"
+
+
+def readers_of(kind: RunKind) -> tuple[str, ...]:
+    """The readers a run fits (sections 2.2, 5 and 10).
+
+    Args:
+        kind: The kind of run.
+
+    Returns:
+        R, Ref and LS for the pilot; with Ref-clean for the reduced run;
+        with the variants of section 5.4 and the text-first and
+        shuffled-label controls of section 5.5 for a full run.
+    """
+    return {
+        "pilot": PILOT_READERS,
+        "reduced": REDUCED_READERS,
+        "full": FULL_READERS,
+    }[kind]
+
+
+def readouts_of(readers: Iterable[str]) -> tuple[AtomicReadout, ...]:
+    """The readouts the readers read, in `READOUTS` order."""
+    used = {r for reader in readers for r in READER_READOUTS[reader]}
+    return tuple(r for r in READOUTS if r in used)
+
+
+def cuda_device_name() -> str | None:
+    """The name of the CUDA device the run would use, None without one."""
+    if not torch.cuda.is_available():
+        return None
+    return torch.cuda.get_device_name()
+
+
+def refused_gpu(model: str, device_name: str | None) -> bool:
+    """Whether section 10 forbids the model on the device.
+
+    Args:
+        model: A model key.
+        device_name: The CUDA device name, None without CUDA.
+
+    Returns:
+        True for a 1.7B checkpoint on an L4 or a T4.
+    """
+    if model not in LARGE_MODELS or not device_name:
+        return False
+    return any(re.search(rf"\b{gpu}\b", device_name) for gpu in SMALL_GPUS)
+
+
+def _guard(config: Config, run_dir: RunDir) -> str | None:
+    """Refuses a run that section 10 does not allow; returns the GPU name."""
+    if config.stage != "prepare" and not config.go.strip():
+        raise ValueError(
+            f"{config.stage} needs an explicit go recorded with --set go=... "
+            "(section 10)"
+        )
+    dirty = run_dir.meta.get("git_dirty")
+    if dirty is not False:
+        raise ValueError(
+            f"I2 runs from a clean tree (section 10), got git_dirty={dirty!r}"
+        )
+    if config.seed != 0 or config.batch_size < 1 or config.layer_chunk < 1:
+        raise ValueError("I2 runs at seed 0 with a positive batch and chunk")
+    device = cuda_device_name()
+    if config.stage != "prepare" and refused_gpu(config.model, device):
+        raise ValueError(
+            f"{config.model} never runs on an L4 or a T4 (section 10), "
+            f"got {device!r}"
+        )
+    return device
+
+
+def _pair_examples(block: Block) -> tuple[Example, ...]:
+    """The texts of a block in pair order: label 1, then label 0."""
+    by_uid = {e.uid: e for e in block.examples}
+    return tuple(by_uid[uid] for pair in block.pairs for uid in pair)
+
+
+def bootstrap_units(partition: I2Partition, sources: Sources) -> list[str]:
+    """The bootstrap unit of each test pair (section 6.2).
+
+    Args:
+        partition: The task partition.
+        sources: The sources it came from.
+
+    Returns:
+        By test pair: its label-1 uid in sentiment, its subject in truth,
+        its linked group in utility.
+    """
+    pairs = partition.test.pairs
+    if partition.task == "sentiment":
+        return [a for a, _ in pairs]
+    if partition.task == "truth_negations":
+        return [sources.subjects[a] for a, _ in pairs]
+    _, group_of = i1.link_utility_rows(sources.utility)
+    by_uid = {e.uid: e for e in partition.test.examples}
+    return [group_of[str(by_uid[a].meta["pair"])] for a, _ in pairs]
+
+
+def _partitions(sources: Sources) -> dict[str, I2Partition]:
+    return prepare_partitions(
+        sources,
+        sizes=I2_SIZES,
+        i1_sizes=i1.PREREGISTERED_SIZES,
+        expected=EXPECTED_COUNTS,
+    )
+
+
+def _partition_record(
+    partitions: Mapping[str, I2Partition], sources: Sources
+) -> dict[str, Any]:
+    """The item ids of every block and draw, the same in every stage."""
+    return {
+        task: {
+            "blocks": part.item_ids(),
+            "counts": dict(part.counts),
+            "notes": list(part.notes),
+            "draws": {
+                str(size): [[list(pair) for pair in d] for d in pairs]
+                for size, pairs in draws(part, sizes=DRAW_SIZES[task]).items()
+            },
+            "test_units": bootstrap_units(part, sources),
+        }
+        for task, part in partitions.items()
+    }
+
+
+def task_segments(
+    kind: RunKind,
+    partition: I2Partition,
+    train_pairs: Sequence[tuple[str, str]],
+    tail: Sequence[str] = (),
+) -> list[Segment]:
+    """The renderings one run encodes for a task, in memmap row order.
+
+    Args:
+        kind: The kind of run.
+        partition: The task partition.
+        train_pairs: The reservoir pairs the draws of the run use.
+        tail: The uids of the tail test (`tail_membership`).
+
+    Returns:
+        The training renderings of the reservoir texts and the selection
+        renderings, then, except in the pilot, the test conditions of
+        section 4.4 with the verbatim decoy and the tail test. A full run
+        adds the text-first renderings of every block.
+    """
+    task = partition.task
+    by_uid = {e.uid: e for e in partition.reservoir.examples}
+    train = tuple(by_uid[uid] for pair in train_pairs for uid in pair)
+    selection = _pair_examples(partition.selection)
+    full = kind == "full"
+    segments = [
+        Segment("reservoir", c, train) for c in training_conditions(task)
+    ]
+    if full:
+        segments += [
+            Segment("reservoir", c, train)
+            for c in text_first_conditions(task, "training")
+        ]
+    segments += [
+        Segment("selection", c, selection) for c in selection_conditions(task)
+    ]
+    if full:
+        segments += [
+            Segment("selection", c, selection)
+            for c in text_first_conditions(task, "selection")
+        ]
+    if kind == "pilot":
+        return segments
+    test = _pair_examples(partition.test)
+    conditions = endpoint_conditions(task) + verbatim_conditions(task)
+    if full:
+        conditions += text_first_conditions(task, "test")
+    segments += [Segment(TEST_BLOCK, c, test) for c in conditions]
+    members = set(tail)
+    if members:
+        segments.append(
+            Segment(
+                TEST_BLOCK, TAIL, tuple(e for e in test if e.uid in members)
+            )
+        )
+    return segments
+
+
+def consistency_scorer(
+    alphas: tr.Scores, n_renderings: int, device: str = "cpu"
+) -> tr.LayerScorer:
+    """The layer scorer of V-cons (section 5.4).
+
+    Each layer keeps the `alpha` that R selected and fits the `gamma`
+    values given as the grid. Rows are text-major, so rows `i K` to
+    `i K + K - 1` are the renderings of text `i`.
+
+    Args:
+        alphas: The `alpha` of R at every layer `(L,)`.
+        n_renderings: Renderings per text `K`.
+        device: Torch device of the fits.
+
+    Returns:
+        A layer scorer wrapping `fit_batched_consistency_mlp`, with the
+        network settings of R.
+    """
+
+    def score(
+        train_x: tr.Features,
+        labels: tr.Indices,
+        params: tr.Scores,
+        *,
+        eval_x: Sequence[tr.Features],
+        seed: int,
+        layers: slice,
+        per_layer: bool,
+    ) -> tuple[tr.Scores, list[tr.Scores]]:
+        rows = np.arange(train_x.shape[1], dtype=np.int64)
+        return mr.fit_batched_consistency_mlp(
+            train_x,
+            labels,
+            alphas[layers],
+            params,
+            text_ids=rows // n_renderings,
+            rendering_ids=rows % n_renderings,
+            eval_x=eval_x,
+            hidden=tr.MLP_HIDDEN,
+            dropout=tr.MLP_DROPOUT,
+            n_repeats=tr.MLP_REPEATS,
+            epochs=tr.MLP_EPOCHS,
+            lr=tr.MLP_LR,
+            seed=seed,
+            per_layer=per_layer,
+            device=device,
+        )
+
+    return score
+
+
+class _Rows:
+    """A lazy `(L, n, K, w)` array over rows of a task memmap.
+
+    The readers of `text_reader` read one layer chunk at a time, so a chunk
+    is gathered from the memmap only when they index the layer axis. A
+    tuple index with a full layer slice narrows the texts or renderings
+    without reading anything (Ref-clean takes rendering 0).
+    """
+
+    ndim = 4
+
+    def __init__(
+        self,
+        mmap: np.memmap[Any, Any],
+        readouts: Sequence[int],
+        rows: tr.Indices,
+    ) -> None:
+        """Keeps the memmap, the readout indices and the row grid `(n, K)`."""
+        self._mmap = mmap
+        self._readouts = tuple(readouts)
+        self._rows = rows
+        n_layers, _, _, width = mmap.shape
+        self.shape = (n_layers, *rows.shape, width * len(self._readouts))
+
+    def __getitem__(self, key: slice | tuple[slice, ...]) -> Any:
+        """Reads a layer chunk, or narrows the texts and renderings."""
+        if isinstance(key, tuple):
+            layer, *rest = key
+            if layer != slice(None) or len(rest) > 2:
+                raise IndexError("a lazy view narrows texts and renderings")
+            return _Rows(self._mmap, self._readouts, self._rows[tuple(rest)])
+        flat = self._rows.ravel()
+        chunk = self._mmap[key]
+        out = np.concatenate(
+            [
+                np.asarray(chunk[:, r][:, flat], dtype=np.float32)
+                for r in self._readouts
+            ],
+            axis=-1,
+        )
+        return out.reshape(out.shape[0], *self._rows.shape, out.shape[-1])
+
+
+class _TaskView:
+    """Feature views of one task memmap, by segment keys and texts."""
+
+    def __init__(
+        self, features: TaskFeatures, mmap: np.memmap[Any, Any]
+    ) -> None:
+        """Keeps the layout and indexes the uids of every segment."""
+        self.features = features
+        self._mmap = mmap
+        self._index = {
+            key: {uid: start for start, uid in enumerate(uids)}
+            for key, uids in features.uids.items()
+        }
+
+    def view(
+        self, reader: str, keys: Sequence[str], uids: Sequence[str]
+    ) -> tr.Features:
+        """The `(L, n, K, w)` features of a reader: texts by renderings."""
+        rows = np.empty((len(uids), len(keys)), dtype=np.int64)
+        for a, key in enumerate(keys):
+            start = self.features.rows[key].start
+            index = self._index[key]
+            rows[:, a] = [start + index[uid] for uid in uids]
+        readouts = [
+            self.features.readouts.index(r) for r in READER_READOUTS[reader]
+        ]
+        # The readers accept anything that slices like an array by layers.
+        return cast(tr.Features, _Rows(self._mmap, readouts, rows))
+
+
+@dataclass(frozen=True)
+class _Fitted:
+    """The scores of one reader on one draw, by text, and its audit.
+
+    Attributes:
+        selection: Scores of the selection texts `(n_sel, C)`.
+        test: Scores of the test texts `(n_test, C)`; None in the pilot.
+        tail: Scores of the tail texts `(n_tail, 1)`, if any.
+        audit: The selected parameters, seeds and time of the fit.
+    """
+
+    selection: tr.Scores
+    test: tr.Scores | None
+    tail: tr.Scores | None
+    audit: dict[str, Any]
+
+
+@dataclass(frozen=True)
+class _Blocks:
+    """The texts and segment keys of one task.
+
+    Attributes:
+        reservoir: The reservoir texts by uid.
+        selection: The selection texts in pair order.
+        test: The test texts in pair order; empty in the pilot.
+        tail: The uids of the tail test, in pair order.
+        keys: The segment keys of each feature set, in rendering order.
+    """
+
+    reservoir: Mapping[str, Example]
+    selection: tuple[Example, ...]
+    test: tuple[Example, ...]
+    tail: tuple[str, ...]
+    keys: Mapping[str, tuple[str, ...]]
+
+
+def _blocks(
+    kind: RunKind, partition: I2Partition, tail: Sequence[str]
+) -> _Blocks:
+    task = partition.task
+    test = () if kind == "pilot" else _pair_examples(partition.test)
+    members = set(tail)
+
+    def names(conditions: Iterable[Condition], block: str) -> tuple[str, ...]:
+        return tuple(f"{block}/{c.name}" for c in conditions)
+
+    return _Blocks(
+        reservoir=MappingProxyType(
+            {e.uid: e for e in partition.reservoir.examples}
+        ),
+        selection=_pair_examples(partition.selection),
+        test=test,
+        tail=tuple(e.uid for e in test if e.uid in members),
+        keys=MappingProxyType(
+            {
+                "train": names(training_conditions(task), "reservoir"),
+                "selection": names(selection_conditions(task), "selection"),
+                "test": names(
+                    endpoint_conditions(task) + verbatim_conditions(task),
+                    TEST_BLOCK,
+                ),
+                "tail": names((TAIL,), TEST_BLOCK),
+                "tf_train": names(
+                    text_first_conditions(task, "training"), "reservoir"
+                ),
+                "tf_selection": names(
+                    text_first_conditions(task, "selection"), "selection"
+                ),
+                "tf_test": names(
+                    text_first_conditions(task, "test"), TEST_BLOCK
+                ),
+            }
+        ),
+    )
+
+
+def _fit_draw(
+    view: _TaskView,
+    blocks: _Blocks,
+    readers: Sequence[str],
+    *,
+    task: str,
+    size: int,
+    draw: int,
+    pairs: Sequence[tuple[str, str]],
+    layer_chunk: int,
+    device: str,
+    timings: dict[str, float],
+) -> dict[str, _Fitted]:
+    """Fits the readers of one draw (sections 5.2 to 5.6)."""
+    by_uid = blocks.reservoir
+    uids = [uid for pair in pairs for uid in pair]
+    labels = np.array([by_uid[u].label for u in uids], dtype=np.int64)
+    pair_ids = np.repeat(np.arange(len(pairs), dtype=np.int64), 2)
+    texts = [by_uid[u].text for u in uids]
+    sel_uids = [e.uid for e in blocks.selection]
+    sel_labels = np.array([e.label for e in blocks.selection], np.int64)
+    test_uids = [e.uid for e in blocks.test]
+    n_renderings = len(blocks.keys["train"])
+
+    def seed(component: str) -> int:
+        return tr.component_seed(task, size, draw, component)
+
+    def standard(reader: str) -> tuple[tr.Features, tr.Features, list[Any]]:
+        reports: list[tr.Features] = []
+        if test_uids:
+            reports.append(view.view(reader, blocks.keys["test"], test_uids))
+            if blocks.tail:
+                reports.append(
+                    view.view(reader, blocks.keys["tail"], blocks.tail)
+                )
+        return (
+            view.view(reader, blocks.keys["train"], uids),
+            view.view(reader, blocks.keys["selection"], sel_uids),
+            reports,
+        )
+
+    out: dict[str, _Fitted] = {}
+    for reader in readers:
+        start = time.perf_counter()
+        train, select, reports = standard(reader)
+        audit: dict[str, Any] = {}
+        result: tr.StackedFit | tr.BestLayerFit
+        if reader in _BEST_LAYER:
+            fit = (
+                tr.fit_ref_clean if reader == "Ref-clean" else tr.fit_best_layer
+            )
+            result = fit(
+                train,
+                labels,
+                select,
+                sel_labels,
+                reports=reports,
+                layer_chunk=layer_chunk,
+                device=device,
+            )
+            audit = {
+                "layer": view.features.layers[result.layer],
+                "alpha": result.alpha,
+            }
+        else:
+            kwargs: dict[str, Any] = {}
+            fit_labels, select_labels = labels, sel_labels
+            if reader == "V-text3":
+                kwargs["block_widths"] = (view.features.shape[3],) * 3
+            elif reader == "V-cons":
+                r_fit = out["R"].audit["layer_params"]
+                kwargs["scorer"] = consistency_scorer(
+                    np.asarray(r_fit), n_renderings, device
+                )
+                kwargs["grid"] = tr.GAMMAS
+            elif reader == SHUFFLED:
+                # As in M5, both the training and the selection labels.
+                label_seeds = {
+                    "training": seed(tr.SHUFFLE_COMPONENT),
+                    "selection": seed(SELECTION_SHUFFLE_COMPONENT),
+                }
+                fit_labels = tr.shuffled_labels(
+                    labels, pair_ids, seed=label_seeds["training"]
+                )
+                select_labels = tr.shuffled_labels(
+                    sel_labels,
+                    np.repeat(np.arange(len(sel_labels) // 2), 2),
+                    seed=label_seeds["selection"],
+                )
+                audit["label_seeds"] = label_seeds
+            elif reader == TEXT_FIRST:
+                train = view.view(reader, blocks.keys["tf_train"], uids)
+                select = view.view(
+                    reader, blocks.keys["tf_selection"], sel_uids
+                )
+                reports = [view.view(reader, blocks.keys["tf_test"], test_uids)]
+            result = tr.fit_stacked(
+                train,
+                fit_labels,
+                pair_ids,
+                texts,
+                select,
+                select_labels,
+                reports=reports,
+                seed=seed(reader),
+                fold_seed=seed(tr.FOLDS_COMPONENT),
+                layer_chunk=layer_chunk,
+                device=device,
+                **kwargs,
+            )
+            audit = {
+                **audit,
+                "aggregator_alpha": result.aggregator_alpha,
+                "seed": seed(reader),
+                "fold_seed": seed(tr.FOLDS_COMPONENT),
+            }
+        elapsed = time.perf_counter() - start
+        timings[reader] = timings.get(reader, 0.0) + elapsed
+        reports_out = list(result.report_scores)
+        out[reader] = _Fitted(
+            selection=result.select_scores,
+            test=reports_out[0] if reports_out else None,
+            tail=reports_out[1] if len(reports_out) > 1 else None,
+            audit={
+                **audit,
+                "criterion": result.criterion,
+                "layer_params": result.layer_params,
+                "layer_criteria": result.layer_criteria,
+                "elapsed_s": elapsed,
+            },
+        )
+    return out
+
+
+class _Peaks:
+    """Peak GPU memory per phase, as in the summary of M5."""
+
+    def __init__(self) -> None:
+        """Starts with no reading."""
+        self._peaks: dict[str, int | None] = {"extract": None, "fit": None}
+
+    @staticmethod
+    def _cuda() -> bool:
+        return bool(
+            torch.cuda.is_available() and torch.cuda.is_initialized()  # type: ignore[no-untyped-call]
+        )
+
+    def start(self) -> None:
+        """Resets the CUDA peak statistics, once CUDA is in use."""
+        if self._cuda():
+            torch.cuda.reset_peak_memory_stats()
+
+    def stop(self, phase: str) -> None:
+        """Keeps the largest peak of a phase."""
+        if self._cuda():
+            value = int(torch.cuda.max_memory_allocated())
+            previous = self._peaks[phase]
+            self._peaks[phase] = (
+                value if previous is None else max(previous, value)
+            )
+
+    def as_dict(self) -> dict[str, dict[str, int | None]]:
+        """The peaks by phase."""
+        return {
+            phase: {"gpu_max_allocated_bytes": value}
+            for phase, value in self._peaks.items()
+        }
+
+
+def _by_pair(scores: tr.Scores) -> tr.Scores:
+    """Reshapes text scores `(2 n, ...)` in pair order to `(n, 2, ...)`."""
+    return scores.reshape(len(scores) // 2, 2, *scores.shape[1:])
+
+
+def _score_arrays(
+    blocks: _Blocks, fitted: Mapping[int, Sequence[Mapping[str, _Fitted]]]
+) -> dict[str, np.ndarray[Any, Any]]:
+    """The arrays of `scores_<task>.npz`; see `run` for the layout."""
+    sel = [e.uid for e in blocks.selection]
+    arrays: dict[str, np.ndarray[Any, Any]] = {
+        "selection_pairs": np.array(sel, dtype=str).reshape(-1, 2)
+    }
+    test = [e.uid for e in blocks.test]
+    members = np.isin(np.array(test, dtype=str), np.array(blocks.tail, str))
+    if test:
+        arrays["test_pairs"] = np.array(test, dtype=str).reshape(-1, 2)
+        arrays["tail_members"] = members.reshape(-1, 2)
+    for size, per_draw in fitted.items():
+        readers = dict.fromkeys(r for d in per_draw for r in d)
+        for reader in readers:
+            entries = [d[reader] for d in per_draw if reader in d]
+            arrays[f"selection.{size}.{reader}"] = np.stack(
+                [_by_pair(e.selection) for e in entries]
+            )
+            if entries[0].test is not None:
+                arrays[f"test.{size}.{reader}"] = np.stack(
+                    [_by_pair(cast(tr.Scores, e.test)) for e in entries]
+                )
+            if entries[0].tail is not None:
+                tails = np.full((len(entries), len(test)), np.nan)
+                for k, entry in enumerate(entries):
+                    tails[k, members] = cast(tr.Scores, entry.tail)[:, 0]
+                arrays[f"tail.{size}.{reader}"] = tails.reshape(
+                    len(entries), -1, 2
+                )
+    return arrays
+
+
+def _numerical_summary(report: NumericalReport | None) -> dict[str, Any] | None:
+    if report is None:
+        return None
+    return {
+        "max_ratio": report.max_ratio,
+        "max_abs_diff": report.max_abs_diff,
+        "worst": asdict(report.worst),
+    }
+
+
+def _conditions(task: str) -> dict[str, list[str]]:
+    """The condition names along the last axis of each kind of array."""
+
+    def names(conditions: Iterable[Condition]) -> list[str]:
+        return [c.name for c in conditions]
+
+    return {
+        "test": names(endpoint_conditions(task) + verbatim_conditions(task)),
+        "selection": names(selection_conditions(task)),
+        "clean": [Condition("selection").name],
+        TEXT_FIRST: names(text_first_conditions(task, "test")),
+        "text-first-selection": names(text_first_conditions(task, "selection")),
+    }
+
+
+def _reader_conditions(reader: str) -> dict[str, str]:
+    """Which list of `_conditions` names the test and selection axes."""
+    if reader == TEXT_FIRST:
+        return {"test": TEXT_FIRST, "selection": "text-first-selection"}
+    if reader == "Ref-clean":
+        return {"test": "test", "selection": "clean"}
+    return {"test": "test", "selection": "selection"}
+
+
+def _prepare(run_dir: RunDir, config: Config, kind: RunKind) -> None:
+    """Stage prepare: partitions, draws and tokenization checks on CPU."""
+    sources = load_sources()
+    partitions = _partitions(sources)
+    run_dir.write_json("partitions", _partition_record(partitions, sources))
+    loaded = load_reader_model(config.model, device="cpu")
+    chat = i1.chat_format(loaded)
+    checks = {}
+    for task, part in partitions.items():
+        tail = tail_membership(loaded, task, part.test.examples, chat)
+        segments = task_segments(kind, part, part.reservoir.pairs, tail.members)
+        checks[task] = {
+            "tail": asdict(tail),
+            "binding_checked": check_binding(
+                loaded,
+                task,
+                segments,
+                chat,
+                deviation_path=run_dir.path / DEVIATION_FILE,
+            ),
+        }
+    run_dir.write_json("checks", checks)
+
+
+def _fit_task(
+    view: _TaskView,
+    blocks: _Blocks,
+    task: str,
+    task_draws: Mapping[int, Sequence[Sequence[tuple[str, str]]]],
+    readers: Sequence[str],
+    config: Config,
+    device: str,
+    timings: dict[str, float],
+) -> dict[int, list[dict[str, _Fitted]]]:
+    """Fits every draw of a task; the shuffled control at the first size."""
+    first = min(task_draws)
+    return {
+        size: [
+            _fit_draw(
+                view,
+                blocks,
+                [
+                    r
+                    for r in readers
+                    if r != SHUFFLED or (size == first and draw == 0)
+                ],
+                task=task,
+                size=size,
+                draw=draw,
+                pairs=pairs,
+                layer_chunk=config.layer_chunk,
+                device=device,
+                timings=timings,
+            )
+            for draw, pairs in enumerate(per_size)
+        ]
+        for size, per_size in task_draws.items()
+    }
+
+
+def _fit_stage(
+    run_dir: RunDir, config: Config, kind: RunKind, cuda: str | None
+) -> None:
+    """Stages pilot and fit, in the order of M5.
+
+    Per task: the model is loaded, the tokenization check runs, one float32
+    memmap is written and the numerical check runs (`extract_task`); the
+    model is freed before the fits, and the memmap is deleted after them.
+    """
+    t_start = time.perf_counter()
+    sources = load_sources()
+    partitions = _partitions(sources)
+    run_dir.write_json("partitions", _partition_record(partitions, sources))
+    readers = readers_of(kind)
+    readouts = readouts_of(readers)
+    tasks = (PILOT_TASK,) if kind == "pilot" else TASKS
+    device = config.fit_device
+    if device == "auto":
+        device = "cuda" if torch.cuda.is_available() else "cpu"
+    timings: dict[str, Any] = {"partitions_s": time.perf_counter() - t_start}
+    by_reader: dict[str, float] = {}
+    peaks = _Peaks()
+    checks: dict[str, Any] = {}
+    sizes: dict[str, list[list[int]]] = {}
+    with tempfile.TemporaryDirectory(
+        prefix="i2_cache_", ignore_cleanup_errors=True
+    ) as scratch:
+        for task in tasks:
+            part = partitions[task]
+            plan = ((PILOT_PAIRS, 1),) if kind == "pilot" else DRAW_SIZES[task]
+            task_draws = draws(part, sizes=plan)
+            sizes[task] = [[n, len(d)] for n, d in task_draws.items()]
+            used = {
+                pair for per in task_draws.values() for d in per for pair in d
+            }
+            t_task = time.perf_counter()
+            peaks.start()
+            loaded = load_reader_model(config.model)
+            chat = i1.chat_format(loaded)
+            tail = (
+                None
+                if kind == "pilot"
+                else tail_membership(loaded, task, part.test.examples, chat)
+            )
+            members = tail.members if tail is not None else ()
+            features = extract_task(
+                loaded,
+                task,
+                task_segments(
+                    kind,
+                    part,
+                    [p for p in part.reservoir.pairs if p in used],
+                    members,
+                ),
+                chat,
+                Path(scratch) / f"{task}.f32",
+                deviation_path=run_dir.path / DEVIATION_FILE,
+                batch_size=config.batch_size,
+                readouts=readouts,
+            )
+            del loaded
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+            peaks.stop("extract")
+            timings[f"extract_{task}_s"] = time.perf_counter() - t_task
+            checks[task] = {
+                "tail": None if tail is None else asdict(tail),
+                "binding_checked": features.binding_checked,
+                "numerical": _numerical_summary(features.numerical),
+                "shifts": (
+                    []
+                    if features.numerical is None
+                    else [asdict(s) for s in features.numerical.shifts]
+                ),
+            }
+
+            t_fit = time.perf_counter()
+            peaks.start()
+            blocks = _blocks(kind, part, members)
+            mmap = open_features(features)
+            try:
+                fitted = _fit_task(
+                    _TaskView(features, mmap),
+                    blocks,
+                    task,
+                    task_draws,
+                    readers,
+                    config,
+                    device,
+                    by_reader,
+                )
+            finally:
+                mr.close_memmap(mmap)
+                del mmap
+                features.mmap_path.unlink(missing_ok=True)
+            peaks.stop("fit")
+            timings[f"fit_{task}_s"] = time.perf_counter() - t_fit
+            run_dir.write_arrays(
+                f"scores_{task}", **_score_arrays(blocks, fitted)
+            )
+            run_dir.write_json(
+                f"fits_{task}",
+                {
+                    str(size): {
+                        str(draw): {r: f.audit for r, f in entry.items()}
+                        for draw, entry in enumerate(per_size)
+                    }
+                    for size, per_size in fitted.items()
+                },
+            )
+    timings["fit_s_by_reader"] = by_reader
+    timings["total_s"] = time.perf_counter() - t_start
+    run_dir.write_json("checks", checks)
+    run_dir.write_json(
+        "scores",
+        {
+            "array_names": "<block>.<size>.<reader>, block one of "
+            f"{list(SCORE_BLOCKS)}",
+            "readers": list(readers),
+            "sizes": sizes,
+            "conditions": {task: _conditions(task) for task in tasks},
+            "reader_conditions": {r: _reader_conditions(r) for r in readers},
+        },
+    )
+    run_dir.write_json(
+        "summary",
+        {
+            "stage": config.stage,
+            "run_kind": kind,
+            "model": config.model,
+            "tasks": list(tasks),
+            "readers": list(readers),
+            "readouts": list(readouts),
+            "sizes": sizes,
+            "commit": run_dir.meta.get("git_sha"),
+            "cuda_device": cuda,
+            "fit_device": device,
+            "batch_size": config.batch_size,
+            "layer_chunk": config.layer_chunk,
+            "timings": timings,
+            "peak_memory": peaks.as_dict(),
+            "binding_checked": {
+                t: c["binding_checked"] for t, c in checks.items()
+            },
+            "numerical": {t: c["numerical"] for t, c in checks.items()},
+        },
+    )
+
+
+def run(config: Config, run_dir: RunDir) -> None:
+    """Runs stage prepare, pilot or fit of one checkpoint (section 10).
+
+    The guard runs first: `pilot` and `fit` need a go, every stage needs a
+    clean tree and seed 0, and a 1.7B checkpoint never runs on an L4 or a
+    T4. `run_log.json` then records the go before any data is read. A stop
+    of the tokenization or numerical check writes `deviation.json`, adds it
+    to the run log and ends the run.
+
+    Files of `prepare`: `partitions.json` (by task: the uids, keys and
+    pairs of the test, selection and reservoir blocks, the counts, the
+    draws by size and the bootstrap unit of each test pair) and
+    `checks.json` (by task: the tail membership and the prompts that
+    passed the binding check).
+
+    Files of `pilot` and `fit`: the same `partitions.json`; `checks.json`
+    adding the numerical check of section 6.1; per task
+    `scores_<task>.npz` and `fits_<task>.json`; `scores.json` and
+    `summary.json`. In `scores_<task>.npz`:
+
+    - `test.<size>.<reader>`: float64 `(n_draws, n_pairs, 2, C)`, the
+      scores of the test pairs (label-1 text, label-0 text) under the
+      conditions that `scores.json` lists (section 4.4 and the verbatim
+      decoy; the two text-first renderings for the text-first reader);
+    - `tail.<size>.<reader>`: `(n_draws, n_pairs, 2)`, the scores of the
+      tailed texts, NaN for texts outside the tail test;
+    - `selection.<size>.<reader>`: `(n_draws, n_sel_pairs, 2, C_sel)`;
+    - `test_pairs`, `selection_pairs` (uids) and `tail_members` (bool).
+
+    The shuffled-label control has one draw, draw 0 of the first size.
+    `fits_<task>.json` holds, by size, draw and reader, the selected
+    parameters, criteria, seeds and time; `summary.json` the timings, the
+    GPU memory peaks, the device and the commit.
+
+    Args:
+        config: The experiment settings.
+        run_dir: The run to write into.
+
+    Raises:
+        ValueError: If the guard refuses the run or the partitions differ
+            from the preregistered ones.
+        PreregisteredStopError: If a check of section 4.7 or 6.1 stops it.
+    """
+    cuda = _guard(config, run_dir)
+    kind = run_kind(config.model, config.stage)
+    log = {
+        "go": config.go,
+        "stage": config.stage,
+        "run_kind": kind,
+        "model": config.model,
+        "cuda_device": cuda,
+    }
+    run_dir.write_json("run_log", log)
+    try:
+        if config.stage == "prepare":
+            _prepare(run_dir, config, kind)
+        else:
+            _fit_stage(run_dir, config, kind, cuda)
+    except PreregisteredStopError as stop:
+        run_dir.write_json("run_log", {**log, "stopped": stop.record})
+        raise
+
+
+def plot(run_dir: RunDir, out_dir: Path) -> list[Path]:
+    """The stages write scores only and have no figure.
+
+    Args:
+        run_dir: The run directory.
+        out_dir: The figure directory.
+
+    Returns:
+        An empty list.
+    """
+    del run_dir, out_dir
+    return []
