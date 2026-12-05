@@ -11,6 +11,8 @@ from typing import Any
 import numpy as np
 import pytest
 
+from tomography import cli
+from tomography.chain import load_spec
 from tomography.experiments import i2_text_reader as i2
 from tomography.experiments.base import RunDir
 from tomography.experiments.i1_invariance import RenderedText
@@ -20,6 +22,7 @@ from tomography.reading import text_reader_stats as trs
 
 ROOT = Path(__file__).resolve().parents[1]
 PREREG = ROOT / "docs" / "preregistration-text-reader.md"
+CHAINS = ROOT / "chains"
 FAKE_SIZES = {task: ((4, 2), (6, 2)) for task in i2.TASKS}
 N_TEST = 6
 N_SELECTION = 4
@@ -596,3 +599,41 @@ def test_placeholder_go_is_refused(
     with pytest.raises(ValueError, match="placeholder"):
         i2.run(config, run_dir)
     assert not (run_dir.path / "run_log.json").exists()
+
+
+@pytest.mark.parametrize(
+    ("spec", "stage"),
+    [("i2-stage-a.toml", "A"), ("i2-stage-b.toml", "B")],
+)
+def test_chain_specs_pass_dry_run(
+    spec: str, stage: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    path = CHAINS / spec
+    assert cli.main(["chain", "run", str(path), "--dry-run"]) == 0
+    lines = capsys.readouterr().out.splitlines()
+    loaded = load_spec(path)
+    base, post = i2.STAGE_CHECKPOINTS[stage]
+    jobs = [(job.model, job.settings.get("stage")) for job in loaded.jobs]
+    assert jobs == [
+        (base, "prepare"),
+        (base, "fit"),
+        (post, "fit"),
+        (base, "analysis"),
+    ]
+    for job in loaded.jobs:
+        assert job.experiment == "i2"
+        go = job.settings.get("go")
+        if job.settings["stage"] == "fit":
+            # A placeholder only: the author writes the go before a run.
+            assert go is not None
+            assert go.startswith(i2.GO_PLACEHOLDER)
+        else:
+            assert go is None
+    analysis = loaded.jobs[-1]
+    assert analysis.run_dir_from == {
+        "base_run": loaded.jobs[1].name,
+        "post_run": loaded.jobs[2].name,
+    }
+    assert len(lines) == len(loaded.jobs)
+    assert f"base_run=<run dir of {loaded.jobs[1].name}>" in lines[-1]
+    assert "stage=analysis" in lines[-1]
