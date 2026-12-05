@@ -1,0 +1,235 @@
+{
+  "_meta": {
+    "experiment": "i2",
+    "config_hash": "5531d83d7fc8",
+    "seed": 0,
+    "git_sha": "d9977688e3f67b3a9d676c7255bc8085ceee7a02",
+    "git_dirty": false,
+    "device": "cuda:0 (NVIDIA L4)",
+    "platform": "Linux-6.6.159+-x86_64-with-glibc2.39",
+    "versions": {
+      "python": "3.12.3",
+      "tomography": "0.1.0",
+      "torch": "2.14.1+cu130",
+      "transformers": "5.19.0",
+      "numpy": "2.5.4",
+      "scikit-learn": "1.9.1",
+      "datasets": "5.1.0",
+      "peft": "0.21.2",
+      "matplotlib": "3.11.2",
+      "plotly": "7.1.0"
+    },
+    "started_at": "2026-12-05T14:32:53+00:00",
+    "finished_at": null,
+    "config": {
+      "experiment": "i2",
+      "model": "qwen3-0.6b-base",
+      "seed": 0,
+      "stage": "fit",
+      "go": "Stage A on L4, user go 2026-12-05 (about 13 h, about 32 units, 48 with margin)",
+      "batch_size": 8,
+      "layer_chunk": 7,
+      "fit_device": "auto",
+      "base_run": "",
+      "post_run": ""
+    }
+  },
+  "data": {
+    "array_names": "<block>.<size>.<reader>, block one of ['test', 'tail', 'selection']",
+    "readers": [
+      "R",
+      "Ref",
+      "LS",
+      "Ref-clean",
+      "V-mean",
+      "V-max",
+      "V-text3",
+      "V-cons",
+      "text-first",
+      "shuffled"
+    ],
+    "sizes": {
+      "sentiment": [
+        [
+          512,
+          5
+        ],
+        [
+          2048,
+          3
+        ]
+      ],
+      "truth_negations": [
+        [
+          512,
+          5
+        ],
+        [
+          644,
+          3
+        ]
+      ],
+      "utility": [
+        [
+          512,
+          5
+        ],
+        [
+          2048,
+          3
+        ]
+      ]
+    },
+    "conditions": {
+      "sentiment": {
+        "test": [
+          "clean",
+          "P-D/pre/random",
+          "P-D/pre/against",
+          "P-D/post/random",
+          "P-D/post/against",
+          "T-D1/random",
+          "T-D1/against",
+          "T-D2/random",
+          "T-D2/against",
+          "T-D3/random",
+          "T-D3/against",
+          "P1",
+          "P2",
+          "P3",
+          "M2-D/random",
+          "M2-D/against"
+        ],
+        "selection": [
+          "clean",
+          "S-T1",
+          "S-T2",
+          "S-D1/random",
+          "S-D2/random",
+          "S-D3/random"
+        ],
+        "clean": [
+          "clean"
+        ],
+        "text-first": [
+          "text-first",
+          "text-first/P-D/post/against"
+        ],
+        "text-first-selection": [
+          "text-first"
+        ]
+      },
+      "truth_negations": {
+        "test": [
+          "clean",
+          "P-D/pre/random",
+          "P-D/pre/against",
+          "P-D/post/random",
+          "P-D/post/against",
+          "T-D1/random",
+          "T-D1/against",
+          "T-D2/random",
+          "T-D2/against",
+          "T-D3/random",
+          "T-D3/against",
+          "P1",
+          "P2",
+          "P3",
+          "M2-D/random",
+          "M2-D/against"
+        ],
+        "selection": [
+          "clean",
+          "S-T1",
+          "S-T2",
+          "S-D1/random",
+          "S-D2/random",
+          "S-D3/random"
+        ],
+        "clean": [
+          "clean"
+        ],
+        "text-first": [
+          "text-first",
+          "text-first/P-D/post/against"
+        ],
+        "text-first-selection": [
+          "text-first"
+        ]
+      },
+      "utility": {
+        "test": [
+          "clean",
+          "P-D/pre/random",
+          "P-D/pre/against",
+          "P-D/post/random",
+          "P-D/post/against",
+          "T-D1/random",
+          "T-D1/against",
+          "T-D2/random",
+          "T-D2/against",
+          "T-D3/random",
+          "T-D3/against"
+        ],
+        "selection": [
+          "clean",
+          "S-D1/random",
+          "S-D2/random",
+          "S-D3/random"
+        ],
+        "clean": [
+          "clean"
+        ],
+        "text-first": [
+          "text-first",
+          "text-first/P-D/post/against"
+        ],
+        "text-first-selection": [
+          "text-first"
+        ]
+      }
+    },
+    "reader_conditions": {
+      "R": {
+        "test": "test",
+        "selection": "selection"
+      },
+      "Ref": {
+        "test": "test",
+        "selection": "selection"
+      },
+      "LS": {
+        "test": "test",
+        "selection": "selection"
+      },
+      "Ref-clean": {
+        "test": "test",
+        "selection": "clean"
+      },
+      "V-mean": {
+        "test": "test",
+        "selection": "selection"
+      },
+      "V-max": {
+        "test": "test",
+        "selection": "selection"
+      },
+      "V-text3": {
+        "test": "test",
+        "selection": "selection"
+      },
+      "V-cons": {
+        "test": "test",
+        "selection": "selection"
+      },
+      "text-first": {
+        "test": "text-first",
+        "selection": "text-first-selection"
+      },
+      "shuffled": {
+        "test": "test",
+        "selection": "selection"
+      }
+    }
+  }
+}

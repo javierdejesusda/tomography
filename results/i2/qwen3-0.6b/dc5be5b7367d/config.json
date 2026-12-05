@@ -1,0 +1,12 @@
+{
+  "experiment": "i2",
+  "model": "qwen3-0.6b",
+  "seed": 0,
+  "stage": "fit",
+  "go": "Stage A on L4, user go 2026-12-05 (about 13 h, about 32 units, 48 with margin)",
+  "batch_size": 8,
+  "layer_chunk": 7,
+  "fit_device": "auto",
+  "base_run": "",
+  "post_run": ""
+}

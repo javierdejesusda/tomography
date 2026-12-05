@@ -1,0 +1,44 @@
+{
+  "_meta": {
+    "experiment": "i2",
+    "config_hash": "612bdc565e13",
+    "seed": 0,
+    "git_sha": "d9977688e3f67b3a9d676c7255bc8085ceee7a02",
+    "git_dirty": false,
+    "device": "cuda:0 (NVIDIA L4)",
+    "platform": "Linux-6.6.159+-x86_64-with-glibc2.39",
+    "versions": {
+      "python": "3.12.3",
+      "tomography": "0.1.0",
+      "torch": "2.14.1+cu130",
+      "transformers": "5.19.0",
+      "numpy": "2.5.4",
+      "scikit-learn": "1.9.1",
+      "datasets": "5.1.0",
+      "peft": "0.21.2",
+      "matplotlib": "3.11.2",
+      "plotly": "7.1.0"
+    },
+    "started_at": "2026-12-05T14:16:21+00:00",
+    "finished_at": null,
+    "config": {
+      "experiment": "i2",
+      "model": "qwen3-0.6b-base",
+      "seed": 0,
+      "stage": "pilot",
+      "go": "L4 timing pilot, user go 2026-12-05 for stage A on L4 (about 13 h, about 32 units, 48 with margin)",
+      "batch_size": 8,
+      "layer_chunk": 7,
+      "fit_device": "auto",
+      "base_run": "",
+      "post_run": ""
+    }
+  },
+  "data": {
+    "go": "L4 timing pilot, user go 2026-12-05 for stage A on L4 (about 13 h, about 32 units, 48 with margin)",
+    "stage": "pilot",
+    "run_kind": "pilot",
+    "model": "qwen3-0.6b-base",
+    "cuda_device": "NVIDIA L4"
+  }
+}

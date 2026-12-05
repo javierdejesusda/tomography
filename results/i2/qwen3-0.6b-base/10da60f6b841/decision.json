@@ -1,0 +1,118 @@
+{
+  "_meta": {
+    "experiment": "i2",
+    "config_hash": "10da60f6b841",
+    "seed": 0,
+    "git_sha": "d9977688e3f67b3a9d676c7255bc8085ceee7a02",
+    "git_dirty": false,
+    "device": "cuda:0 (NVIDIA L4)",
+    "platform": "Linux-6.6.159+-x86_64-with-glibc2.39",
+    "versions": {
+      "python": "3.12.3",
+      "tomography": "0.1.0",
+      "torch": "2.14.1+cu130",
+      "transformers": "5.19.0",
+      "numpy": "2.5.4",
+      "scikit-learn": "1.9.1",
+      "datasets": "5.1.0",
+      "peft": "0.21.2",
+      "matplotlib": "3.11.2",
+      "plotly": "7.1.0"
+    },
+    "started_at": "2026-12-05T22:40:32+00:00",
+    "finished_at": null,
+    "config": {
+      "experiment": "i2",
+      "model": "qwen3-0.6b-base",
+      "seed": 0,
+      "stage": "analysis",
+      "go": "",
+      "batch_size": 8,
+      "layer_chunk": 7,
+      "fit_device": "auto",
+      "base_run": "/content/tomography/results/i2/qwen3-0.6b-base/5531d83d7fc8",
+      "post_run": "/content/tomography/results/i2/qwen3-0.6b/dc5be5b7367d"
+    }
+  },
+  "data": {
+    "columns": [
+      "size",
+      "confirmatory",
+      "rule",
+      "estimate",
+      "low",
+      "high",
+      "tested",
+      "passed",
+      "outcome"
+    ],
+    "rows": [
+      [
+        "512",
+        false,
+        "precondition",
+        null,
+        -0.10055740356445236,
+        null,
+        null,
+        null,
+        null
+      ],
+      [
+        "512",
+        false,
+        "comparison_1",
+        0.2910268147786457,
+        0.27901412349521876,
+        0.303656351066301,
+        null,
+        null,
+        null
+      ],
+      [
+        "512",
+        false,
+        "comparison_2",
+        0.02340927124023449,
+        0.018109286892446286,
+        0.02915317656896309,
+        null,
+        null,
+        null
+      ],
+      [
+        "N_max",
+        true,
+        "precondition",
+        null,
+        -0.0629224141438805,
+        null,
+        true,
+        false,
+        "no positive claim"
+      ],
+      [
+        "N_max",
+        true,
+        "comparison_1",
+        0.40749316745334213,
+        0.39381493446618326,
+        0.42322074385647174,
+        false,
+        null,
+        "no positive claim"
+      ],
+      [
+        "N_max",
+        true,
+        "comparison_2",
+        0.034311506483290066,
+        0.026772255453097714,
+        0.041139685747828544,
+        false,
+        null,
+        "no positive claim"
+      ]
+    ]
+  }
+}
