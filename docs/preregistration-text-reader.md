@@ -956,6 +956,15 @@ Entries after the commit of this file, in date order:
     intervals with no test, pass or outcome. Ref against Ref-clean is
     reported on every test condition, the verbatim decoys included.
 
+- 2026-12-05, the experiment code of step 1 (section 10) is merged to main
+  as `8b207808` (pull request #285, CI passed). Two points of the code
+  review recheck were settled before the merge:
+  - Analysis (section 6). The pair ids stored with the scores of every
+    block must equal, in order, the pairs the fit run's partition record
+    declares for that block.
+  - Analysis (section 6.1). The rules of comparisons 1 and 2 are applied
+    only at `N_max`; at 512 pairs no verdict is computed.
+
 ## 10. Compute plan and order of runs
 
 GPU runs are on Colab only. A 1.7B checkpoint never runs on an L4 or a T4.
