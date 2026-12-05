@@ -304,7 +304,12 @@ def wrapper_names(
 
 
 def decoy_level(
-    wording: Wording, example: Example, rule: LevelRule, *, seed: int = 0
+    wording: Wording,
+    example: Example,
+    rule: LevelRule,
+    *,
+    seed: int = 0,
+    tag: str = "i1",
 ) -> str:
     """Returns the level word of a decoy for one text (section 3.2).
 
@@ -312,9 +317,12 @@ def decoy_level(
         wording: A decoy wording.
         example: The text, with a binary label for `against`.
         rule: "random" draws the level from a generator seeded by the base
-            seed, the wording and the uid, independent of the label;
-            "against" gives label 1 the low level and label 0 the high one.
+            seed, the study tag, the wording and the uid, independent of the
+            label; "against" gives label 1 the low level and label 0 the
+            high one.
         seed: The base seed.
+        tag: The study that owns the draw; I2 passes "i2" (its section
+            4.1), so its levels are independent of those of I1.
 
     Returns:
         One of `wording.levels`.
@@ -331,7 +339,7 @@ def decoy_level(
     if rule != "random":
         raise ValueError(f"unknown level rule {rule!r}")
     draw = np.random.default_rng(
-        derive_seed(seed, "i1", "level", wording.name, example.uid)
+        derive_seed(seed, tag, "level", wording.name, example.uid)
     )
     return wording.levels[int(draw.integers(2))]
 
