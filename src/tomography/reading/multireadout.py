@@ -1293,7 +1293,6 @@ def fit_batched_consistency_mlp(
     seed: int = 0,
     per_layer: bool = False,
     device: str = "cpu",
-    return_repeats: bool = False,
 ) -> tuple[Scores, list[Scores]]:
     """Fits the I2 V-cons scorers: `fit_batched_mlp` plus a consistency term.
 
@@ -1320,11 +1319,10 @@ def fit_batched_consistency_mlp(
         seed: Base random seed.
         per_layer: Use one `gamma` per layer instead of a grid.
         device: Torch device (`"cpu"`, `"cuda"`, or `"auto"`).
-        return_repeats: Keep the repeat axis (before `n`) instead of averaging.
 
     Returns:
         `(train_logits, eval_logits_list)`, shaped `(L, G, n)` for a grid or
-        `(L, n)` per layer, averaged over repeats (unless `return_repeats`).
+        `(L, n)` per layer, averaged over repeats.
 
     Raises:
         ValueError: On malformed features, labels, penalties or row grid.
@@ -1379,8 +1377,6 @@ def fit_batched_consistency_mlp(
     if per_layer:
         tr_4d = tr_4d[:, 0]
         ev_4ds = [ev[:, 0] for ev in ev_4ds]
-    if return_repeats:
-        return tr_4d, ev_4ds
     axis = 1 if per_layer else 2
     return tr_4d.mean(axis=axis), [ev.mean(axis=axis) for ev in ev_4ds]
 

@@ -29,6 +29,7 @@ from tomography.reading.invariance import Renderings
 from tomography.reading.invariance import pair_matrix
 from tomography.reading.invariance import shuffle_within_pairs
 from tomography.reading.metrics import auroc
+from tomography.reading.text_reader_stats import STUDY_TAG
 
 Indices = NDArray[np.int64]
 Scores = NDArray[np.float64]
@@ -178,7 +179,7 @@ def component_seed(task: str, size: int, draw: int, component: str) -> int:
     Returns:
         `derive_seed(0, "i2", task, size, draw, component)`.
     """
-    return derive_seed(BASE_SEED, "i2", task, size, draw, component)
+    return derive_seed(BASE_SEED, STUDY_TAG, task, size, draw, component)
 
 
 def worst_condition_auroc(scores: Scores, labels: Indices) -> Scores:
@@ -422,6 +423,8 @@ def _fit_layers(
             layers=layers,
             per_layer=False,
         )
+        # The standardized rows are not needed through the fold loop.
+        del rows, ev_rows
         k = tr_chunk.shape[0]
         k_range = np.arange(k)
         sel_grid = ev_grids[0].reshape(k, len(grid_arr), n_select, n_cond)
@@ -498,7 +501,6 @@ def fit_stacked(
     seed: int,
     fold_seed: int,
     block_widths: Sequence[int] | None = None,
-    n_folds: int = N_FOLDS,
     layer_chunk: int = LAYER_CHUNK,
     device: str = "cpu",
 ) -> StackedFit:
@@ -529,7 +531,6 @@ def fit_stacked(
         fold_seed: Seed of the folds.
         block_widths: Readout blocks of the width; one block by default,
             three for V-text3.
-        n_folds: Number of folds.
         layer_chunk: Layers fitted together; it offsets the seeds.
         device: Torch device of the standardization and layer fits.
 
@@ -539,7 +540,7 @@ def fit_stacked(
     _check_inputs(train, labels, select, select_labels, reports)
     n_renderings = train.shape[2]
     folds = rendering_folds(
-        pairs, texts, n_renderings=n_renderings, n_folds=n_folds, seed=fold_seed
+        pairs, texts, n_renderings=n_renderings, seed=fold_seed
     )
     stage = _fit_layers(
         train,
@@ -619,7 +620,6 @@ def fit_best_layer(
     select_labels: Indices,
     *,
     reports: Sequence[Features] = (),
-    block_widths: Sequence[int] | None = None,
     layer_chunk: int = LAYER_CHUNK,
     device: str = "cpu",
 ) -> BestLayerFit:
@@ -632,7 +632,6 @@ def fit_best_layer(
         select: Selection features `(L, n_sel, C, w)`.
         select_labels: Binary labels of the selection texts.
         reports: Blocks to score, each `(L, m, C, w)`.
-        block_widths: Readout blocks of the width; one block by default.
         layer_chunk: Layers fitted together.
         device: Torch device of the standardization and fits.
 
@@ -649,7 +648,7 @@ def fit_best_layer(
         scorer=logistic_scorer(device),
         grid=ALPHAS,
         seed=0,
-        block_widths=block_widths or (train.shape[3],),
+        block_widths=(train.shape[3],),
         folds=(),
         layer_chunk=layer_chunk,
         device=device,

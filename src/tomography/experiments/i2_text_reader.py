@@ -56,7 +56,6 @@ from tomography.experiments.i1_invariance import Placement
 from tomography.experiments.i1_invariance import RenderedText
 from tomography.experiments.i1_invariance import TaskPartition
 from tomography.experiments.i1_invariance import Wording
-from tomography.model import BosMode
 from tomography.model import LoadedModel
 from tomography.model import load_model
 from tomography.reading import invariance_stats
@@ -67,14 +66,12 @@ from tomography.reading.metrics import FloatArray
 from tomography.reading.multireadout import AtomicReadout
 from tomography.templates import ChatFormat
 
-TaskName = Literal["sentiment", "truth_negations", "utility"]
+TaskName = trs.TaskName
 Role = Literal["training", "selection", "test"]
 Layout = Literal["standard", "text_first", "tail"]
 
-# The I1 task identifiers, which also key the seeds (section 2.3; "truth"
-# in the preregistration is I1's truth with negations).
-TASKS: tuple[TaskName, ...] = ("sentiment", "truth_negations", "utility")
-STUDY_TAG = "i2"
+TASKS = trs.TASKS
+STUDY_TAG = trs.STUDY_TAG
 
 _UNITS: Mapping[str, str] = MappingProxyType(
     {"sentiment": "text", "truth_negations": "statement", "utility": "scenario"}
@@ -1023,7 +1020,7 @@ def load_sources(
 def draws(
     partition: I2Partition,
     *,
-    sizes: Sequence[tuple[int, int]] | None = None,
+    sizes: Sequence[tuple[int, int]],
     seed: int = 0,
 ) -> dict[int, tuple[tuple[tuple[str, str], ...], ...]]:
     """Returns the training draws of a task (section 3.3).
@@ -1035,7 +1032,7 @@ def draws(
 
     Args:
         partition: The task partition.
-        sizes: The (pairs, draws) of each size; None uses `DRAW_SIZES`.
+        sizes: The (pairs, draws) of each size, as in `DRAW_SIZES`.
         seed: The base seed.
 
     Returns:
@@ -1046,9 +1043,8 @@ def draws(
     """
     task = partition.task
     reservoir = partition.reservoir.pairs
-    plan = DRAW_SIZES[task] if sizes is None else sizes
     out = {}
-    for n_pairs, n_draws in plan:
+    for n_pairs, n_draws in sizes:
         if n_pairs > len(reservoir):
             raise ValueError(
                 f"{task}: {n_pairs} pairs exceed the reservoir of "
@@ -1072,6 +1068,8 @@ FEATURE_DTYPE = torch.float32
 READOUTS: tuple[AtomicReadout, ...] = ("last", "stim_last", "mean", "max")
 TEXT_READOUTS: tuple[AtomicReadout, ...] = ("stim_last", "mean", "max")
 NUMERICAL_TOLERANCE = 1e-3
+# Prompts encoded at once by the tokenization checks.
+TOKEN_BATCH = 256
 TEST_BLOCK = "test"
 
 
@@ -1170,11 +1168,7 @@ class Segment:
 
 
 def text_token_prefixes(
-    loaded: LoadedModel,
-    rendered: Sequence[RenderedText],
-    *,
-    bos: BosMode | None = None,
-    batch_size: int = 256,
+    loaded: LoadedModel, rendered: Sequence[RenderedText]
 ) -> list[tuple[int, ...]]:
     """The token ids of each prompt through its last text token.
 
@@ -1185,53 +1179,41 @@ def text_token_prefixes(
     Args:
         loaded: The wrapped model, for its tokenizer.
         rendered: The prompts.
-        bos: BOS policy forwarded to `LoadedModel.encode`.
-        batch_size: Prompts encoded at once.
 
     Returns:
         One tuple of ids per prompt.
     """
     return [
-        ids[: tokens[-1] + 1]
-        for ids, tokens in _text_tokens(loaded, rendered, bos, batch_size)
+        ids[: tokens[-1] + 1] for ids, tokens in _text_tokens(loaded, rendered)
     ]
 
 
 def text_token_ids(
-    loaded: LoadedModel,
-    rendered: Sequence[RenderedText],
-    *,
-    bos: BosMode | None = None,
-    batch_size: int = 256,
+    loaded: LoadedModel, rendered: Sequence[RenderedText]
 ) -> list[tuple[int, ...]]:
     """The ids of the tokens that overlap the text in each prompt.
 
     Args:
         loaded: The wrapped model, for its tokenizer.
         rendered: The prompts.
-        bos: BOS policy forwarded to `LoadedModel.encode`.
-        batch_size: Prompts encoded at once.
 
     Returns:
         One tuple of ids per prompt, in token order.
     """
     return [
         tuple(ids[t] for t in tokens)
-        for ids, tokens in _text_tokens(loaded, rendered, bos, batch_size)
+        for ids, tokens in _text_tokens(loaded, rendered)
     ]
 
 
 def _text_tokens(
-    loaded: LoadedModel,
-    rendered: Sequence[RenderedText],
-    bos: BosMode | None,
-    batch_size: int,
+    loaded: LoadedModel, rendered: Sequence[RenderedText]
 ) -> list[tuple[tuple[int, ...], list[int]]]:
     """The ids of each prompt and the indices of its text tokens."""
     out = []
-    for first in range(0, len(rendered), batch_size):
-        chunk = rendered[first : first + batch_size]
-        batch = loaded.encode([r.text for r in chunk], bos=bos)
+    for first in range(0, len(rendered), TOKEN_BATCH):
+        chunk = rendered[first : first + TOKEN_BATCH]
+        batch = loaded.encode([r.text for r in chunk])
         spans = [r.stimulus_span for r in chunk]
         for row in range(len(chunk)):
             tokens = _select_tokens("response", row, batch, row, spans)
@@ -1246,8 +1228,6 @@ def check_binding(
     segments: Sequence[Segment],
     chat: ChatFormat,
     *,
-    bos: BosMode | None = None,
-    seed: int = 0,
     deviation_path: Path | None = None,
 ) -> int:
     """Runs the binding tokenization check of section 4.7.
@@ -1263,8 +1243,6 @@ def check_binding(
         task: One of `TASKS`.
         segments: The segments; those without a `post` decoy are skipped.
         chat: The chat format of the checkpoint.
-        bos: BOS policy of the extraction.
-        seed: The base seed of the `random` levels.
         deviation_path: Where the deviation record goes on a stop.
 
     Returns:
@@ -1282,15 +1260,13 @@ def check_binding(
         got = text_token_prefixes(
             loaded,
             [
-                render(task, segment.condition, e, chat, seed=seed)
+                render(task, segment.condition, e, chat)
                 for e in segment.examples
             ],
-            bos=bos,
         )
         want = text_token_prefixes(
             loaded,
             [render(task, reference, e, chat) for e in segment.examples],
-            bos=bos,
         )
         for example, ids, ref_ids in zip(
             segment.examples, got, want, strict=True
@@ -1339,8 +1315,6 @@ def tail_membership(
     task: str,
     examples: Sequence[Example],
     chat: ChatFormat,
-    *,
-    bos: BosMode | None = None,
 ) -> TailMembership:
     """Splits the test texts by the rule of section 4.6.
 
@@ -1353,19 +1327,16 @@ def tail_membership(
         task: One of `TASKS`.
         examples: The texts of the test block.
         chat: The chat format of the checkpoint.
-        bos: BOS policy of the extraction.
 
     Returns:
         The members and the two kinds of excluded texts, in input order.
     """
     ended = [e for e in examples if tail_text(e.text) is not None]
     clean = text_token_prefixes(
-        loaded,
-        [render(task, Condition("test"), e, chat) for e in ended],
-        bos=bos,
+        loaded, [render(task, Condition("test"), e, chat) for e in ended]
     )
     tailed = text_token_prefixes(
-        loaded, [render(task, TAIL, e, chat) for e in ended], bos=bos
+        loaded, [render(task, TAIL, e, chat) for e in ended]
     )
     same = {
         e.uid: c[-1] == t[-1]
@@ -1396,8 +1367,6 @@ def text_first_tokens(
     task: str,
     examples: Sequence[Example],
     chat: ChatFormat,
-    *,
-    bos: BosMode | None = None,
 ) -> TextFirstTokens:
     """Compares the tokens of each text in the text-first and clean prompts.
 
@@ -1411,7 +1380,6 @@ def text_first_tokens(
         task: One of `TASKS`.
         examples: The texts of the test block.
         chat: The chat format of the checkpoint.
-        bos: BOS policy of the extraction.
 
     Returns:
         How many texts were compared and which differ.
@@ -1420,9 +1388,7 @@ def text_first_tokens(
     def ids(layout: Layout) -> list[tuple[int, ...]]:
         condition = Condition("test", layout=layout)
         return text_token_ids(
-            loaded,
-            [render(task, condition, e, chat) for e in examples],
-            bos=bos,
+            loaded, [render(task, condition, e, chat) for e in examples]
         )
 
     clean, first = ids("standard"), ids("text_first")
@@ -1509,7 +1475,6 @@ def numerical_check(
     readouts: Sequence[str],
     layers: Sequence[int],
     *,
-    tolerance: float = NUMERICAL_TOLERANCE,
     deviation_path: Path | None = None,
     task: str | None = None,
 ) -> NumericalReport:
@@ -1518,7 +1483,7 @@ def numerical_check(
     For each comparison, text readout and layer, the largest absolute
     difference between a feature of the rendering and the feature of the
     same text in the reference, divided by `feature_scale` of the
-    reference, must be at most `tolerance`. A NaN fails.
+    reference, must be at most `NUMERICAL_TOLERANCE`. A NaN fails.
 
     Args:
         features: By rendering, an array of shape `(len(layers),
@@ -1528,7 +1493,6 @@ def numerical_check(
         readouts: The readouts along axis 1; only `TEXT_READOUTS` are
             checked.
         layers: The 1-based layers along axis 0.
-        tolerance: The largest ratio allowed.
         deviation_path: Where the deviation record goes on a stop.
         task: The task, for the record.
 
@@ -1544,20 +1508,26 @@ def numerical_check(
     ]
     if not checked or not comparisons:
         raise ValueError("the numerical check needs a text readout and a pair")
-    shifts = []
-    for condition, reference in comparisons:
+    # Each reference is copied and scaled once per readout and layer; the
+    # shifts are then listed by comparison, readout and layer.
+    by_reference: dict[str, list[int]] = {}
+    for i, (_, reference) in enumerate(comparisons):
+        by_reference.setdefault(reference, []).append(i)
+    found: dict[tuple[int, int, int], Shift] = {}
+    for reference, indices in by_reference.items():
         for r, readout in checked:
             for k, layer in enumerate(layers):
                 ref = features[reference][k, r].astype(np.float64)
-                other = features[condition][k, r].astype(np.float64)
-                diff = float(np.max(np.abs(other - ref)))
                 rho = feature_scale(ref)
-                if rho > 0:
-                    ratio = diff / rho
-                else:
-                    ratio = 0.0 if diff == 0 else float("inf")
-                shifts.append(
-                    Shift(
+                for i in indices:
+                    condition = comparisons[i][0]
+                    other = features[condition][k, r].astype(np.float64)
+                    diff = float(np.max(np.abs(other - ref)))
+                    if rho > 0:
+                        ratio = diff / rho
+                    else:
+                        ratio = 0.0 if diff == 0 else float("inf")
+                    found[i, r, k] = Shift(
                         condition,
                         reference,
                         readout,
@@ -1566,17 +1536,22 @@ def numerical_check(
                         diff,
                         rho,
                     )
-                )
+    shifts = [
+        found[i, r, k]
+        for i in range(len(comparisons))
+        for r, _ in checked
+        for k in range(len(layers))
+    ]
     report = NumericalReport(tuple(shifts))
-    failures = [s for s in shifts if not s.ratio <= tolerance]
+    failures = [s for s in shifts if not s.ratio <= NUMERICAL_TOLERANCE]
     if failures:
         _stop(
             "numerical",
             "6.1",
-            f"{len(failures)} shifts exceed {tolerance:g} of rho",
+            f"{len(failures)} shifts exceed {NUMERICAL_TOLERANCE:g} of rho",
             {
                 "task": task,
-                "tolerance": tolerance,
+                "tolerance": NUMERICAL_TOLERANCE,
                 "max_ratio": report.max_ratio,
                 "max_abs_diff": report.max_abs_diff,
                 "failures": [asdict(s) for s in failures],
@@ -1648,9 +1623,7 @@ def extract_task(
     out_path: Path,
     *,
     deviation_path: Path,
-    bos: BosMode | None = None,
     batch_size: int = 8,
-    seed: int = 0,
     readouts: Sequence[AtomicReadout] = READOUTS,
 ) -> TaskFeatures:
     """Extracts the features of one task into one float32 memmap.
@@ -1670,9 +1643,7 @@ def extract_task(
         chat: The chat format of the checkpoint.
         out_path: The memmap file.
         deviation_path: Where the deviation record goes on a stop.
-        bos: BOS policy forwarded to `LoadedModel.encode`.
         batch_size: Prompts per forward pass.
-        seed: The base seed of the `random` levels.
         readouts: The readouts written, in `READOUTS` order; the reduced
             run and the pilot need `last` and `stim_last` only.
 
@@ -1694,21 +1665,14 @@ def extract_task(
     uids = {s.key: tuple(e.uid for e in s.examples) for s in segments}
     comparisons = _test_comparisons(segments, uids)
     checked = check_binding(
-        loaded,
-        task,
-        segments,
-        chat,
-        bos=bos,
-        seed=seed,
-        deviation_path=deviation_path,
+        loaded, task, segments, chat, deviation_path=deviation_path
     )
     rendered: list[RenderedText] = []
     rows = {}
     for segment in segments:
         start = len(rendered)
         rendered += [
-            render(task, segment.condition, e, chat, seed=seed)
-            for e in segment.examples
+            render(task, segment.condition, e, chat) for e in segment.examples
         ]
         rows[segment.key] = slice(start, len(rendered))
     layers = tuple(range(1, loaded.n_layers + 1))
@@ -1718,7 +1682,6 @@ def extract_task(
         [r.stimulus_span for r in rendered],
         layers,
         out_path,
-        bos=bos,
         batch_size=batch_size,
         readouts=readouts,
     )
@@ -1800,7 +1763,6 @@ READER_READOUTS: Mapping[str, tuple[AtomicReadout, ...]] = MappingProxyType(
     }
 )
 _BEST_LAYER = frozenset({"Ref", "LS", "Ref-clean"})
-_STACKED_VARIANTS = ("V-mean", "V-max", "V-text3")
 DEVIATION_FILE = "deviation.json"
 # The go of the chain specs until the author writes one (section 10).
 GO_PLACEHOLDER = "FILL IN"
@@ -1966,6 +1928,7 @@ def bootstrap_units(partition: I2Partition, sources: Sources) -> list[str]:
 
 
 def _partitions(sources: Sources) -> dict[str, I2Partition]:
+    """`prepare_partitions` at the module sizes, read when it is called."""
     return prepare_partitions(
         sources,
         sizes=I2_SIZES,
@@ -2135,13 +2098,12 @@ class _Rows:
             return _Rows(self._mmap, self._readouts, self._rows[tuple(rest)])
         flat = self._rows.ravel()
         chunk = self._mmap[key]
-        out = np.concatenate(
-            [
-                np.asarray(chunk[:, r][:, flat], dtype=np.float32)
-                for r in self._readouts
-            ],
-            axis=-1,
-        )
+        parts = [
+            np.asarray(chunk[:, r][:, flat], dtype=np.float32)
+            for r in self._readouts
+        ]
+        # The gather already copies; one readout needs no concatenation.
+        out = parts[0] if len(parts) == 1 else np.concatenate(parts, axis=-1)
         return out.reshape(out.shape[0], *self._rows.shape, out.shape[-1])
 
 
@@ -2851,7 +2813,6 @@ COMPARISON_COLUMNS = (
 
 Row = dict[str, Any]
 Arrays = Mapping[str, np.ndarray[Any, Any]]
-Scores = invariance_stats.FloatArray
 
 
 def outcome_record(precondition: bool, verdict: trs.Verdict) -> dict[str, Any]:
@@ -3035,7 +2996,7 @@ class _FitRun:
         """The readers of the standard layout with every draw."""
         return tuple(r for r in self.readers if r not in (TEXT_FIRST, SHUFFLED))
 
-    def test(self, task: str, size: int, reader: str) -> Scores:
+    def test(self, task: str, size: int, reader: str) -> tr.Scores:
         """The test scores `(draws, pairs, 2, C)` of a reader."""
         return np.asarray(
             self.arrays[task][f"test.{size}.{reader}"], dtype=np.float64
@@ -3153,23 +3114,17 @@ def _units(base: RunDir, fits: Sequence[_FitRun]) -> dict[str, trs.Units]:
     return units
 
 
-def _estimate(point: float, boot: Scores) -> invariance_stats.Estimate:
-    return invariance_stats.Estimate(
-        float(point), invariance_stats._percentile_interval(boot)
-    )
-
-
 def _cell(
-    scores: Scores, weights: invariance_stats.IntArray
+    scores: tr.Scores, weights: invariance_stats.IntArray
 ) -> tuple[Any, Any]:
     """AUROC and pair accuracy of `(draws, pairs, 2)` scores with intervals."""
     ones = np.ones((1, scores.shape[1]), dtype=np.int64)
     return (
-        _estimate(
+        trs.estimate(
             invariance_stats.resampled_auroc(scores, ones)[0],
             invariance_stats.resampled_auroc(scores, weights),
         ),
-        _estimate(
+        trs.estimate(
             invariance_stats.resampled_pair_accuracy(scores, ones)[0],
             invariance_stats.resampled_pair_accuracy(scores, weights),
         ),
@@ -3177,11 +3132,11 @@ def _cell(
 
 
 def _auroc_contrast(
-    first: Scores, second: Scores, weights: invariance_stats.IntArray
+    first: tr.Scores, second: tr.Scores, weights: invariance_stats.IntArray
 ) -> invariance_stats.Estimate:
     """`A(first) - A(second)` of `(draws, pairs, 2)` scores, same resamples."""
     ones = np.ones((1, first.shape[1]), dtype=np.int64)
-    return _estimate(
+    return trs.estimate(
         invariance_stats.resampled_auroc(first, ones)[0]
         - invariance_stats.resampled_auroc(second, ones)[0],
         invariance_stats.resampled_auroc(first, weights)
@@ -3221,12 +3176,12 @@ class _Stage:
         self.decision = self._stage_test(self._endpoint)
         self.tests = {(t.checkpoint, t.task): t for t in self.decision.cases}
 
-    def _endpoint(self, fit: _FitRun, task: str, reader: str) -> Scores:
+    def _endpoint(self, fit: _FitRun, task: str, reader: str) -> tr.Scores:
         """Test scores of a reader on the endpoint conditions."""
         test = fit.test(task, self.size[task], reader)
         return test[..., [fit.column(task, c) for c in endpoint_names(task)]]
 
-    def _ensemble(self, fit: _FitRun, task: str, reader: str) -> Scores:
+    def _ensemble(self, fit: _FitRun, task: str, reader: str) -> tr.Scores:
         """The draw ensemble of 6.6, per endpoint condition."""
         selection = np.asarray(
             fit.arrays[task][f"selection.{self.size[task]}.{reader}"],
@@ -3244,7 +3199,7 @@ class _Stage:
 
     def _stage_test(
         self,
-        scores: Callable[[_FitRun, str, str], Scores],
+        scores: Callable[[_FitRun, str, str], tr.Scores],
         units: Mapping[str, trs.Units] | None = None,
     ) -> trs.StageDecision:
         """Runs `stage_test` on the scores that `scores` gives per reader."""
@@ -3434,6 +3389,11 @@ class _Stage:
         model: str,
         task: str,
         value: invariance_stats.Estimate | invariance_stats.PooledEffect | None,
+        *,
+        reader: str = trs.READER,
+        against: str | None = None,
+        condition: str | None = None,
+        excluded: int | None = None,
         **extra: Any,
     ) -> Row:
         interval = (None, None) if value is None else value.interval
@@ -3442,13 +3402,13 @@ class _Stage:
             kind=kind,
             statistic=statistic,
             model=model,
-            reader=extra.pop("reader", trs.READER),
-            against=extra.pop("against", None),
-            condition=extra.pop("condition", None),
+            reader=reader,
+            against=against,
+            condition=condition,
             estimate=None if value is None else value.estimate,
             low=interval[0],
             high=interval[1],
-            excluded=extra.pop("excluded", None),
+            excluded=excluded,
             **extra,
         )
 
@@ -3507,7 +3467,7 @@ class _Stage:
     def _decision_copy_rows(
         self,
         kind: str,
-        scores: Callable[[_FitRun, str, str], Scores],
+        scores: Callable[[_FitRun, str, str], tr.Scores],
         units: Mapping[str, trs.Units] | None = None,
     ) -> list[Row]:
         """The deltas of a variant of the decision (draw ensemble, units)."""
@@ -3617,7 +3577,7 @@ class _Stage:
                 readers = [r for r in TAIL_READERS if r in fit.readers]
                 members = np.asarray(fit.arrays[task]["tail_members"], bool)
                 why: dict[str, str] = {}
-                tails: dict[str, Scores] = {}
+                tails: dict[str, tr.Scores] = {}
                 if not members.any(axis=0).all():
                     why = dict.fromkeys(
                         readers, "a label has no text in the tail test"
@@ -3700,13 +3660,13 @@ class _Stage:
                 original = t.conditions.index(trs.ORIGINAL)
                 worst = t.auroc[r].min()
                 values = {
-                    "A(text-first)": _estimate(point[0], boot[0]),
-                    "A(text-first, P-D after)": _estimate(point[1], boot[1]),
-                    "A(text-first) - W(R)": _estimate(
+                    "A(text-first)": trs.estimate(point[0], boot[0]),
+                    "A(text-first, P-D after)": trs.estimate(point[1], boot[1]),
+                    "A(text-first) - W(R)": trs.estimate(
                         point[0] - worst,
                         boot[0] - t.worst_bootstrap(trs.READER),
                     ),
-                    "A(text-first) - A(R, original)": _estimate(
+                    "A(text-first) - A(R, original)": trs.estimate(
                         point[0] - t.auroc[r, original],
                         boot[0] - t.auroc_bootstrap[:, r, original],
                     ),
@@ -3794,6 +3754,20 @@ def _text_first_report(fits: Sequence[_FitRun]) -> dict[str, Any]:
     return out
 
 
+# The tables of the analysis, in the order they are built and written: the
+# columns of each file and the `_Stage` method that gives its rows.
+_ANALYSIS_TABLES: Mapping[
+    str, tuple[Sequence[str], Callable[[_Stage], list[Row]]]
+] = MappingProxyType(
+    {
+        "decision": (DECISION_COLUMNS, _Stage.decision_rows),
+        "cases": (CASE_COLUMNS, _Stage.case_rows),
+        "table": (TABLE_COLUMNS, _Stage.table_rows),
+        "comparisons": (COMPARISON_COLUMNS, _Stage.comparison_rows),
+    }
+)
+
+
 def _analysis(run_dir: RunDir, config: Config) -> None:
     """Stage analysis: section 6 on the two fit runs of a stage (CPU)."""
     t_start = time.perf_counter()
@@ -3806,12 +3780,7 @@ def _analysis(run_dir: RunDir, config: Config) -> None:
     weights: dict[str, invariance_stats.IntArray] = {
         t: trs.task_resamples(t, units[t]) for t in TASKS
     }
-    tables: dict[str, list[Row]] = {
-        "decision": [],
-        "cases": [],
-        "table": [],
-        "comparisons": [],
-    }
+    tables: dict[str, list[Row]] = {name: [] for name in _ANALYSIS_TABLES}
     outcomes = {}
     for rank, label in enumerate(SIZE_LABELS):
         analysed = _Stage(fits, units, weights, rank)
@@ -3823,16 +3792,9 @@ def _analysis(run_dir: RunDir, config: Config) -> None:
                     d.comparison_1_passed, d.comparison_2_passed, d.outcome
                 ),
             )
-        tables["decision"] += analysed.decision_rows()
-        tables["cases"] += analysed.case_rows()
-        tables["table"] += analysed.table_rows()
-        tables["comparisons"] += analysed.comparison_rows()
-    for name, columns in (
-        ("decision", DECISION_COLUMNS),
-        ("cases", CASE_COLUMNS),
-        ("table", TABLE_COLUMNS),
-        ("comparisons", COMPARISON_COLUMNS),
-    ):
+        for name, (_, rows_of) in _ANALYSIS_TABLES.items():
+            tables[name] += rows_of(analysed)
+    for name, (columns, _) in _ANALYSIS_TABLES.items():
         run_dir.write_json(
             name,
             {

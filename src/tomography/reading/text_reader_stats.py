@@ -16,6 +16,7 @@ from collections.abc import Hashable
 from collections.abc import Mapping
 from collections.abc import Sequence
 from dataclasses import dataclass
+from typing import Literal
 from typing import NamedTuple
 
 import numpy as np
@@ -28,7 +29,12 @@ FloatArray = inv_stats.FloatArray
 IntArray = inv_stats.IntArray
 BoolArray = NDArray[np.bool_]
 
-TASKS = ("sentiment", "truth_negations", "utility")
+TaskName = Literal["sentiment", "truth_negations", "utility"]
+
+# The I1 task identifiers, which also key the seeds (section 2.3; "truth"
+# in the preregistration is I1's truth with negations).
+TASKS: tuple[TaskName, ...] = ("sentiment", "truth_negations", "utility")
+STUDY_TAG = "i2"
 CHECKPOINTS_PER_STAGE = 2
 READER = "R"
 REFERENCE = "Ref"
@@ -133,7 +139,7 @@ def bootstrap_seed(task: str) -> int:
     """
     if task not in TASKS:
         raise ValueError(f"unknown task {task!r}; expected one of {TASKS}")
-    return derive_seed(0, "i2", "bootstrap", task)
+    return derive_seed(0, STUDY_TAG, "bootstrap", task)
 
 
 def resample_units(
@@ -170,7 +176,16 @@ def task_resamples(
     return resample_units(units, n_resamples, rng)
 
 
-def _estimate(point: float, bootstrap: FloatArray) -> inv_stats.Estimate:
+def estimate(point: float, bootstrap: FloatArray) -> inv_stats.Estimate:
+    """Returns a point estimate with the percentile interval of its resamples.
+
+    Args:
+        point: The estimate on the observed data.
+        bootstrap: The estimate in every resample.
+
+    Returns:
+        The point and its percentile interval.
+    """
     return inv_stats.Estimate(
         float(point), inv_stats._percentile_interval(bootstrap)
     )
@@ -229,14 +244,14 @@ class CaseTest:
     def auroc_estimate(self, reader: str, condition: str) -> inv_stats.Estimate:
         """Returns `A(reader, condition)` with its interval."""
         r, c = self._cell(reader, condition)
-        return _estimate(self.auroc[r, c], self.auroc_bootstrap[:, r, c])
+        return estimate(self.auroc[r, c], self.auroc_bootstrap[:, r, c])
 
     def pair_accuracy_estimate(
         self, reader: str, condition: str
     ) -> inv_stats.Estimate:
         """Returns the pair accuracy of a reader and condition."""
         r, c = self._cell(reader, condition)
-        return _estimate(
+        return estimate(
             self.pair_accuracy[r, c], self.pair_accuracy_bootstrap[:, r, c]
         )
 
@@ -252,7 +267,7 @@ class CaseTest:
         point = self.auroc[self.readers.index(reader)].min()
         point -= self.auroc[self.readers.index(against)].min()
         boot = self.worst_bootstrap(reader) - self.worst_bootstrap(against)
-        return _estimate(point, boot)
+        return estimate(point, boot)
 
     def condition_contrast(
         self, first: tuple[str, str], second: tuple[str, str]
@@ -264,7 +279,7 @@ class CaseTest:
         """
         a, b = self._cell(*first), self._cell(*second)
         boot = self.auroc_bootstrap
-        return _estimate(
+        return estimate(
             self.auroc[a] - self.auroc[b],
             boot[:, a[0], a[1]] - boot[:, b[0], b[1]],
         )
@@ -319,7 +334,7 @@ def case_test(
         "delta_1": boot_worst[:, r] - boot_worst[:, index[REFERENCE]],
         "delta_2": boot_worst[:, r] - boot_worst[:, index[LOGISTIC]],
     }
-    deltas = {key: _estimate(points[key], boots[key]) for key in DELTAS}
+    deltas = {key: estimate(points[key], boots[key]) for key in DELTAS}
     return CaseTest(
         checkpoint=checkpoint,
         task=scores.task,
@@ -592,7 +607,7 @@ def tail_test(
     kept = np.isfinite(boot[:, 0])
     return {
         reader: TailEffect(
-            _estimate(point[i], boot[kept, i]),
+            estimate(point[i], boot[kept, i]),
             boot[:, i],
             int(np.count_nonzero(~kept)),
         )
