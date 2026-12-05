@@ -253,19 +253,55 @@ def test_dirty_tree_refused(
     assert not (run_dir.path / "run_log.json").exists()
 
 
-@pytest.mark.parametrize("model", ["qwen3-1.7b-base", "qwen3-1.7b"])
-@pytest.mark.parametrize("gpu", ["NVIDIA L4", "Tesla T4"])
-@pytest.mark.parametrize("stage", ["pilot", "fit"])
-def test_1_7b_refused_on_l4_and_t4(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    model: str,
-    gpu: str,
-    stage: str,
+@pytest.mark.parametrize(
+    ("stage", "model"),
+    [
+        ("pilot", "qwen3-0.6b"),
+        ("pilot", "qwen3-1.7b-base"),
+        ("pilot", "qwen3-1.7b"),
+        ("pilot", "gpt2"),
+        ("fit", "gpt2"),
+        ("prepare", "gpt2"),
+        ("analysis", "gpt2"),
+    ],
+)
+def test_models_outside_the_protocol_are_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stage: str, model: str
 ) -> None:
     _stop_at_data(monkeypatch)
-    monkeypatch.setattr(i2, "cuda_device_name", lambda: gpu)
+    monkeypatch.setattr(i2, "cuda_device_name", lambda: None)
     config, run_dir = _run_dir(tmp_path, model=model, stage=stage, go="ok")
+    with pytest.raises(ValueError, match=r"sections 2\.1 and 10"):
+        i2.run(config, run_dir)
+    assert not (run_dir.path / "run_log.json").exists()
+    # The pilot runs on the base 0.6B checkpoint, the other stages on the
+    # four checkpoints of section 2.1.
+    allowed = [("pilot", "qwen3-0.6b-base")] + [
+        (other, key)
+        for other in ("prepare", "fit")
+        for key in (
+            "qwen3-0.6b-base",
+            "qwen3-0.6b",
+            "qwen3-1.7b-base",
+            "qwen3-1.7b",
+        )
+    ]
+    for other, key in allowed:
+        config, run_dir = _run_dir(tmp_path, model=key, stage=other, go="ok")
+        with pytest.raises(DataTouchedError):
+            i2.run(config, run_dir)
+
+
+@pytest.mark.parametrize("model", ["qwen3-1.7b-base", "qwen3-1.7b"])
+@pytest.mark.parametrize("gpu", ["NVIDIA L4", "Tesla T4"])
+def test_1_7b_refused_on_l4_and_t4(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, model: str, gpu: str
+) -> None:
+    # The pilot runs on qwen3-0.6b-base only, so the fit is the GPU stage
+    # of a 1.7B checkpoint.
+    _stop_at_data(monkeypatch)
+    monkeypatch.setattr(i2, "cuda_device_name", lambda: gpu)
+    config, run_dir = _run_dir(tmp_path, model=model, stage="fit", go="ok")
     with pytest.raises(ValueError, match="never runs on an L4 or a T4"):
         i2.run(config, run_dir)
     assert not (run_dir.path / "run_log.json").exists()
@@ -276,7 +312,7 @@ def test_1_7b_refused_on_l4_and_t4(
     ):
         monkeypatch.setattr(i2, "cuda_device_name", lambda g=other_gpu: g)
         config, run_dir = _run_dir(
-            tmp_path, model=other_model, stage=stage, go=f"ok {other_gpu}"
+            tmp_path, model=other_model, stage="fit", go=f"ok {other_gpu}"
         )
         with pytest.raises(DataTouchedError):
             i2.run(config, run_dir)

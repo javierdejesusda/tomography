@@ -1761,6 +1761,9 @@ def extract_task(
 Stage = Literal["prepare", "pilot", "fit", "analysis"]
 RunKind = Literal["full", "reduced", "pilot"]
 
+# The checkpoints of section 2.1; the pilot runs on the first (section 10).
+MODELS = ("qwen3-0.6b-base", "qwen3-0.6b", "qwen3-1.7b-base", "qwen3-1.7b")
+PILOT_MODEL = "qwen3-0.6b-base"
 REDUCED_MODELS = frozenset({"qwen3-1.7b"})
 LARGE_MODELS = frozenset({"qwen3-1.7b-base", "qwen3-1.7b"})
 SMALL_GPUS = ("L4", "T4")
@@ -1901,6 +1904,12 @@ def refused_gpu(model: str, device_name: str | None) -> bool:
 
 def _guard(config: Config, run_dir: RunDir) -> str | None:
     """Refuses a run that section 10 does not allow; returns the GPU name."""
+    allowed = (PILOT_MODEL,) if config.stage == "pilot" else MODELS
+    if config.model not in allowed:
+        raise ValueError(
+            f"I2 runs stage {config.stage} on {list(allowed)} only (sections"
+            f" 2.1 and 10), got {config.model!r}"
+        )
     gpu = config.stage in ("pilot", "fit")
     if gpu and not config.go.strip():
         raise ValueError(
