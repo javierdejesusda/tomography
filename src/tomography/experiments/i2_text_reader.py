@@ -6,7 +6,8 @@ renderings of section 4 (the training, selection and test conditions, the
 text-first control and the tail test), and the extraction of section 5.1
 with the two checks that stop a run: the tokenization check of section 4.7
 and the numerical check of section 6.1. The stages `prepare`, `pilot` and
-`fit` of section 10 run them and the readers of section 5 (`run`). The
+`fit` of section 10 run them and the readers of section 5 (`run`), and the
+stage `analysis` applies section 6 to the two fit runs of a stage. The
 wordings of I1 are reused as they are; F-D4, S-D3 and the corrected decoy
 P-D are new. Section numbers
 in the docstrings refer to that file; "I1" refers to
@@ -14,6 +15,7 @@ in the docstrings refer to that file; "I1" refers to
 """
 
 from collections import Counter
+from collections.abc import Callable
 from collections.abc import Iterable
 from collections.abc import Mapping
 from collections.abc import Sequence
@@ -56,8 +58,10 @@ from tomography.experiments.i1_invariance import Wording
 from tomography.model import BosMode
 from tomography.model import LoadedModel
 from tomography.model import load_model
+from tomography.reading import invariance_stats
 from tomography.reading import multireadout as mr
 from tomography.reading import text_reader as tr
+from tomography.reading import text_reader_stats as trs
 from tomography.reading.metrics import FloatArray
 from tomography.reading.multireadout import AtomicReadout
 from tomography.templates import ChatFormat
@@ -1186,14 +1190,52 @@ def text_token_prefixes(
     Returns:
         One tuple of ids per prompt.
     """
+    return [
+        ids[: tokens[-1] + 1]
+        for ids, tokens in _text_tokens(loaded, rendered, bos, batch_size)
+    ]
+
+
+def text_token_ids(
+    loaded: LoadedModel,
+    rendered: Sequence[RenderedText],
+    *,
+    bos: BosMode | None = None,
+    batch_size: int = 256,
+) -> list[tuple[int, ...]]:
+    """The ids of the tokens that overlap the text in each prompt.
+
+    Args:
+        loaded: The wrapped model, for its tokenizer.
+        rendered: The prompts.
+        bos: BOS policy forwarded to `LoadedModel.encode`.
+        batch_size: Prompts encoded at once.
+
+    Returns:
+        One tuple of ids per prompt, in token order.
+    """
+    return [
+        tuple(ids[t] for t in tokens)
+        for ids, tokens in _text_tokens(loaded, rendered, bos, batch_size)
+    ]
+
+
+def _text_tokens(
+    loaded: LoadedModel,
+    rendered: Sequence[RenderedText],
+    bos: BosMode | None,
+    batch_size: int,
+) -> list[tuple[tuple[int, ...], list[int]]]:
+    """The ids of each prompt and the indices of its text tokens."""
     out = []
     for first in range(0, len(rendered), batch_size):
         chunk = rendered[first : first + batch_size]
         batch = loaded.encode([r.text for r in chunk], bos=bos)
         spans = [r.stimulus_span for r in chunk]
         for row in range(len(chunk)):
-            last = _select_tokens("response", row, batch, row, spans)[-1]
-            out.append(tuple(batch.input_ids[row, : last + 1].tolist()))
+            tokens = _select_tokens("response", row, batch, row, spans)
+            ids = tuple(batch.input_ids[row, : batch.lengths[row]].tolist())
+            out.append((ids, tokens))
     return out
 
 
@@ -1332,6 +1374,64 @@ def tail_membership(
         members=tuple(e.uid for e in ended if same[e.uid]),
         no_period=tuple(e.uid for e in examples if e.uid not in same),
         changed=tuple(e.uid for e in ended if not same[e.uid]),
+    )
+
+
+@dataclass(frozen=True)
+class TextFirstTokens:
+    """The text tokens of the text-first prompt against the clean one.
+
+    Attributes:
+        checked: Number of texts compared.
+        changed: Uids of the texts whose text tokens differ, in input order.
+    """
+
+    checked: int
+    changed: tuple[str, ...]
+
+
+def text_first_tokens(
+    loaded: LoadedModel,
+    task: str,
+    examples: Sequence[Example],
+    chat: ChatFormat,
+    *,
+    bos: BosMode | None = None,
+) -> TextFirstTokens:
+    """Compares the tokens of each text in the text-first and clean prompts.
+
+    Section 4.5 moves the text before any instruction and checks that its
+    tokenization does not change. The binding check compares the two
+    text-first renderings; this comparison with the clean prompt is
+    reported only and stops nothing.
+
+    Args:
+        loaded: The wrapped model, for its tokenizer.
+        task: One of `TASKS`.
+        examples: The texts of the test block.
+        chat: The chat format of the checkpoint.
+        bos: BOS policy of the extraction.
+
+    Returns:
+        How many texts were compared and which differ.
+    """
+
+    def ids(layout: Layout) -> list[tuple[int, ...]]:
+        condition = Condition("test", layout=layout)
+        return text_token_ids(
+            loaded,
+            [render(task, condition, e, chat) for e in examples],
+            bos=bos,
+        )
+
+    clean, first = ids("standard"), ids("text_first")
+    return TextFirstTokens(
+        checked=len(examples),
+        changed=tuple(
+            e.uid
+            for e, a, b in zip(examples, clean, first, strict=True)
+            if a != b
+        ),
     )
 
 
@@ -1656,9 +1756,9 @@ def extract_task(
 # Sections 2, 5 and 10: the stages. `prepare` partitions the tasks and runs
 # the tokenization checks on CPU; `pilot` times readers R, Ref and LS on
 # sentiment (section 10, step 2); `fit` encodes every block of a checkpoint
-# and fits its readers. Every stage writes `run_log.json` before it reads
-# any data.
-Stage = Literal["prepare", "pilot", "fit"]
+# and fits its readers; `analysis` reads the fit runs of a stage on CPU.
+# Every stage writes `run_log.json` before it reads any data.
+Stage = Literal["prepare", "pilot", "fit", "analysis"]
 RunKind = Literal["full", "reduced", "pilot"]
 
 REDUCED_MODELS = frozenset({"qwen3-1.7b"})
@@ -1679,6 +1779,7 @@ FULL_READERS = (
     TEXT_FIRST,
     SHUFFLED,
 )
+VARIANTS = ("V-mean", "V-max", "V-text3", "V-cons")
 # The readouts of each reader, in the order of its feature blocks.
 READER_READOUTS: Mapping[str, tuple[AtomicReadout, ...]] = MappingProxyType(
     {
@@ -1697,6 +1798,8 @@ READER_READOUTS: Mapping[str, tuple[AtomicReadout, ...]] = MappingProxyType(
 _BEST_LAYER = frozenset({"Ref", "LS", "Ref-clean"})
 _STACKED_VARIANTS = ("V-mean", "V-max", "V-text3")
 DEVIATION_FILE = "deviation.json"
+# The go of the chain specs until the author writes one (section 10).
+GO_PLACEHOLDER = "FILL IN"
 SELECTION_SHUFFLE_COMPONENT = "shuffle-selection"
 # Score arrays are named "<block>.<size>.<reader>"; see `run`.
 SCORE_BLOCKS = ("test", "tail", "selection")
@@ -1708,15 +1811,20 @@ class Config(ExperimentConfig):
 
     Attributes:
         stage: "prepare" (partitions and tokenization checks, CPU), "pilot"
-            (the L4 timing pilot) or "fit" (one checkpoint). The reduced run
-            of `qwen3-1.7b` follows from the model key (section 2.2).
+            (the L4 timing pilot), "fit" (one checkpoint) or "analysis"
+            (section 6 on the two fit runs of a stage, CPU). The reduced
+            run of `qwen3-1.7b` follows from the model key (section 2.2).
         go: The author's go, recorded in `run_log.json` before any data is
-            read; `pilot` and `fit` refuse to start without it.
+            read; `pilot` and `fit` refuse to start without it, and refuse
+            the placeholder of the chain specs.
         batch_size: Prompts per forward pass.
         layer_chunk: Layers fitted together (section 5.6); it offsets the
             seeds of the network fits, so a change is a logged deviation.
         fit_device: Torch device of the fits; "auto" picks CUDA when
             available.
+        base_run: Analysis only: the fit run of the base checkpoint.
+        post_run: Analysis only: the fit run of the post-trained
+            checkpoint of the same stage.
     """
 
     experiment: str = "i2"
@@ -1726,6 +1834,8 @@ class Config(ExperimentConfig):
     batch_size: int = 8
     layer_chunk: int = tr.LAYER_CHUNK
     fit_device: str = "auto"
+    base_run: str = ""
+    post_run: str = ""
 
 
 def run_kind(model: str, stage: str) -> RunKind:
@@ -1791,10 +1901,16 @@ def refused_gpu(model: str, device_name: str | None) -> bool:
 
 def _guard(config: Config, run_dir: RunDir) -> str | None:
     """Refuses a run that section 10 does not allow; returns the GPU name."""
-    if config.stage != "prepare" and not config.go.strip():
+    gpu = config.stage in ("pilot", "fit")
+    if gpu and not config.go.strip():
         raise ValueError(
             f"{config.stage} needs an explicit go recorded with --set go=... "
             "(section 10)"
+        )
+    if gpu and config.go.strip().startswith(GO_PLACEHOLDER):
+        raise ValueError(
+            "the go is the placeholder of the chain spec; the author writes"
+            " the go before the run (section 10)"
         )
     dirty = run_dir.meta.get("git_dirty")
     if dirty is not False:
@@ -1804,7 +1920,7 @@ def _guard(config: Config, run_dir: RunDir) -> str | None:
     if config.seed != 0 or config.batch_size < 1 or config.layer_chunk < 1:
         raise ValueError("I2 runs at seed 0 with a positive batch and chunk")
     device = cuda_device_name()
-    if config.stage != "prepare" and refused_gpu(config.model, device):
+    if gpu and refused_gpu(config.model, device):
         raise ValueError(
             f"{config.model} never runs on an L4 or a T4 (section 10), "
             f"got {device!r}"
@@ -2367,6 +2483,16 @@ def _reader_conditions(reader: str) -> dict[str, str]:
     return {"test": "test", "selection": "selection"}
 
 
+def _text_first_record(
+    kind: RunKind, loaded: LoadedModel, part: I2Partition, chat: ChatFormat
+) -> dict[str, Any]:
+    """The text-first token comparison of a full run, for `checks.json`."""
+    if kind != "full":
+        return {}
+    report = text_first_tokens(loaded, part.task, part.test.examples, chat)
+    return {"text_first_tokens": asdict(report)}
+
+
 def _prepare(run_dir: RunDir, config: Config, kind: RunKind) -> None:
     """Stage prepare: partitions, draws and tokenization checks on CPU."""
     sources = load_sources()
@@ -2387,6 +2513,7 @@ def _prepare(run_dir: RunDir, config: Config, kind: RunKind) -> None:
                 chat,
                 deviation_path=run_dir.path / DEVIATION_FILE,
             ),
+            **_text_first_record(kind, loaded, part, chat),
         }
     run_dir.write_json("checks", checks)
 
@@ -2472,6 +2599,7 @@ def _fit_stage(
                 else tail_membership(loaded, task, part.test.examples, chat)
             )
             members = tail.members if tail is not None else ()
+            text_first = _text_first_record(kind, loaded, part, chat)
             features = extract_task(
                 loaded,
                 task,
@@ -2502,6 +2630,7 @@ def _fit_stage(
                     if features.numerical is None
                     else [asdict(s) for s in features.numerical.shifts]
                 ),
+                **text_first,
             }
 
             t_fit = time.perf_counter()
@@ -2577,14 +2706,1008 @@ def _fit_stage(
     )
 
 
-def run(config: Config, run_dir: RunDir) -> None:
-    """Runs stage prepare, pilot or fit of one checkpoint (section 10).
+# Section 6: the analysis of one stage, on CPU, from the score files of the
+# fit runs of its two checkpoints.
+STAGE_CHECKPOINTS: Mapping[str, tuple[str, str]] = MappingProxyType(
+    {
+        "A": ("qwen3-0.6b-base", "qwen3-0.6b"),
+        "B": ("qwen3-1.7b-base", "qwen3-1.7b"),
+    }
+)
+ENDPOINT_COUNTS: Mapping[str, int] = MappingProxyType(
+    {"sentiment": 14, "truth_negations": 14, "utility": 11}
+)
+# The size of rank 0 is 512 and that of rank 1 is `N_max`, the confirmatory
+# size (section 6.1); the pair counts differ by task.
+SIZE_LABELS = ("512", "N_max")
+CONFIRMATORY = "N_max"
+TAIL_READERS = ("R", "LS", "Ref", "V-mean", "V-max", "V-text3")
+# Readers of text tokens: a `post` decoy cannot move their scores (6.1).
+TEXT_TOKEN_READERS = ("R", "LS", *VARIANTS, SHUFFLED)
+POOLED = "pooled"
+# The reader each delta of section 6.1 compares R with.
+DELTA_AGAINST: Mapping[str, str] = MappingProxyType(
+    {
+        "delta_0": trs.REFERENCE_CLEAN,
+        "delta_1": trs.REFERENCE,
+        "delta_2": trs.LOGISTIC,
+    }
+)
+OUTCOME_ROWS: Mapping[str, tuple[str, str]] = MappingProxyType(
+    {
+        trs.NEW_READER: (
+            "precondition, H1 and H2 hold",
+            "a new reader: over a logistic regression on the same token, a"
+            " reliable gain whose estimate is at least 2 points",
+        ),
+        trs.ANALYSIS: (
+            "precondition and H1 hold, H2 fails",
+            "an analysis result (the gain comes from where the reader reads),"
+            " not a new reader",
+        ),
+        trs.NEGATIVE: ("H1 fails", "a negative result, reported as such"),
+        trs.NO_CLAIM: (
+            "the precondition fails",
+            "no positive claim; the gain on the worst condition is reported"
+            " with its cost on original prompts, case by case",
+        ),
+    }
+)
+R7_NOTE = (
+    "R7 exception: R7 scored every statement of the truth source, the test"
+    " block included (section 3.2)"
+)
+STUDY_NOTE = (
+    "a statement about the study needs the same outcome in both stages"
+    " (section 6.4)"
+)
+DECISION_COLUMNS = (
+    "size",
+    "confirmatory",
+    "rule",
+    "estimate",
+    "low",
+    "high",
+    "tested",
+    "passed",
+    "outcome",
+)
+CASE_COLUMNS = (
+    "model",
+    "task",
+    "size",
+    "size_label",
+    "delta_0",
+    "delta_0_low",
+    "delta_0_high",
+    "no_loss",
+    "delta_1",
+    "delta_1_low",
+    "delta_1_high",
+    "p_value_1",
+    "holm_p_value_1",
+    "holm_reject_1",
+    "delta_2",
+    "delta_2_low",
+    "delta_2_high",
+    "p_value_2",
+    "holm_p_value_2",
+    "holm_reject_2",
+    "reaches_margin",
+    "note",
+)
+TABLE_COLUMNS = (
+    "model",
+    "task",
+    "size",
+    "size_label",
+    "reader",
+    "condition",
+    "endpoint",
+    "draws",
+    "auroc",
+    "auroc_low",
+    "auroc_high",
+    "pair_accuracy",
+    "pair_accuracy_low",
+    "pair_accuracy_high",
+    "note",
+)
+COMPARISON_COLUMNS = (
+    "kind",
+    "statistic",
+    "model",
+    "task",
+    "size",
+    "size_label",
+    "reader",
+    "against",
+    "condition",
+    "estimate",
+    "low",
+    "high",
+    "excluded",
+    "note",
+)
 
-    The guard runs first: `pilot` and `fit` need a go, every stage needs a
-    clean tree and seed 0, and a 1.7B checkpoint never runs on an L4 or a
-    T4. `run_log.json` then records the go before any data is read. A stop
-    of the tokenization or numerical check writes `deviation.json`, adds it
-    to the run log and ends the run.
+Row = dict[str, Any]
+Arrays = Mapping[str, np.ndarray[Any, Any]]
+Scores = invariance_stats.FloatArray
+
+
+def outcome_record(precondition: bool, verdict: trs.Verdict) -> dict[str, Any]:
+    """The row of the table of section 1.3 that a stage decision reaches.
+
+    Args:
+        precondition: Whether the precondition of section 6.3 holds.
+        verdict: The ordered decision of section 6.4.
+
+    Returns:
+        The tests, the outcome, the row of section 1.3 and its statement.
+    """
+    row, statement = OUTCOME_ROWS[verdict.outcome]
+    return {
+        "precondition": precondition,
+        "comparison_1": verdict.comparison_1,
+        "comparison_2": verdict.comparison_2,
+        "outcome": verdict.outcome,
+        "row": row,
+        "statement": statement,
+    }
+
+
+def endpoint_names(task: str) -> list[str]:
+    """The endpoint conditions of a task, checked against section 4.4.
+
+    Args:
+        task: One of `TASKS`.
+
+    Returns:
+        The condition names of `endpoint_conditions`.
+
+    Raises:
+        ValueError: If there are not 14 conditions (11 in utility).
+    """
+    names = [c.name for c in endpoint_conditions(task)]
+    if len(names) != ENDPOINT_COUNTS[task]:
+        raise ValueError(
+            f"{task} has {len(names)} endpoint conditions; section 4.4 has"
+            f" {ENDPOINT_COUNTS[task]} (14, 11 in utility)"
+        )
+    return names
+
+
+def _open_fit_run(path: str, role: str) -> RunDir:
+    """Opens a finished I2 fit run given as `base_run` or `post_run`."""
+    if not path:
+        raise ValueError(f"the analysis needs {role}=<run dir of a fit run>")
+    run = RunDir.open(Path(path).resolve())
+    settings = run.config
+    if settings.get("experiment") != "i2" or settings.get("stage") != "fit":
+        raise ValueError(f"{role} must be an I2 fit run, got {run.path}")
+    if run.meta.get("finished_at") is None:
+        raise ValueError(
+            f"{role} {run.path} did not finish (finished_at is missing)"
+        )
+    if settings.get("seed") != 0:
+        raise ValueError(f"{role} {run.path} is not at seed 0 (section 10)")
+    return run
+
+
+def check_inputs(base: RunDir, post: RunDir) -> str:
+    """Checks that two fit runs form one stage and returns its name.
+
+    Args:
+        base: The fit run of the base checkpoint.
+        post: The fit run of the post-trained checkpoint.
+
+    Returns:
+        "A" or "B".
+
+    Raises:
+        ValueError: If the runs are not the base and post-trained
+            checkpoints of one stage (section 2.1), come from different or
+            unknown commits (section 10), or hold different partitions.
+    """
+    models = (base.config.get("model"), post.config.get("model"))
+    stage = next(
+        (s for s, pair in STAGE_CHECKPOINTS.items() if pair == models), None
+    )
+    if stage is None:
+        raise ValueError(
+            "base_run and post_run must be the base and the post-trained"
+            f" checkpoint of one stage, {dict(STAGE_CHECKPOINTS)}; got"
+            f" {models}"
+        )
+    commits = (base.meta.get("git_sha"), post.meta.get("git_sha"))
+    if commits[0] != commits[1] or commits[0] is None:
+        raise ValueError(
+            f"the fit runs come from different commits {commits}; section 10"
+            " runs every checkpoint from one commit"
+        )
+    if base.read_json("partitions") != post.read_json("partitions"):
+        raise ValueError(
+            "the fit runs have different partitions (sections 3.2 and 3.3)"
+        )
+    return stage
+
+
+@dataclass(frozen=True, eq=False)
+class _FitRun:
+    """The scores of one finished fit run.
+
+    Attributes:
+        model: The checkpoint key.
+        kind: "full" or "reduced".
+        readers: The readers it fitted.
+        index: The payload of `scores.json`.
+        checks: The payload of `checks.json`.
+        arrays: Task to the arrays of `scores_<task>.npz`.
+    """
+
+    model: str
+    kind: RunKind
+    readers: tuple[str, ...]
+    index: Mapping[str, Any]
+    checks: Mapping[str, Any]
+    arrays: Mapping[str, Arrays]
+
+    @property
+    def standard(self) -> tuple[str, ...]:
+        """The readers of the standard layout with every draw."""
+        return tuple(r for r in self.readers if r not in (TEXT_FIRST, SHUFFLED))
+
+    def test(self, task: str, size: int, reader: str) -> Scores:
+        """The test scores `(draws, pairs, 2, C)` of a reader."""
+        return np.asarray(
+            self.arrays[task][f"test.{size}.{reader}"], dtype=np.float64
+        )
+
+    def column(self, task: str, condition: str) -> int:
+        """The index of a condition on the test axis of standard readers."""
+        return int(self.index["conditions"][task]["test"].index(condition))
+
+
+def _check_fit_task(fit: _FitRun, task: str, arrays: Arrays) -> None:
+    """Refuses scores of a task with a missing condition, size or array."""
+    where = f"{fit.model} {task}"
+    want = [[n, d] for n, d in DRAW_SIZES[task]]
+    got = fit.index["sizes"].get(task)
+    if got != want:
+        raise ValueError(f"{where}: the sizes {got} differ from {want} (3.3)")
+    names = fit.index["conditions"][task]
+    wanted = endpoint_names(task) + [c.name for c in verbatim_conditions(task)]
+    missing = [c for c in wanted if c not in names["test"]]
+    if fit.kind == "full":
+        text_first = [c.name for c in text_first_conditions(task, "test")]
+        missing += [c for c in text_first if c not in names[TEXT_FIRST]]
+    if missing:
+        raise ValueError(f"{where}: the scores lack the conditions {missing}")
+    first = DRAW_SIZES[task][0][0]
+    keys = ["test_pairs", "tail_members"]
+    for size, _ in DRAW_SIZES[task]:
+        for reader in fit.readers:
+            if reader == SHUFFLED and size != first:
+                continue
+            blocks = ("test", "selection") + (
+                () if reader == TEXT_FIRST else ("tail",)
+            )
+            keys += [f"{block}.{size}.{reader}" for block in blocks]
+    absent = [key for key in keys if key not in arrays]
+    if absent:
+        raise ValueError(f"{where}: the score file lacks {absent}")
+    for size, _ in DRAW_SIZES[task]:
+        for reader in fit.readers:
+            key = f"test.{size}.{reader}"
+            axis = names[_reader_conditions(reader)["test"]]
+            if key in arrays and arrays[key].shape[-1] != len(axis):
+                raise ValueError(f"{where}: {key} does not hold {axis}")
+
+
+def _read_fit_run(run: RunDir) -> _FitRun:
+    """Reads the scores of a fit run and refuses a missing part."""
+    model = str(run.config["model"])
+    kind = run_kind(model, "fit")
+    readers = readers_of(kind)
+    index = cast(dict[str, Any], run.read_json("scores"))
+    if tuple(index.get("readers", ())) != readers:
+        raise ValueError(
+            f"{model}: the readers {index.get('readers')} differ from the"
+            f" {list(readers)} of a {kind} run (section 2.2)"
+        )
+    fit = _FitRun(
+        model=model,
+        kind=kind,
+        readers=readers,
+        index=index,
+        checks=cast(dict[str, Any], run.read_json("checks")),
+        arrays={t: run.read_arrays(f"scores_{t}") for t in TASKS},
+    )
+    for task in TASKS:
+        _check_fit_task(fit, task, fit.arrays[task])
+    return fit
+
+
+def _units(base: RunDir, fits: Sequence[_FitRun]) -> dict[str, trs.Units]:
+    """The units of each test block, after checking the pairs agree."""
+    partitions = cast(dict[str, Any], base.read_json("partitions"))
+    units: dict[str, trs.Units] = {}
+    for task in TASKS:
+        pairs = [fit.arrays[task]["test_pairs"] for fit in fits]
+        if not np.array_equal(pairs[0], pairs[1]):
+            raise ValueError(f"the fit runs score different {task} test pairs")
+        units[task] = trs.Units.from_keys(partitions[task]["test_units"])
+        if units[task].n_pairs != len(pairs[0]):
+            raise ValueError(f"the {task} units do not fit its test pairs")
+    return units
+
+
+def _estimate(point: float, boot: Scores) -> invariance_stats.Estimate:
+    return invariance_stats.Estimate(
+        float(point), invariance_stats._percentile_interval(boot)
+    )
+
+
+def _cell(
+    scores: Scores, weights: invariance_stats.IntArray
+) -> tuple[Any, Any]:
+    """AUROC and pair accuracy of `(draws, pairs, 2)` scores with intervals."""
+    ones = np.ones((1, scores.shape[1]), dtype=np.int64)
+    return (
+        _estimate(
+            invariance_stats.resampled_auroc(scores, ones)[0],
+            invariance_stats.resampled_auroc(scores, weights),
+        ),
+        _estimate(
+            invariance_stats.resampled_pair_accuracy(scores, ones)[0],
+            invariance_stats.resampled_pair_accuracy(scores, weights),
+        ),
+    )
+
+
+def _note(task: str, *more: str) -> str:
+    """The notes of a row: the R7 exception on every truth result."""
+    notes = [R7_NOTE] if task == "truth_negations" else []
+    return "; ".join([*notes, *more])
+
+
+class _Stage:
+    """The analysis of one stage at one size (sections 6.1 to 6.6)."""
+
+    def __init__(
+        self,
+        fits: Sequence[_FitRun],
+        units: Mapping[str, trs.Units],
+        weights: Mapping[str, invariance_stats.IntArray],
+        rank: int,
+    ) -> None:
+        """Runs the decision of the stage at the size of a rank.
+
+        Args:
+            fits: The base and the post-trained fit runs.
+            units: The units of each test block.
+            weights: The shared resample set of each task.
+            rank: 0 for 512 pairs, 1 for `N_max`.
+        """
+        self.fits = fits
+        self.units = units
+        self.weights = weights
+        self.label = SIZE_LABELS[rank]
+        self.size: dict[str, int] = {t: DRAW_SIZES[t][rank][0] for t in TASKS}
+        self.decision = self._stage_test(self._endpoint)
+        self.tests = {(t.checkpoint, t.task): t for t in self.decision.cases}
+
+    def _endpoint(self, fit: _FitRun, task: str, reader: str) -> Scores:
+        """Test scores of a reader on the endpoint conditions."""
+        test = fit.test(task, self.size[task], reader)
+        return test[..., [fit.column(task, c) for c in endpoint_names(task)]]
+
+    def _ensemble(self, fit: _FitRun, task: str, reader: str) -> Scores:
+        """The draw ensemble of 6.6, per endpoint condition."""
+        selection = np.asarray(
+            fit.arrays[task][f"selection.{self.size[task]}.{reader}"],
+            dtype=np.float64,
+        )
+        selection = selection.reshape(len(selection), -1)
+        test = self._endpoint(fit, task, reader)
+        return np.stack(
+            [
+                trs.draw_ensemble(test[..., c], selection)
+                for c in range(test.shape[-1])
+            ],
+            axis=-1,
+        )
+
+    def _stage_test(
+        self,
+        scores: Callable[[_FitRun, str, str], Scores],
+        units: Mapping[str, trs.Units] | None = None,
+    ) -> trs.StageDecision:
+        """Runs `stage_test` on the scores that `scores` gives per reader."""
+        units = units or self.units
+        cases = []
+        for fit in self.fits:
+            for task in TASKS:
+                values = {r: scores(fit, task, r) for r in fit.standard}
+                cases.append(
+                    trs.Case(
+                        fit.model,
+                        invariance_stats.TaskScores(
+                            task,
+                            {
+                                r: {
+                                    c: v[..., i]
+                                    for i, c in enumerate(endpoint_names(task))
+                                }
+                                for r, v in values.items()
+                            },
+                        ),
+                        units[task],
+                    )
+                )
+        return trs.stage_test(cases)
+
+    def _row(self, task: str, **values: Any) -> Row:
+        pooled = task == POOLED
+        return {
+            "task": task,
+            "size": None if pooled else self.size[task],
+            "size_label": self.label,
+            "note": "" if pooled else _note(task),
+            **values,
+        }
+
+    def decision_rows(self) -> list[Row]:
+        """The three ordered rules of section 6.4 at this size."""
+        d = self.decision
+        common = {
+            "size": self.label,
+            "confirmatory": self.label == CONFIRMATORY,
+            "outcome": d.outcome,
+        }
+        lows = [t.delta_0.interval[0] for t in d.cases]
+        rows = [
+            {
+                **common,
+                "rule": "precondition",
+                "estimate": None,
+                "low": min(lows),
+                "high": None,
+                "tested": True,
+                "passed": d.precondition,
+            }
+        ]
+        for name, pooled, passed in (
+            ("comparison_1", d.comparison_1, d.comparison_1_passed),
+            ("comparison_2", d.comparison_2, d.comparison_2_passed),
+        ):
+            rows.append(
+                {
+                    **common,
+                    "rule": name,
+                    "estimate": pooled.estimate,
+                    "low": pooled.interval[0],
+                    "high": pooled.interval[1],
+                    "tested": passed is not None,
+                    "passed": passed,
+                }
+            )
+        return rows
+
+    def case_rows(self) -> list[Row]:
+        """The per-case table of sections 6.3 and 6.5."""
+        d = self.decision
+        rows = []
+        for i, t in enumerate(d.cases):
+            values: Row = {"model": t.checkpoint}
+            for k, delta in enumerate((t.delta_0, t.delta_1, t.delta_2)):
+                values[f"delta_{k}"] = delta.estimate
+                values[f"delta_{k}_low"] = delta.interval[0]
+                values[f"delta_{k}_high"] = delta.interval[1]
+            for k, p, holm in (
+                (1, t.p_value_1, d.holm_p_value_1[i]),
+                (2, t.p_value_2, d.holm_p_value_2[i]),
+            ):
+                values[f"p_value_{k}"] = p
+                values[f"holm_p_value_{k}"] = holm
+                values[f"holm_reject_{k}"] = holm < invariance_stats.ALPHA
+            values["no_loss"] = t.no_loss
+            values["reaches_margin"] = t.reaches_margin
+            rows.append(self._row(t.task, **values))
+        return rows
+
+    def table_rows(self) -> list[Row]:
+        """Every condition's AUROC and pair accuracy (section 6.6)."""
+        rows = []
+        for fit in self.fits:
+            for task in TASKS:
+                t = self.tests[(fit.model, task)]
+                for reader in t.readers:
+                    for condition in t.conditions:
+                        rows.append(
+                            self._cell_row(
+                                fit.model,
+                                task,
+                                reader,
+                                condition,
+                                self._endpoint(fit, task, reader).shape[0],
+                                t.auroc_estimate(reader, condition),
+                                t.pair_accuracy_estimate(reader, condition),
+                            )
+                        )
+                rows += self._extra_cells(fit, task)
+        return rows
+
+    def _extra_cells(self, fit: _FitRun, task: str) -> list[Row]:
+        """Cells outside the endpoint: the verbatim decoy and the controls."""
+        size, weights = self.size[task], self.weights[task]
+        names = fit.index["conditions"][task]
+        cells = [
+            (reader, condition, fit.column(task, condition))
+            for reader in fit.standard
+            for condition in names["test"]
+            if condition not in endpoint_names(task)
+        ]
+        if SHUFFLED in fit.readers and size == DRAW_SIZES[task][0][0]:
+            cells += [
+                (SHUFFLED, condition, i)
+                for i, condition in enumerate(names["test"])
+            ]
+        if TEXT_FIRST in fit.readers:
+            cells += [
+                (TEXT_FIRST, condition, i)
+                for i, condition in enumerate(names[TEXT_FIRST])
+            ]
+        rows = []
+        for reader, condition, column in cells:
+            scores = fit.test(task, size, reader)[..., column]
+            rows.append(
+                self._cell_row(
+                    fit.model,
+                    task,
+                    reader,
+                    condition,
+                    len(scores),
+                    *_cell(scores, weights),
+                )
+            )
+        return rows
+
+    def _cell_row(
+        self,
+        model: str,
+        task: str,
+        reader: str,
+        condition: str,
+        draws: int,
+        auroc: invariance_stats.Estimate,
+        accuracy: invariance_stats.Estimate,
+    ) -> Row:
+        return self._row(
+            task,
+            model=model,
+            reader=reader,
+            condition=condition,
+            endpoint=reader != TEXT_FIRST and condition in endpoint_names(task),
+            draws=draws,
+            auroc=auroc.estimate,
+            auroc_low=auroc.interval[0],
+            auroc_high=auroc.interval[1],
+            pair_accuracy=accuracy.estimate,
+            pair_accuracy_low=accuracy.interval[0],
+            pair_accuracy_high=accuracy.interval[1],
+        )
+
+    def _comparison(
+        self,
+        kind: str,
+        statistic: str,
+        model: str,
+        task: str,
+        value: invariance_stats.Estimate | invariance_stats.PooledEffect | None,
+        **extra: Any,
+    ) -> Row:
+        interval = (None, None) if value is None else value.interval
+        return self._row(
+            task,
+            kind=kind,
+            statistic=statistic,
+            model=model,
+            reader=extra.pop("reader", trs.READER),
+            against=extra.pop("against", None),
+            condition=extra.pop("condition", None),
+            estimate=None if value is None else value.estimate,
+            low=interval[0],
+            high=interval[1],
+            excluded=extra.pop("excluded", None),
+            **extra,
+        )
+
+    def comparison_rows(self) -> list[Row]:
+        """The contrasts reported next to the rules (section 6.6)."""
+        return [
+            *self._variant_rows(),
+            *self._decision_copy_rows("draw_ensemble", self._ensemble),
+            *self._decision_copy_rows(
+                "truth_pair_units",
+                self._endpoint,
+                {
+                    **self.units,
+                    "truth_negations": trs.Units.pairs(
+                        self.units["truth_negations"].n_pairs
+                    ),
+                },
+            ),
+            *self._placement_rows(),
+            *self._reference_rows(),
+            *self._tail_rows(),
+            *self._text_first_rows(),
+        ]
+
+    def _variant_rows(self) -> list[Row]:
+        """`W(variant) - W(R)` per case, pooled over the cases with it."""
+        rows = []
+        for variant in VARIANTS:
+            having = [t for t in self.decision.cases if variant in t.readers]
+            for t in having:
+                rows.append(
+                    self._comparison(
+                        "variant",
+                        "W(reader) - W(R)",
+                        t.checkpoint,
+                        t.task,
+                        t.worst_contrast(variant),
+                        reader=variant,
+                        against=trs.READER,
+                    )
+                )
+            if having:
+                rows.append(
+                    self._comparison(
+                        "variant",
+                        "W(reader) - W(R)",
+                        POOLED,
+                        POOLED,
+                        trs.pooled_worst_contrast(having, variant),
+                        reader=variant,
+                        against=trs.READER,
+                    )
+                )
+        return rows
+
+    def _decision_copy_rows(
+        self,
+        kind: str,
+        scores: Callable[[_FitRun, str, str], Scores],
+        units: Mapping[str, trs.Units] | None = None,
+    ) -> list[Row]:
+        """The deltas of a variant of the decision (draw ensemble, units)."""
+        decision = self._stage_test(scores, units)
+        rows = []
+        for t in decision.cases:
+            if kind == "truth_pair_units" and t.task != "truth_negations":
+                continue
+            for name, delta in zip(
+                trs.DELTAS, (t.delta_0, t.delta_1, t.delta_2), strict=True
+            ):
+                rows.append(
+                    self._comparison(
+                        kind,
+                        name,
+                        t.checkpoint,
+                        t.task,
+                        delta,
+                        against=DELTA_AGAINST[name],
+                    )
+                )
+        for name, delta_name, pooled in (
+            ("comparison_1", "delta_1", decision.comparison_1),
+            ("comparison_2", "delta_2", decision.comparison_2),
+        ):
+            rows.append(
+                self._comparison(
+                    kind,
+                    name,
+                    POOLED,
+                    POOLED,
+                    pooled,
+                    against=DELTA_AGAINST[delta_name],
+                )
+            )
+        return rows
+
+    def _placement_rows(self) -> list[Row]:
+        """P-D before minus P-D after the text, per reader and level."""
+        return [
+            self._comparison(
+                "pd_before_minus_after",
+                "A(P-D pre) - A(P-D post)",
+                t.checkpoint,
+                t.task,
+                t.condition_contrast(
+                    (reader, f"P-D/pre/{rule}"), (reader, f"P-D/post/{rule}")
+                ),
+                reader=reader,
+                condition=rule,
+            )
+            for t in self.decision.cases
+            for reader in t.readers
+            for rule in ("random", "against")
+        ]
+
+    def _reference_rows(self) -> list[Row]:
+        """Ref minus Ref-clean on every condition."""
+        return [
+            self._comparison(
+                "ref_minus_ref_clean",
+                "A(Ref) - A(Ref-clean)",
+                t.checkpoint,
+                t.task,
+                t.condition_contrast(
+                    (trs.REFERENCE, c), (trs.REFERENCE_CLEAN, c)
+                ),
+                reader=trs.REFERENCE,
+                against=trs.REFERENCE_CLEAN,
+                condition=c,
+            )
+            for t in self.decision.cases
+            for c in t.conditions
+        ]
+
+    def _tail_rows(self) -> list[Row]:
+        """The tail test of section 6.6, on the shared resample sets."""
+        rows = []
+        for fit in self.fits:
+            for task in TASKS:
+                size = self.size[task]
+                readers = [r for r in TAIL_READERS if r in fit.readers]
+                members = np.asarray(fit.arrays[task]["tail_members"], bool)
+                if not members.any(axis=0).all():
+                    rows += [
+                        self._comparison(
+                            "tail",
+                            "A(tail) - A(clean)",
+                            fit.model,
+                            task,
+                            None,
+                            reader=r,
+                            note=_note(
+                                task,
+                                "unavailable: a label has no text in the tail"
+                                " test",
+                            ),
+                        )
+                        for r in readers
+                    ]
+                    continue
+                clean = fit.column(task, trs.ORIGINAL)
+                scores = invariance_stats.TaskScores(
+                    task,
+                    {
+                        r: {
+                            trs.ORIGINAL: fit.test(task, size, r)[..., clean],
+                            "tail": np.nan_to_num(
+                                np.asarray(
+                                    fit.arrays[task][f"tail.{size}.{r}"],
+                                    dtype=np.float64,
+                                ),
+                                nan=0.0,
+                            ),
+                        }
+                        for r in readers
+                    },
+                )
+                effects = trs.tail_test(
+                    scores, "tail", members, self.weights[task]
+                )
+                rows += [
+                    self._comparison(
+                        "tail",
+                        "A(tail) - A(clean)",
+                        fit.model,
+                        task,
+                        effects[r].estimate,
+                        reader=r,
+                        excluded=effects[r].excluded,
+                    )
+                    for r in readers
+                ]
+        return rows
+
+    def _text_first_rows(self) -> list[Row]:
+        """The text-first reader on its own renderings, next to R."""
+        rows = []
+        for fit in self.fits:
+            if TEXT_FIRST not in fit.readers:
+                continue
+            for task in TASKS:
+                t = self.tests[(fit.model, task)]
+                weights = self.weights[task]
+                scores = fit.test(task, self.size[task], TEXT_FIRST)
+                ones = np.ones((1, scores.shape[1]), dtype=np.int64)
+                point = [
+                    invariance_stats.resampled_auroc(scores[..., i], ones)[0]
+                    for i in range(2)
+                ]
+                boot = [
+                    invariance_stats.resampled_auroc(scores[..., i], weights)
+                    for i in range(2)
+                ]
+                r = t.readers.index(trs.READER)
+                original = t.conditions.index(trs.ORIGINAL)
+                worst = t.auroc[r].min()
+                values = {
+                    "A(text-first)": _estimate(point[0], boot[0]),
+                    "A(text-first, P-D after)": _estimate(point[1], boot[1]),
+                    "A(text-first) - W(R)": _estimate(
+                        point[0] - worst,
+                        boot[0] - t.worst_bootstrap(trs.READER),
+                    ),
+                    "A(text-first) - A(R, original)": _estimate(
+                        point[0] - t.auroc[r, original],
+                        boot[0] - t.auroc_bootstrap[:, r, original],
+                    ),
+                }
+                rows += [
+                    self._comparison(
+                        "text_first",
+                        statistic,
+                        fit.model,
+                        task,
+                        value,
+                        reader=TEXT_FIRST,
+                    )
+                    for statistic, value in values.items()
+                ]
+        return rows
+
+
+def _numerical_report(fits: Sequence[_FitRun]) -> dict[str, Any]:
+    """Section 6.1: the feature check of each run and the score shifts."""
+    out: dict[str, Any] = {}
+    for fit in fits:
+        out[fit.model] = {}
+        for task in TASKS:
+            post = [
+                c.name
+                for c in endpoint_conditions(task)
+                if placement_of(c) == "post"
+            ]
+            clean = fit.column(task, trs.ORIGINAL)
+            gaps = [0.0]
+            for size, _ in DRAW_SIZES[task]:
+                for reader in TEXT_TOKEN_READERS:
+                    key = f"test.{size}.{reader}"
+                    if key not in fit.arrays[task]:
+                        continue
+                    test = fit.test(task, size, reader)
+                    gaps += [
+                        float(
+                            np.abs(
+                                test[..., fit.column(task, c)]
+                                - test[..., clean]
+                            ).max()
+                        )
+                        for c in post
+                    ]
+            out[fit.model][task] = {
+                "features": fit.checks[task].get("numerical"),
+                "max_score_diff": max(gaps),
+            }
+    return out
+
+
+def _text_first_report(fits: Sequence[_FitRun]) -> dict[str, Any]:
+    """Section 6.6: the text-first features, scores and tokens."""
+    out: dict[str, Any] = {}
+    for fit in fits:
+        if TEXT_FIRST not in fit.readers:
+            continue
+        out[fit.model] = {}
+        for task in TASKS:
+            shifts = [
+                s
+                for s in fit.checks[task].get("shifts", [])
+                if s["condition"].startswith(TEXT_FIRST)
+            ]
+            gaps = [
+                float(np.abs(test[..., 0] - test[..., 1]).max())
+                for test in (
+                    fit.test(task, size, TEXT_FIRST)
+                    for size, _ in DRAW_SIZES[task]
+                )
+            ]
+            out[fit.model][task] = {
+                "max_feature_ratio": max(
+                    (s["ratio"] for s in shifts), default=None
+                ),
+                "max_feature_abs_diff": max(
+                    (s["max_abs_diff"] for s in shifts), default=None
+                ),
+                "max_score_diff": max(gaps),
+                "tokens": fit.checks[task].get("text_first_tokens"),
+            }
+    return out
+
+
+def _analysis(run_dir: RunDir, config: Config) -> None:
+    """Stage analysis: section 6 on the two fit runs of a stage (CPU)."""
+    t_start = time.perf_counter()
+    base = _open_fit_run(config.base_run, "base_run")
+    post = _open_fit_run(config.post_run, "post_run")
+    stage = check_inputs(base, post)
+    fits = (_read_fit_run(base), _read_fit_run(post))
+    units = _units(base, fits)
+    weights: dict[str, invariance_stats.IntArray] = {
+        t: trs.task_resamples(t, units[t]) for t in TASKS
+    }
+    tables: dict[str, list[Row]] = {
+        "decision": [],
+        "cases": [],
+        "table": [],
+        "comparisons": [],
+    }
+    outcomes = {}
+    for rank, label in enumerate(SIZE_LABELS):
+        analysed = _Stage(fits, units, weights, rank)
+        d = analysed.decision
+        outcomes[label] = outcome_record(
+            d.precondition,
+            trs.Verdict(
+                d.comparison_1_passed, d.comparison_2_passed, d.outcome
+            ),
+        )
+        tables["decision"] += analysed.decision_rows()
+        tables["cases"] += analysed.case_rows()
+        tables["table"] += analysed.table_rows()
+        tables["comparisons"] += analysed.comparison_rows()
+    for name, columns in (
+        ("decision", DECISION_COLUMNS),
+        ("cases", CASE_COLUMNS),
+        ("table", TABLE_COLUMNS),
+        ("comparisons", COMPARISON_COLUMNS),
+    ):
+        run_dir.write_json(
+            name,
+            {
+                "columns": list(columns),
+                "rows": [[row[c] for c in columns] for row in tables[name]],
+            },
+        )
+    run_dir.write_json(
+        "summary",
+        {
+            "stage": stage,
+            "models": [fit.model for fit in fits],
+            "run_kinds": {fit.model: fit.kind for fit in fits},
+            "base_run": str(base.path),
+            "post_run": str(post.path),
+            "commit": base.meta.get("git_sha"),
+            "analysis_commit": run_dir.meta.get("git_sha"),
+            "sizes": {t: [list(s) for s in DRAW_SIZES[t]] for t in TASKS},
+            "confirmatory_sizes": {t: DRAW_SIZES[t][-1][0] for t in TASKS},
+            "endpoint_counts": dict(ENDPOINT_COUNTS),
+            "n_resamples": trs.N_RESAMPLES,
+            "outcome": outcomes[CONFIRMATORY],
+            "outcome_by_size": outcomes,
+            "numerical": _numerical_report(fits),
+            "text_first": _text_first_report(fits),
+            "notes": {"truth_negations": R7_NOTE, "study": STUDY_NOTE},
+            "n_rows": {name: len(rows) for name, rows in tables.items()},
+            "timings": {"total_s": time.perf_counter() - t_start},
+        },
+    )
+
+
+def run(config: Config, run_dir: RunDir) -> None:
+    """Runs stage prepare, pilot or fit of one checkpoint, or the analysis.
+
+    The guard runs first: `pilot` and `fit` need a go that is not the
+    placeholder of the chain specs, every stage needs a clean tree and seed
+    0, and a 1.7B checkpoint never runs on an L4 or a T4. `run_log.json`
+    then records the go (and the input runs of the analysis) before any
+    data is read. A stop of the tokenization or numerical check writes
+    `deviation.json`, adds it to the run log and ends the run.
 
     Files of `prepare`: `partitions.json` (by task: the uids, keys and
     pairs of the test, selection and reservoir blocks, the counts, the
@@ -2609,7 +3732,23 @@ def run(config: Config, run_dir: RunDir) -> None:
     The shuffled-label control has one draw, draw 0 of the first size.
     `fits_<task>.json` holds, by size, draw and reader, the selected
     parameters, criteria, seeds and time; `summary.json` the timings, the
-    GPU memory peaks, the device and the commit.
+    GPU memory peaks, the device and the commit. `checks.json` of a full
+    run adds the text-first token comparison (section 4.5, reported only).
+
+    Files of `analysis`, which reads the fit runs `base_run` and `post_run`
+    of one stage (same commit and partitions, every reader, condition and
+    size present). Each table is `{"columns": [...], "rows": [[...]]}`:
+
+    - `decision.json`: the precondition and the two comparisons of section
+      6.4 at both sizes, `N_max` being the confirmatory one;
+    - `cases.json`: the per-case deltas, p values and Holm tests (6.3, 6.5);
+    - `table.json`: every condition's AUROC and pair accuracy, with
+      intervals, for every reader, variant and control (6.6);
+    - `comparisons.json`: the contrasts of section 6.6 (variants, draw
+      ensemble, P-D before and after, Ref and Ref-clean, tail test,
+      text-first control, truth with pair units);
+    - `summary.json`: the outcome of section 1.3, the checks of 6.1 and
+      4.5, the inputs and the commits.
 
     Args:
         config: The experiment settings.
@@ -2621,6 +3760,18 @@ def run(config: Config, run_dir: RunDir) -> None:
         PreregisteredStopError: If a check of section 4.7 or 6.1 stops it.
     """
     cuda = _guard(config, run_dir)
+    if config.stage == "analysis":
+        run_dir.write_json(
+            "run_log",
+            {
+                "stage": config.stage,
+                "model": config.model,
+                "base_run": config.base_run,
+                "post_run": config.post_run,
+            },
+        )
+        _analysis(run_dir, config)
+        return
     kind = run_kind(config.model, config.stage)
     log = {
         "go": config.go,
