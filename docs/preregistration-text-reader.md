@@ -965,6 +965,29 @@ Entries after the commit of this file, in date order:
   - Analysis (section 6.1). The rules of comparisons 1 and 2 are applied
     only at `N_max`; at 512 pairs no verdict is computed.
 
+- 2026-12-05, steps 2 to 4 of section 10 ran on one Colab L4 runtime at
+  commit `d9977688`, with a clean tree in every run, under the author's go
+  for stage A on L4 (about 13 h, about 32 units, 48 with the margin). The go
+  is in the `run_log.json` of the pilot and of both fit runs.
+  - Pilot (step 2): `results/i2/qwen3-0.6b-base/612bdc565e13`, 4 min 24 s.
+    It projected about 10.4 h and about 30 units at the measured rate of
+    2.73 units per hour (section 10 assumed 2.33), inside the margin.
+  - Stage A (step 3): prepare `beca35b5abab` (30 s), fit of
+    `qwen3-0.6b-base` `5531d83d7fc8` (14,474 s) and fit of `qwen3-0.6b`
+    `dc5be5b7367d` (14,781 s), peak GPU memory 16.6 GB. The runtime used
+    24.27 units (balance 459.20 to 434.93), setup and pilot included.
+  - Numerical check (section 6.1) on the GPU: largest ratio to `rho`
+    2.0e-4 for `qwen3-0.6b-base` and 3.0e-4 for `qwen3-0.6b`, under the
+    1e-3 stop.
+  - Deviation (step 4). The stage A analysis, planned on CPU, ran as the
+    last job of the chain on the same runtime (`10da60f6b841`, 80 s), with
+    the same commit and the fits above. No data, rule or setting changed.
+  - Stage A outcome (section 6.4), seen before any go for stage B: the
+    precondition fails. On sentiment the lower bound of `delta_0` is -0.060
+    for `qwen3-0.6b-base` and -0.063 for `qwen3-0.6b`, below -0.02; it
+    holds on truth and utility for both checkpoints. Comparisons 1 and 2
+    are therefore not tested, and stage A makes no positive claim.
+
 ## 10. Compute plan and order of runs
 
 GPU runs are on Colab only. A 1.7B checkpoint never runs on an L4 or a T4.
