@@ -2560,8 +2560,10 @@ def _fit_stage(
     """Stages pilot and fit, in the order of M5.
 
     Per task: the model is loaded, the tokenization check runs, one float32
-    memmap is written and the numerical check runs (`extract_task`); the
-    model is freed before the fits, and the memmap is deleted after them.
+    memmap is written and the numerical check runs (`extract_task`), and
+    the model is freed. Every task passes both checks before the first fit,
+    so a stop leaves no fit and no score of any task (section 6.1). Then
+    each task is fitted and its memmap deleted after its fits.
     """
     t_start = time.perf_counter()
     sources = load_sources()
@@ -2581,6 +2583,7 @@ def _fit_stage(
     with tempfile.TemporaryDirectory(
         prefix="i2_cache_", ignore_cleanup_errors=True
     ) as scratch:
+        extracted = []
         for task in tasks:
             part = partitions[task]
             plan = ((PILOT_PAIRS, 1),) if kind == "pilot" else DRAW_SIZES[task]
@@ -2632,7 +2635,9 @@ def _fit_stage(
                 ),
                 **text_first,
             }
+            extracted.append((task, part, task_draws, members, features))
 
+        for task, part, task_draws, members, features in extracted:
             t_fit = time.perf_counter()
             peaks.start()
             blocks = _blocks(kind, part, members)

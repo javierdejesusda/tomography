@@ -402,6 +402,38 @@ def test_stops_end_the_run_with_their_deviation_record(
     assert not (run_dir.path / "summary.json").exists()
 
 
+def test_a_late_numerical_stop_leaves_no_fit_of_any_task(
+    tmp_path: Path, study: Study, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    checked = i2.numerical_check
+
+    def shifted(
+        features: Any, comparisons: Any, readouts: Any, layers: Any, **kw: Any
+    ) -> i2.NumericalReport:
+        # The second task moves a post rendering, so its check fails after
+        # the first task passed.
+        if kw.get("task") == "truth_negations":
+            changed, _ = comparisons[0]
+            features = {**features, changed: np.asarray(features[changed]) + 1}
+        return checked(features, comparisons, readouts, layers, **kw)
+
+    monkeypatch.setattr(i2, "numerical_check", shifted)
+    config, run_dir = _run_dir(tmp_path, stage="fit", go="ok")
+    with pytest.raises(i2.PreregisteredStopError, match=r"section 6\.1"):
+        i2.run(config, run_dir)
+    record = json.loads((run_dir.path / "deviation.json").read_text("utf-8"))
+    assert (record["check"], record["task"]) == ("numerical", "truth_negations")
+    log = run_dir.read_json("run_log")
+    assert isinstance(log, dict)
+    assert log["stopped"]["check"] == "numerical"
+    # No fit is made for any task (section 6.1), and every cache is gone.
+    assert not list(run_dir.path.glob("fits_*"))
+    assert not list(run_dir.path.glob("scores_*"))
+    assert not (run_dir.path / "summary.json").exists()
+    assert [e["task"] for e in study.extractions] == ["sentiment"]
+    assert not study.extractions[0]["path"].exists()
+
+
 def _spy_on_the_order(
     study: Study, monkeypatch: pytest.MonkeyPatch
 ) -> list[tuple[str, int]]:
@@ -410,13 +442,17 @@ def _spy_on_the_order(
     fit_stacked = tr.fit_stacked
 
     def spy(*args: Any, **kwargs: Any) -> tr.StackedFit:
-        # The model of the task is freed and only its memmap is on disk.
+        # Every task is extracted and checked before the first fit, every
+        # model is freed, and the memmap of a task is deleted after its
+        # fits: the task being fitted and the later ones are on disk.
         assert all(ref() is None for ref in study.models)
-        current = study.extractions[-1]["path"]
-        assert current.exists()
-        assert all(not e["path"].exists() for e in study.extractions[:-1])
-        assert len(list(current.parent.iterdir())) == 1
-        fits.append((study.extractions[-1]["task"], len(study.loads)))
+        assert [e["task"] for e in study.extractions] == list(i2.TASKS)
+        on_disk = [e["path"].exists() for e in study.extractions]
+        current = on_disk.index(True)
+        assert all(on_disk[current:])
+        folder = study.extractions[current]["path"].parent
+        assert len(list(folder.iterdir())) == len(on_disk) - current
+        fits.append((study.extractions[current]["task"], len(study.loads)))
         return fit_stacked(*args, **kwargs)
 
     monkeypatch.setattr(tr, "fit_stacked", spy)
@@ -459,10 +495,8 @@ def test_smoke_run_writes_scores_and_tables(
     config, run_dir = _run_dir(tmp_path, stage="fit", go="ok")
     i2.run(config, run_dir)
     # One memmap per task and the model freed before the fits (M5 order):
-    # one load per task after the load of prepare, each before its fits.
-    assert list(dict(fits).items()) == [
-        (task, n) for n, task in enumerate(i2.TASKS, start=2)
-    ]
+    # one load per task after the load of prepare, all before any fit.
+    assert list(dict(fits).items()) == [(task, 4) for task in i2.TASKS]
     assert all(not e["path"].exists() for e in study.extractions)
     fitted = _partitions_record(run_dir)
     for task in i2.TASKS:
