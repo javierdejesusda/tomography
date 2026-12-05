@@ -185,7 +185,18 @@ uv run tomography chain run chain.toml
 [`chains/i2-stage-b.toml`](chains/i2-stage-b.toml) (an A100): prepare, the
 fits of the two checkpoints, then the analysis on CPU. The L4 timing pilot
 runs first, as the one command in the stage A spec. Each fit needs the
-author's go in place of the placeholder of the spec.
+author's go in place of the placeholder of the spec, and every stage refuses
+a tree with a changed tracked file, so the go goes into a copy of the spec
+outside the repository, never into the tracked file. From the clone
+(`/content/tomography` on Colab):
+
+```bash
+cp chains/i2-stage-a.toml /content/i2-stage-a.toml
+# In the copy: out = "/content/tomography/results" (a relative out is read
+# from the folder of the copy) and the go in place of each placeholder.
+uv run tomography chain run /content/i2-stage-a.toml --dry-run
+uv run tomography chain run /content/i2-stage-a.toml
+```
 
 [`cloud.py`](src/tomography/cloud.py) rents a RunPod pod, runs a chain on it
 and pulls the results back (`python -m tomography.cloud up|push|setup|start|

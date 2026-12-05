@@ -5,6 +5,7 @@ import importlib.util
 import json
 from pathlib import Path
 import shutil
+import subprocess
 from types import ModuleType
 from typing import Any
 
@@ -13,6 +14,7 @@ import pytest
 
 from tomography import cli
 from tomography.chain import load_spec
+from tomography.experiments import base as experiments_base
 from tomography.experiments import i2_text_reader as i2
 from tomography.experiments.base import RunDir
 from tomography.experiments.i1_invariance import RenderedText
@@ -637,3 +639,106 @@ def test_chain_specs_pass_dry_run(
     assert len(lines) == len(loaded.jobs)
     assert f"base_run=<run dir of {loaded.jobs[1].name}>" in lines[-1]
     assert "stage=analysis" in lines[-1]
+
+
+def _git(repo: Path, *args: str) -> str:
+    completed = subprocess.run(
+        [
+            "git",
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            f"core.hooksPath={repo / '.no-hooks'}",
+            *args,
+        ],
+        cwd=repo,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return completed.stdout.strip()
+
+
+@pytest.fixture
+def source_repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """A clone stand-in that tracks the two chain specs, as the source."""
+    for variable in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"):
+        monkeypatch.delenv(variable, raising=False)
+    repo = tmp_path / "clone"
+    (repo / "chains").mkdir(parents=True)
+    for spec in ("i2-stage-a.toml", "i2-stage-b.toml"):
+        shutil.copy(CHAINS / spec, repo / "chains" / spec)
+    _git(repo, "init", "-q")
+    _git(repo, "add", "chains")
+    _git(repo, "commit", "-q", "-m", "specs")
+    monkeypatch.setattr(experiments_base, "_SOURCE_DIR", repo)
+    return repo
+
+
+def _filled(text: str, results: Path) -> str:
+    """Fills a spec as its comments say: an absolute out and the go."""
+    text = text.replace('out = "../results"', f'out = "{results.as_posix()}"')
+    return text.replace(
+        f"{i2.GO_PLACEHOLDER}: the author's go (GPU, time, units)",
+        "author go: test",
+    )
+
+
+@pytest.mark.parametrize("spec", ["i2-stage-a.toml", "i2-stage-b.toml"])
+def test_a_filled_copy_outside_the_clone_keeps_the_tree_clean(
+    tmp_path: Path,
+    source_repo: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    spec: str,
+) -> None:
+    monkeypatch.setattr(i2, "cuda_device_name", lambda: None)
+    RUN_TESTS._stop_at_data(monkeypatch)
+    tracked = source_repo / "chains" / spec
+    results = source_repo / "results"
+    copy = tmp_path / "outside" / spec
+    copy.parent.mkdir()
+    copy.write_text(_filled(tracked.read_text("utf-8"), results), "utf-8")
+
+    loaded = load_spec(copy)
+    assert loaded.out == results
+    assert cli.main(["chain", "run", str(copy), "--dry-run"]) == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert all(f"--out {results}" in line for line in lines)
+    fit = next(j for j in loaded.jobs if j.settings["stage"] == "fit")
+    config = i2.Config(model=fit.model, **fit.settings)
+    # The copy leaves the clone clean, so the guard lets the fit read data.
+    run_dir = RunDir.create(config, out_root=loaded.out)
+    assert run_dir.meta["git_dirty"] is False
+    with pytest.raises(RUN_TESTS.DataTouchedError):
+        i2.run(config, run_dir)
+
+    # The go written into the tracked spec makes the tree dirty: refused.
+    tracked.write_text(_filled(tracked.read_text("utf-8"), results), "utf-8")
+    run_dir = RunDir.create(config, out_root=tmp_path / "runs")
+    assert run_dir.meta["git_dirty"] is True
+    with pytest.raises(ValueError, match="clean tree"):
+        i2.run(config, run_dir)
+    assert not (run_dir.path / "run_log.json").exists()
+
+
+@pytest.mark.parametrize("spec", ["i2-stage-a.toml", "i2-stage-b.toml"])
+def test_specs_and_readme_say_to_fill_a_copy_outside_the_clone(
+    spec: str,
+) -> None:
+    text = (CHAINS / spec).read_text("utf-8")
+    for line in (
+        f"#   cp chains/{spec} /content/{spec}",
+        '#   out = "/content/tomography/results"',
+        f"#   uv run tomography chain run /content/{spec} --dry-run",
+        f"#   uv run tomography chain run /content/{spec}",
+    ):
+        assert line in text.splitlines()
+    assert "Replace the placeholder of each fit job" not in text
+    readme = " ".join((ROOT / "README.md").read_text("utf-8").split())
+    assert "copy of the spec outside the repository" in readme
+    assert 'out = "/content/tomography/results"' in readme

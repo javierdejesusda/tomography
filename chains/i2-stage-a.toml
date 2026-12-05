@@ -6,10 +6,20 @@
 #     --set "go=<the author's go for the pilot>"
 #
 # No run starts without the author's go for that run (GPU type, time and
-# compute units). Replace the placeholder of each fit job with that go just
-# before the run; the fit stage refuses the placeholder. Never commit a go.
+# compute units). The fit stage refuses the placeholder go below, and every
+# stage refuses a tree with a changed tracked file (section 10), so the go
+# is never written into this file. From the clone (/content/tomography on
+# Colab), copy the spec outside the repository and fill the copy:
+#   cp chains/i2-stage-a.toml /content/i2-stage-a.toml
+# In the copy, set out to the absolute results folder of the clone (a
+# relative out is read from the folder of the copy),
+#   out = "/content/tomography/results"
+# and write the go of each fit job in place of its placeholder. Then run
+# the copy from the clone:
+#   uv run tomography chain run /content/i2-stage-a.toml --dry-run
+#   uv run tomography chain run /content/i2-stage-a.toml
 #
-# Check the spec with
+# Check this spec with
 #   uv run tomography chain run chains/i2-stage-a.toml --dry-run
 
 [chain]
