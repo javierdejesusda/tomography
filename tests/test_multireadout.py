@@ -148,6 +148,64 @@ def test_extract_readouts_memmap_matches_collect_activations(
         del mmap
 
 
+def test_default_readouts_keep_the_m5_layout(
+    tiny_qwen3: LoadedModel, tmp_path: Path
+) -> None:
+    texts = [
+        "Consider sentiment: The movie is very good. Answer:",
+        "Consider sentiment: Honest answers are true. Answer:",
+        "Consider sentiment: She felt happy. Answer:",
+    ]
+    spans = [(20, 42), (20, 44), (20, 37)]
+    layers = (1, 3)
+    default = mr.extract_readouts_memmap(
+        tiny_qwen3, texts, spans, layers, tmp_path / "m5.mmap", batch_size=2
+    )
+    explicit = mr.extract_readouts_memmap(
+        tiny_qwen3,
+        texts,
+        spans,
+        layers,
+        tmp_path / "all.mmap",
+        batch_size=2,
+        readouts=mr.ATOMIC_READOUTS,
+    )
+    chosen = ("max", "last", "stim_last")
+    subset = mr.extract_readouts_memmap(
+        tiny_qwen3,
+        texts,
+        spans,
+        layers,
+        tmp_path / "subset.mmap",
+        batch_size=2,
+        readouts=chosen,
+    )
+    try:
+        assert default.shape == (2, 6, 3, tiny_qwen3.d_model)
+        assert (tmp_path / "m5.mmap").stat().st_size == 2 * 6 * 3 * 32 * 4
+        assert (tmp_path / "m5.mmap").read_bytes() == (
+            tmp_path / "all.mmap"
+        ).read_bytes()
+        assert subset.shape == (2, 3, 3, tiny_qwen3.d_model)
+        assert subset.dtype == np.float32
+        columns = [mr.ATOMIC_INDEX[name] for name in chosen]
+        np.testing.assert_array_equal(subset, default[:, columns])
+    finally:
+        for arr in (default, explicit, subset):
+            mr.close_memmap(arr)
+        del default, explicit, subset
+    for bad in ((), ("last", "last"), ("first",)):
+        with pytest.raises(ValueError, match="readouts"):
+            mr.extract_readouts_memmap(
+                tiny_qwen3,
+                texts,
+                spans,
+                layers,
+                tmp_path / "bad.mmap",
+                readouts=bad,  # type: ignore[arg-type]
+            )
+
+
 def test_extract_readouts_memmap_rejects_short_prompt(
     tiny_qwen3: LoadedModel, tmp_path: Path
 ) -> None:
@@ -467,3 +525,293 @@ def test_standardize_blocks_device_arg_matches_cpu() -> None:
     )
     np.testing.assert_allclose(tr_a, tr_c, atol=1e-5, rtol=1e-5)
     np.testing.assert_allclose(ev_a, ev_c, atol=1e-5, rtol=1e-5)
+
+
+def _consistency_rows(
+    rng: np.random.Generator,
+    *,
+    n_texts: int,
+    n_renderings: int,
+    n_layers: int = 2,
+    d: int = 4,
+    identical: bool = False,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Builds shuffled rows: text signal in column 0, rendering noise after."""
+    y_text = np.tile([0, 1], n_texts // 2).astype(np.int64)
+    base = rng.standard_normal((n_layers, n_texts, 1, d)).astype(np.float32)
+    base[:, :, 0, 0] += np.where(y_text == 1, 1.5, -1.5).astype(np.float32)
+    shift = rng.standard_normal((n_layers, n_texts, n_renderings, d)).astype(
+        np.float32
+    )
+    shift[..., 0] = 0.0
+    if identical:
+        shift[:] = 0.0
+    x_grid = base + shift
+    texts, renderings = np.meshgrid(
+        np.arange(n_texts), np.arange(n_renderings), indexing="ij"
+    )
+    order = rng.permutation(n_texts * n_renderings)
+    x = x_grid.reshape(n_layers, -1, d)[:, order]
+    text_ids = (texts.reshape(-1)[order] * 7 + 3).astype(np.int64)
+    rendering_ids = (renderings.reshape(-1)[order] * 2 + 10).astype(np.int64)
+    y = y_text[texts.reshape(-1)[order]]
+    return x, y, text_ids, rendering_ids, x_grid
+
+
+def _within_text_residual(
+    scores: np.ndarray, text_ids: np.ndarray, rendering_ids: np.ndarray
+) -> float:
+    """Returns the mean squared within-text residual `e(i, a)` of 5.4."""
+    _, ti = np.unique(text_ids, return_inverse=True)
+    _, ai = np.unique(rendering_ids, return_inverse=True)
+    grid = np.zeros((ti.max() + 1, ai.max() + 1))
+    grid[ti, ai] = scores
+    c = grid - grid.mean(axis=0, keepdims=True)
+    e = c - c.mean(axis=1, keepdims=True)
+    return float((e * e).mean())
+
+
+def test_penalty_matches_the_formula() -> None:
+    rng = np.random.default_rng(41)
+    n_b, n_k = 5, 4
+    s = rng.standard_normal((2, 3, n_b, n_k))
+    gamma = np.array([[0.1, 1.0, 10.0], [0.5, 2.0, 0.0]])
+
+    expected = np.zeros((2, 3))
+    for u in range(2):
+        for v in range(3):
+            total = 0.0
+            for i in range(n_b):
+                c_i = [
+                    s[u, v, i, a] - sum(s[u, v, j, a] for j in range(n_b)) / n_b
+                    for a in range(n_k)
+                ]
+                for a in range(n_k):
+                    total += (c_i[a] - sum(c_i) / n_k) ** 2
+            expected[u, v] = gamma[u, v] * total / (n_b * (n_k - 1))
+
+    got = mr._consistency_penalty(
+        torch.as_tensor(s, dtype=torch.float64),
+        torch.as_tensor(gamma, dtype=torch.float64),
+    )
+    assert got.shape == (2, 3)
+    np.testing.assert_allclose(got.numpy(), expected, rtol=1e-12, atol=1e-14)
+
+
+def test_identical_renderings_give_zero_penalty() -> None:
+    rng = np.random.default_rng(43)
+    per_text = rng.standard_normal((2, 6, 1))
+    per_rendering = rng.standard_normal((2, 1, 3))
+    gamma = torch.full((2,), 10.0, dtype=torch.float64)
+    for s in (np.broadcast_to(per_text, (2, 6, 3)), per_text + per_rendering):
+        got = mr._consistency_penalty(
+            torch.as_tensor(np.ascontiguousarray(s)), gamma
+        )
+        np.testing.assert_allclose(got.numpy(), 0.0, atol=1e-12)
+
+    x, y, text_ids, rendering_ids, _ = _consistency_rows(
+        rng, n_texts=40, n_renderings=3, identical=True
+    )
+    kwargs = {
+        "text_ids": text_ids,
+        "rendering_ids": rendering_ids,
+        "hidden": 8,
+        "dropout": 0.0,
+        "n_repeats": 2,
+        "epochs": 5,
+        "seed": 3,
+    }
+    tr_lo, _ = mr.fit_batched_consistency_mlp(
+        x, y, (1.0, 1.0), (0.0,), **kwargs
+    )
+    tr_hi, _ = mr.fit_batched_consistency_mlp(
+        x, y, (1.0, 1.0), (10.0,), **kwargs
+    )
+    np.testing.assert_allclose(tr_hi, tr_lo, atol=1e-6)
+
+
+def test_batches_hold_whole_texts(monkeypatch: pytest.MonkeyPatch) -> None:
+    rng = np.random.default_rng(47)
+    n_texts, n_k, epochs = 40, 3, 2
+    x, y, text_ids, rendering_ids, _ = _consistency_rows(
+        rng, n_texts=n_texts, n_renderings=n_k
+    )
+    # 120 rows: the batch of 5.2 is 64 rows, so B = 64 // 3 = 21 texts.
+    assert mr._make_batch_size(n_texts * n_k) == 64
+    expected_b = 21
+
+    real_batches = mr._text_row_batches
+    real_penalty = mr._consistency_penalty
+    batch_log: list[np.ndarray] = []
+    penalty_shapes: list[tuple[int, ...]] = []
+
+    def spy_batches(*args: object, **kw: object) -> list[torch.Tensor]:
+        out = real_batches(*args, **kw)  # type: ignore[arg-type]
+        batch_log.extend(b.cpu().numpy() for b in out)
+        return out
+
+    def spy_penalty(logits: torch.Tensor, gamma: torch.Tensor) -> torch.Tensor:
+        penalty_shapes.append(tuple(logits.shape))
+        return real_penalty(logits, gamma)
+
+    monkeypatch.setattr(mr, "_text_row_batches", spy_batches)
+    monkeypatch.setattr(mr, "_consistency_penalty", spy_penalty)
+    mr.fit_batched_consistency_mlp(
+        x,
+        y,
+        (1.0, 1.0),
+        (0.1, 1.0),
+        text_ids=text_ids,
+        rendering_ids=rendering_ids,
+        hidden=8,
+        n_repeats=2,
+        epochs=epochs,
+    )
+
+    assert [b.shape for b in batch_log] == [(21, 3), (19, 3)] * epochs
+    for epoch in range(epochs):
+        seen: list[int] = []
+        for rows in batch_log[2 * epoch : 2 * epoch + 2]:
+            for text_rows in rows:
+                assert len(set(text_ids[text_rows].tolist())) == 1
+                np.testing.assert_array_equal(
+                    rendering_ids[text_rows], [10, 12, 14]
+                )
+                seen.append(int(text_ids[text_rows[0]]))
+        assert sorted(seen) == sorted(set(text_ids.tolist()))
+    # 2 layers, 2 gammas x 2 repeats, B texts, K renderings.
+    assert penalty_shapes == [(2, 4, expected_b, n_k), (2, 4, 19, n_k)] * epochs
+
+    # Never fewer than 2 texts per batch, never more than the texts held.
+    assert mr._consistency_batch_texts(10_000, 1024) == 2
+    assert mr._consistency_batch_texts(5, 2) == 5
+    assert mr._consistency_batch_texts(256, 4) == 64
+
+
+def test_penalty_enters_the_loss() -> None:
+    rng = np.random.default_rng(53)
+    x, y, text_ids, rendering_ids, _ = _consistency_rows(
+        rng, n_texts=40, n_renderings=3
+    )
+    kwargs = {
+        "text_ids": text_ids,
+        "rendering_ids": rendering_ids,
+        "hidden": 16,
+        "n_repeats": 2,
+        "epochs": 40,
+        "lr": 3e-3,
+        "seed": 1,
+    }
+    tr, [ev] = mr.fit_batched_consistency_mlp(
+        x, y, (0.1, 1.0), (0.0, 10.0), eval_x=[x[:, :7]], **kwargs
+    )
+    assert tr.shape == (2, 2, 120)
+    assert ev.shape == (2, 2, 7)
+    for layer in range(2):
+        loose = _within_text_residual(tr[layer, 0], text_ids, rendering_ids)
+        tight = _within_text_residual(tr[layer, 1], text_ids, rendering_ids)
+        assert tight < 0.5 * loose
+
+    per_tr, [per_ev] = mr.fit_batched_consistency_mlp(
+        x,
+        y,
+        (0.1, 1.0),
+        (10.0, 0.0),
+        eval_x=[x[:, :7]],
+        per_layer=True,
+        **kwargs,
+    )
+    swap_tr, _ = mr.fit_batched_consistency_mlp(
+        x, y, (0.1, 1.0), (0.0, 10.0), per_layer=True, **kwargs
+    )
+    assert per_tr.shape == (2, 120)
+    assert per_ev.shape == (2, 7)
+    # Per layer, each network takes its own gamma: 10 tightens, 0 does not.
+    tight_0 = _within_text_residual(per_tr[0], text_ids, rendering_ids)
+    loose_0 = _within_text_residual(swap_tr[0], text_ids, rendering_ids)
+    tight_1 = _within_text_residual(swap_tr[1], text_ids, rendering_ids)
+    loose_1 = _within_text_residual(per_tr[1], text_ids, rendering_ids)
+    assert tight_0 < 0.5 * loose_0
+    assert tight_1 < 0.5 * loose_1
+
+    with pytest.raises(ValueError, match="every rendering"):
+        mr.fit_batched_consistency_mlp(
+            x[:, 1:],
+            y[1:],
+            (0.1, 1.0),
+            (1.0,),
+            text_ids=text_ids[1:],
+            rendering_ids=rendering_ids[1:],
+        )
+    y_bad = y.copy()
+    first = np.flatnonzero(text_ids == text_ids[0])[0]
+    y_bad[first] = 1 - y_bad[first]
+    with pytest.raises(ValueError, match="label"):
+        mr.fit_batched_consistency_mlp(
+            x,
+            y_bad,
+            (0.1, 1.0),
+            (1.0,),
+            text_ids=text_ids,
+            rendering_ids=rendering_ids,
+        )
+
+
+def test_fit_batched_mlp_unchanged() -> None:
+    # Golden values recorded at 9913930f: the V-cons trainer must leave the
+    # M5 scorer, its seeds and its batching bit for bit as they were.
+    rng = np.random.default_rng(31)
+    x = rng.standard_normal((2, 200, 3)).astype(np.float32)
+    y = (x[0, :, 0] > 0).astype(np.int64)
+    ev = rng.standard_normal((2, 10, 3)).astype(np.float32)
+    kwargs = {"hidden": 8, "n_repeats": 2, "epochs": 3, "seed": 7}
+
+    tr, [e] = mr.fit_batched_mlp(x, y, (10.0, 0.1), eval_x=[ev], **kwargs)
+    np.testing.assert_allclose(
+        tr[:, :, :3],
+        [
+            [
+                [0.427951053, 1.023082227, 0.081621695],
+                [-0.263266681, -0.722994536, -0.361392928],
+            ],
+            [
+                [-0.097084075, 0.098161891, 0.39479696],
+                [0.138586424, -0.153031781, -0.108363748],
+            ],
+        ],
+        atol=1e-6,
+    )
+    np.testing.assert_allclose(
+        e[:, :, :3],
+        [
+            [
+                [0.343409851, -0.054455996, -1.128119782],
+                [-1.132050276, -0.479722321, -0.068783432],
+            ],
+            [
+                [0.193060566, -0.04629299, 0.52639553],
+                [0.484712556, 0.020802357, -0.622731304],
+            ],
+        ],
+        atol=1e-6,
+    )
+
+    trp, [ep] = mr.fit_batched_mlp(
+        x, y, np.array([10.0, 0.1]), eval_x=[ev], per_layer=True, **kwargs
+    )
+    np.testing.assert_allclose(
+        trp[:, :3],
+        [
+            [-0.225555502, -0.092972606, 0.157522935],
+            [-0.060378209, 0.371074326, -0.131793946],
+        ],
+        atol=1e-6,
+    )
+    np.testing.assert_allclose(
+        ep[:, :3],
+        [
+            [1.060972676, 0.370844327, 0.142069265],
+            [-0.656370223, -0.018766042, 0.568797853],
+        ],
+        atol=1e-6,
+    )

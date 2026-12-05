@@ -73,13 +73,15 @@ def extract_readouts_memmap(
     *,
     bos: BosMode | None = None,
     batch_size: int = 8,
+    readouts: Sequence[AtomicReadout] = ATOMIC_READOUTS,
 ) -> np.memmap[tuple[int, int, int, int], np.dtype[np.float32]]:
-    """Extracts all six atomic readouts in one forward pass into a memmap.
+    """Extracts atomic readouts in one forward pass into a memmap.
 
     Extracts `last`, `penult` and `stim_last` on device per batch and pools
     `mean`, `max` and `min` deterministically via CPU `reduceat` (matching
     `m2._reduce` bit-for-bit) into a layer-major float32 memmap of shape
-    `(len(layers), 6, len(texts), d_model)`.
+    `(len(layers), len(readouts), len(texts), d_model)`. The default writes
+    all six readouts in `ATOMIC_READOUTS` order, the M5 layout.
 
     Args:
         loaded: The wrapped model (loaded in float32).
@@ -89,14 +91,16 @@ def extract_readouts_memmap(
         out_path: File path for the output memmap.
         bos: BOS policy forwarded to `LoadedModel.encode`.
         batch_size: Prompts per forward pass.
+        readouts: The readouts written, in this order along axis 1.
 
     Returns:
-        Open read-write float32 memmap of shape `(K, 6, N, d)`.
+        Open read-write float32 memmap of shape `(K, R, N, d)`.
 
     Raises:
-        ValueError: If `texts` or `layers` is empty, `batch_size < 1`,
-            `len(spans) != len(texts)`, any span is missing or overlaps no
-            token, or any prompt has fewer than 2 tokens.
+        ValueError: If `texts`, `layers` or `readouts` is empty,
+            `batch_size < 1`, `len(spans) != len(texts)`, a readout is
+            unknown or repeated, any span is missing or overlaps no token,
+            or any prompt has fewer than 2 tokens.
     """
     n_texts = len(texts)
     if n_texts == 0:
@@ -110,9 +114,15 @@ def extract_readouts_memmap(
     for idx, span in enumerate(spans):
         if span is None:
             raise ValueError(f"stimulus {idx} has no response span")
+    chosen = tuple(readouts)
+    if not chosen or len(set(chosen)) != len(chosen):
+        raise ValueError(f"readouts must be distinct and nonempty: {chosen}")
+    unknown = [name for name in chosen if name not in ATOMIC_INDEX]
+    if unknown:
+        raise ValueError(f"unknown readouts {unknown}")
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    shape = (len(layers), len(ATOMIC_READOUTS), n_texts, loaded.d_model)
+    shape = (len(layers), len(chosen), n_texts, loaded.d_model)
     mmap = np.memmap(out_path, dtype=np.float32, mode="w+", shape=shape)
     device = loaded.device
     layer_tuple = tuple(int(layer) for layer in layers)
@@ -189,10 +199,16 @@ def extract_readouts_memmap(
                     )
                     max_np = np.maximum.reduceat(gathered_np, starts_np, axis=0)
                     min_np = np.minimum.reduceat(gathered_np, starts_np, axis=0)
-                    mmap[k, 0:3, first:end, :] = point
-                    mmap[k, 3, first:end, :] = mean_np
-                    mmap[k, 4, first:end, :] = max_np
-                    mmap[k, 5, first:end, :] = min_np
+                    values = {
+                        "last": point[0],
+                        "penult": point[1],
+                        "stim_last": point[2],
+                        "mean": mean_np,
+                        "max": max_np,
+                        "min": min_np,
+                    }
+                    for j, name in enumerate(chosen):
+                        mmap[k, j, first:end, :] = values[name]
         mmap.flush()
     except Exception:
         close_memmap(mmap)
@@ -1084,6 +1100,285 @@ def fit_batched_mlp(
         if return_repeats:
             return tr_4d, ev_4ds
         return tr_4d.mean(axis=2), [ev.mean(axis=2) for ev in ev_4ds]
+
+
+def _consistency_penalty(
+    logits: torch.Tensor, gamma: torch.Tensor
+) -> torch.Tensor:
+    """Returns the I2 V-cons penalty (prereg 5.4) per model.
+
+    Args:
+        logits: Training-pass logits `s(i, a)` shaped `(..., B, K)`: `B` texts
+            of the batch by their `K` renderings.
+        gamma: Penalty weights broadcastable to the leading `(...)` shape.
+
+    Returns:
+        `gamma * sum_i sum_a e(i, a)^2 / (B (K - 1))`, where `e` is the logit
+        centred per rendering over the batch, then per text over renderings.
+    """
+    n_texts, n_renderings = logits.shape[-2], logits.shape[-1]
+    centred = logits - logits.mean(dim=-2, keepdim=True)
+    resid = centred - centred.mean(dim=-1, keepdim=True)
+    sq_sum = (resid * resid).sum(dim=(-2, -1))
+    return gamma * sq_sum / (n_texts * (n_renderings - 1))
+
+
+def _consistency_batch_texts(n_texts: int, n_renderings: int) -> int:
+    """Returns `B`: the 5.2 batch of `n K` rows divided by `K`, at least 2."""
+    rows = _make_batch_size(n_texts * n_renderings)
+    return max(2, rows // n_renderings)
+
+
+def _rows_by_text(
+    text_ids: Indices, rendering_ids: Indices, y_np: Indices
+) -> NDArray[np.int64]:
+    """Maps rows to a `(n_texts, K)` grid, renderings in sorted id order.
+
+    Raises:
+        ValueError: If a text misses or repeats a rendering, if fewer than 2
+            texts or 2 renderings are given, or if a text mixes labels.
+    """
+    t_np = np.asarray(text_ids)
+    a_np = np.asarray(rendering_ids)
+    n_rows = y_np.shape[0]
+    if t_np.shape != (n_rows,) or a_np.shape != (n_rows,):
+        raise ValueError(
+            f"text_ids and rendering_ids must have shape ({n_rows},)"
+        )
+    _, t_idx = np.unique(t_np, return_inverse=True)
+    _, a_idx = np.unique(a_np, return_inverse=True)
+    n_texts = int(t_idx.max()) + 1
+    n_renderings = int(a_idx.max()) + 1
+    if n_texts < 2 or n_renderings < 2:
+        raise ValueError("V-cons needs at least 2 texts and 2 renderings")
+    grid = np.full((n_texts, n_renderings), -1, dtype=np.int64)
+    grid[t_idx, a_idx] = np.arange(n_rows, dtype=np.int64)
+    if n_rows != n_texts * n_renderings or (grid < 0).any():
+        raise ValueError("every text must hold every rendering exactly once")
+    if (y_np[grid] != y_np[grid[:, :1]]).any():
+        raise ValueError("every rendering of a text must share its label")
+    return grid
+
+
+def _text_row_batches(
+    grid: torch.Tensor, batch_texts: int, gen: torch.Generator
+) -> list[torch.Tensor]:
+    """Splits the `(n_texts, K)` row grid into shuffled whole-text batches."""
+    n_texts = grid.shape[0]
+    if batch_texts >= n_texts:
+        return [grid]
+    perm = torch.randperm(n_texts, generator=gen, device=grid.device)
+    return [
+        grid[perm[st : st + batch_texts]]
+        for st in range(0, n_texts, batch_texts)
+    ]
+
+
+def _train_consistency_mlp_one_pass(
+    x_tr: torch.Tensor,
+    y_tr: torch.Tensor,
+    grid: torch.Tensor,
+    alpha_mat: torch.Tensor,
+    gamma_mat: torch.Tensor,
+    eval_tensors: Sequence[torch.Tensor],
+    *,
+    hidden: int,
+    dropout: float,
+    epochs: int,
+    lr: float,
+    seed: int,
+) -> tuple[NDArray[np.float64], list[NDArray[np.float64]]]:
+    """Trains `K * M` V-cons MLPs on whole-text batches via `torch.bmm`.
+
+    Initialization, dropout, optimizer, schedule, L2 and clipping follow
+    `_train_mlp_one_pass`; only the batching and the added penalty differ.
+    """
+    k_layers, n_train, width = x_tr.shape
+    n_models = int(alpha_mat.shape[1])
+    n_texts, n_renderings = grid.shape
+    dev = x_tr.device
+    gen = torch.Generator(device=dev)
+    gen.manual_seed(seed)
+
+    w1 = _init_linear((k_layers, width, n_models, hidden), width, gen, dev)
+    b1 = torch.zeros(
+        (k_layers, n_models, 1, hidden),
+        dtype=torch.float32,
+        device=dev,
+        requires_grad=True,
+    )
+    w2 = _init_linear((k_layers, n_models, hidden, 1), hidden, gen, dev)
+    b2 = torch.zeros(
+        (k_layers, n_models, 1, 1),
+        dtype=torch.float32,
+        device=dev,
+        requires_grad=True,
+    )
+    params = (w1, b1, w2, b2)
+    m_axes = (2, 1, 1, 1)
+    opt = torch.optim.Adam(params, lr=lr, fused=(dev.type == "cuda"))
+    batch_texts = _consistency_batch_texts(n_texts, n_renderings)
+    n_steps = max(1, epochs * ((n_texts + batch_texts - 1) // batch_texts))
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=n_steps)
+    l2_scale = alpha_mat / (2.0 * n_train)
+    y_exp = y_tr.view(1, 1, n_train, 1)
+
+    for _ in range(epochs):
+        for rows in _text_row_batches(grid, batch_texts, gen):
+            b_texts = rows.shape[0]
+            idx = rows.reshape(-1)
+            xb = x_tr[:, idx, :]
+            yb = y_exp[:, :, idx, :].expand(k_layers, n_models, -1, 1)
+            b_len = xb.shape[1]
+            h_lin = (
+                torch.bmm(xb, w1.view(k_layers, width, n_models * hidden))
+                .view(k_layers, b_len, n_models, hidden)
+                .transpose(1, 2)
+            )
+            h = fn.relu(h_lin + b1)
+            if dropout > 0.0:
+                keep = (
+                    torch.rand(h.shape, generator=gen, device=dev) >= dropout
+                ).to(h.dtype)
+                h = h * keep / (1.0 - dropout)
+            logits = torch.matmul(h, w2) + b2
+            bce = fn.binary_cross_entropy_with_logits(
+                logits, yb, reduction="none"
+            ).mean(dim=(2, 3))
+            l2 = l2_scale * (
+                (w1 * w1).sum(dim=(1, 3)) + (w2 * w2).sum(dim=(2, 3))
+            )
+            penalty = _consistency_penalty(
+                logits.view(k_layers, n_models, b_texts, n_renderings),
+                gamma_mat,
+            )
+            loss = (bce + l2 + penalty).sum()
+            opt.zero_grad(set_to_none=True)
+            grads = torch.autograd.grad(loss, params)
+            for p, g in zip(params, grads, strict=True):
+                p.grad = g
+            _clip_model_grads(params, m_axes, 5.0)
+            opt.step()
+            sched.step()
+
+    def score_tensor(arr: torch.Tensor) -> NDArray[np.float64]:
+        with torch.inference_mode():
+            n_ev = arr.shape[1]
+            h = fn.relu(
+                torch.bmm(arr, w1.view(k_layers, width, n_models * hidden))
+                .view(k_layers, n_ev, n_models, hidden)
+                .transpose(1, 2)
+                + b1
+            )
+            out = (torch.matmul(h, w2) + b2).squeeze(-1)
+            return out.to(torch.float64).cpu().numpy()
+
+    return score_tensor(x_tr), [score_tensor(ev) for ev in eval_tensors]
+
+
+def fit_batched_consistency_mlp(
+    train_x: FloatArray,
+    labels: Indices,
+    alphas: Sequence[float] | FloatArray,
+    gammas: Sequence[float] | FloatArray,
+    *,
+    text_ids: Indices,
+    rendering_ids: Indices,
+    eval_x: Sequence[FloatArray] = (),
+    hidden: int = 64,
+    dropout: float = 0.3,
+    n_repeats: int = 3,
+    epochs: int = 60,
+    lr: float = 1e-3,
+    seed: int = 0,
+    per_layer: bool = False,
+    device: str = "cpu",
+) -> tuple[Scores, list[Scores]]:
+    """Fits the I2 V-cons scorers: `fit_batched_mlp` plus a consistency term.
+
+    Mini-batches hold whole texts with all their renderings (prereg 5.4), and
+    the loss of each network adds `_consistency_penalty` to the mean
+    cross-entropy and the `(alpha / (2r)) * ||W||^2` L2 of `fit_batched_mlp`.
+    Each layer keeps its own `alpha` (the one R selected).
+
+    Args:
+        train_x: Training features `(L, n_rows, d)`, rows in any order.
+        labels: Binary labels `(n_rows,)`, equal across a text's renderings.
+        alphas: Positive L2 penalties, one per layer `(L,)`.
+        gammas: Non-negative penalty weights; a grid of length `G` when
+            `per_layer=False` or one per layer `(L,)` when `per_layer=True`.
+        text_ids: Text of each row `(n_rows,)`.
+        rendering_ids: Rendering of each row `(n_rows,)`; every text must hold
+            every rendering exactly once.
+        eval_x: Optional evaluation arrays `(L, n_eval, d)`.
+        hidden: Hidden layer width.
+        dropout: Hidden dropout probability.
+        n_repeats: Random initializations averaged per model.
+        epochs: Training epochs.
+        lr: Initial Adam learning rate (cosine decayed).
+        seed: Base random seed.
+        per_layer: Use one `gamma` per layer instead of a grid.
+        device: Torch device (`"cpu"`, `"cuda"`, or `"auto"`).
+
+    Returns:
+        `(train_logits, eval_logits_list)`, shaped `(L, G, n)` for a grid or
+        `(L, n)` per layer, averaged over repeats.
+
+    Raises:
+        ValueError: On malformed features, labels, penalties or row grid.
+    """
+    tr_np, y_np, alpha_arr = _validate_batched_inputs(
+        train_x, labels, alphas, per_layer=True
+    )
+    k_layers = tr_np.shape[0]
+    gamma_arr = np.asarray(gammas, dtype=np.float64)
+    if gamma_arr.ndim != 1 or gamma_arr.size == 0 or not (gamma_arr >= 0).all():
+        raise ValueError("gammas must be non-negative 1D values")
+    if per_layer and gamma_arr.size != k_layers:
+        raise ValueError(
+            f"per_layer=True expects {k_layers} gammas, got {gamma_arr.size}"
+        )
+    grid_np = _rows_by_text(text_ids, rendering_ids, y_np)
+    n_gammas = 1 if per_layer else int(gamma_arr.size)
+    n_models = n_gammas * n_repeats
+    dev = _resolve_device(device)
+    with _matmul_precision_guard(dev):
+        x_t = torch.as_tensor(tr_np, dtype=torch.float32, device=dev)
+        y_t = torch.as_tensor(y_np, dtype=torch.float32, device=dev)
+        ev_ts = [
+            torch.as_tensor(np.asarray(ev), dtype=torch.float32, device=dev)
+            for ev in eval_x
+        ]
+        alpha_mat = torch.as_tensor(alpha_arr, dtype=torch.float32, device=dev)[
+            :, None
+        ].expand(k_layers, n_models)
+        gamma_t = torch.as_tensor(gamma_arr, dtype=torch.float32, device=dev)
+        if per_layer:
+            gamma_mat = gamma_t[:, None].expand(k_layers, n_models)
+        else:
+            gamma_mat = gamma_t.repeat_interleave(n_repeats)[None, :].expand(
+                k_layers, n_models
+            )
+        tr_all, ev_alls = _train_consistency_mlp_one_pass(
+            x_t,
+            y_t,
+            torch.as_tensor(grid_np, device=dev),
+            alpha_mat,
+            gamma_mat,
+            ev_ts,
+            hidden=hidden,
+            dropout=dropout,
+            epochs=epochs,
+            lr=lr,
+            seed=seed,
+        )
+    tr_4d = tr_all.reshape(k_layers, n_gammas, n_repeats, -1)
+    ev_4ds = [ev.reshape(k_layers, n_gammas, n_repeats, -1) for ev in ev_alls]
+    if per_layer:
+        tr_4d = tr_4d[:, 0]
+        ev_4ds = [ev[:, 0] for ev in ev_4ds]
+    axis = 1 if per_layer else 2
+    return tr_4d.mean(axis=axis), [ev.mean(axis=axis) for ev in ev_4ds]
 
 
 def fit_batched_gated_mlp(

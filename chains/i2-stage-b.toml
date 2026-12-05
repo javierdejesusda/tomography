@@ -1,0 +1,54 @@
+# I2 stage B on a Colab A100 (docs/preregistration-text-reader.md, section
+# 10, steps 5 and 6): qwen3-1.7b-base in full, the reduced run of qwen3-1.7b
+# (section 2.2), then the analysis on CPU. A 1.7B checkpoint never runs on
+# an L4 or a T4; the fit stage refuses them.
+#
+# No run starts without the author's go for that run (GPU type, time and
+# compute units). The fit stage refuses the placeholder go below, and every
+# stage refuses a tree with a changed tracked file (section 10), so the go
+# is never written into this file. From the clone (/content/tomography on
+# Colab), copy the spec outside the repository and fill the copy:
+#   cp chains/i2-stage-b.toml /content/i2-stage-b.toml
+# In the copy, set out to the absolute results folder of the clone (a
+# relative out is read from the folder of the copy),
+#   out = "/content/tomography/results"
+# and write the go of each fit job in place of its placeholder. Then run
+# the copy from the clone:
+#   uv run tomography chain run /content/i2-stage-b.toml --dry-run
+#   uv run tomography chain run /content/i2-stage-b.toml
+#
+# Check this spec with
+#   uv run tomography chain run chains/i2-stage-b.toml --dry-run
+
+[chain]
+name = "i2-stage-b"
+out = "../results"
+
+[[job]]
+name = "prepare-1.7b-base"
+experiment = "i2"
+model = "qwen3-1.7b-base"
+set = { stage = "prepare" }
+
+[[job]]
+name = "fit-1.7b-base"
+experiment = "i2"
+model = "qwen3-1.7b-base"
+set = { stage = "fit", go = "FILL IN: the author's go (GPU, time, units)" }
+
+# The model key makes this run the reduced one (section 2.2).
+[[job]]
+name = "fit-1.7b"
+experiment = "i2"
+model = "qwen3-1.7b"
+set = { stage = "fit", go = "FILL IN: the author's go (GPU, time, units)" }
+
+# CPU only; the same command runs anywhere with the two run directories:
+#   uv run tomography run i2 --model qwen3-1.7b-base --set stage=analysis
+#     --set base_run=<run dir> --set post_run=<run dir>
+[[job]]
+name = "analysis-b"
+experiment = "i2"
+model = "qwen3-1.7b-base"
+set = { stage = "analysis" }
+run_dir_from = { base_run = "fit-1.7b-base", post_run = "fit-1.7b" }

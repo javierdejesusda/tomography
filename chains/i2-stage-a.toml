@@ -1,0 +1,55 @@
+# I2 stage A on a Colab L4 (docs/preregistration-text-reader.md, section 10,
+# steps 3 and 4): the two 0.6B checkpoints, then the analysis on CPU.
+#
+# Step 2 comes first, on its own: the L4 timing pilot, one command,
+#   uv run tomography run i2 --model qwen3-0.6b-base --set stage=pilot
+#     --set "go=<the author's go for the pilot>"
+#
+# No run starts without the author's go for that run (GPU type, time and
+# compute units). The fit stage refuses the placeholder go below, and every
+# stage refuses a tree with a changed tracked file (section 10), so the go
+# is never written into this file. From the clone (/content/tomography on
+# Colab), copy the spec outside the repository and fill the copy:
+#   cp chains/i2-stage-a.toml /content/i2-stage-a.toml
+# In the copy, set out to the absolute results folder of the clone (a
+# relative out is read from the folder of the copy),
+#   out = "/content/tomography/results"
+# and write the go of each fit job in place of its placeholder. Then run
+# the copy from the clone:
+#   uv run tomography chain run /content/i2-stage-a.toml --dry-run
+#   uv run tomography chain run /content/i2-stage-a.toml
+#
+# Check this spec with
+#   uv run tomography chain run chains/i2-stage-a.toml --dry-run
+
+[chain]
+name = "i2-stage-a"
+out = "../results"
+
+[[job]]
+name = "prepare-0.6b-base"
+experiment = "i2"
+model = "qwen3-0.6b-base"
+set = { stage = "prepare" }
+
+[[job]]
+name = "fit-0.6b-base"
+experiment = "i2"
+model = "qwen3-0.6b-base"
+set = { stage = "fit", go = "FILL IN: the author's go (GPU, time, units)" }
+
+[[job]]
+name = "fit-0.6b"
+experiment = "i2"
+model = "qwen3-0.6b"
+set = { stage = "fit", go = "FILL IN: the author's go (GPU, time, units)" }
+
+# CPU only; the same command runs anywhere with the two run directories:
+#   uv run tomography run i2 --model qwen3-0.6b-base --set stage=analysis
+#     --set base_run=<run dir> --set post_run=<run dir>
+[[job]]
+name = "analysis-a"
+experiment = "i2"
+model = "qwen3-0.6b-base"
+set = { stage = "analysis" }
+run_dir_from = { base_run = "fit-0.6b-base", post_run = "fit-0.6b" }

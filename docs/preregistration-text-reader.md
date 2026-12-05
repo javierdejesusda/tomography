@@ -836,6 +836,126 @@ is discarded and rerun whole from the same commit and seed.
 
 Deviations: none at the time of writing.
 
+Entries after the commit of this file, in date order:
+
+- 2026-12-05, implementation clarifications where the text is silent, and
+  the exact seed keys that the text announces (no run of this study had
+  started, no reader had been fitted on a real checkpoint and no score of a
+  test text had been seen; the CPU smoke runs used synthetic texts and a
+  tiny random model, and the partition counts of sections 3.2 and 3.3 were
+  reproduced on the real sources). Each item is a clarification; none
+  changes a choice stated above and none is a deviation. The commit of the
+  experiment code is logged in a later entry, before the first run.
+  - Seed keys. Task identifiers are those of I1: `sentiment`,
+    `truth_negations` (truth) and `utility`. Levels:
+    `derive_seed(0, "i2", "level", wording, uid)`, one key for P-D in both
+    placements, so a text keeps its level when the sentence moves, and the
+    key "M2-D" for the decoy of the paper. Block order:
+    `derive_seed(0, "i2", "partition", task, key)`, ties to the key (the
+    rule of I1's `hash_order` with the tag "i2"). Draws:
+    `derive_seed(0, "i2", "draw", task, d)`. Fits:
+    `derive_seed(0, "i2", task, size, draw, component)`, the components
+    being the reader ids `R`, `Ref`, `LS`, `Ref-clean`, `V-mean`, `V-max`,
+    `V-text3`, `V-cons`, `text-first` and `shuffled`, plus `folds` (the
+    folds of 5.2), `shuffle` (the training labels of the shuffled control)
+    and `shuffle-selection` (its selection labels); the network fits add
+    the M5 offsets `c_start * 31` and, for the refit of fold `f`,
+    `(f + 1) * 997`. Bootstrap: `derive_seed(0, "i2", "bootstrap", task)`;
+    the truth sensitivity of 6.6 uses the same key with pairs as units.
+  - Renderings (sections 4.1 to 4.6). A rendering is named
+    wording/placement/rule, the placement only for P-D, with the layout
+    prefixes `text-first/` and `tail`; the original prompt is `clean`. The
+    text-first control has `K` = 1 in training and selection, and its test
+    copy with P-D at the `against` level follows the `post` rule. The tail
+    rule checks a " ." ending before a "." ending.
+  - Blocks and draws (sections 3.2 and 3.3). At `N_max` the draws 0 to 2
+    are the permutations of draws 0 to 2 at 512 (the first `n` pairs of
+    each). The fillable counts use an I1 pool large enough to hold every
+    leftover text; the blocks do not change. Truth subjects are the subject
+    keys a block holds.
+  - Readers (sections 5.2 to 5.6). Folds come from `cluster_pair_folds` in
+    every task, so in sentiment and truth the fold assignment differs from
+    that of M5's `pair_folds`. A tie of the best layer is broken by the
+    slack within each layer first, then across layers. The aggregator is
+    fitted on CPU, as in M5. V-cons: the last batch holds the remaining
+    texts and its penalty uses their real number, a batch of one text has
+    no penalty, one batch without shuffling when `B` is at least the number
+    of texts, and the renderings of a text are matched by their sorted
+    rendering ids.
+  - Statistics (section 6). Units are numbered by the first appearance of
+    their key in the pair order. The tail test uses the shared resample
+    sets of 6.2 restricted to the units that hold its texts, ignores the
+    scores of the other texts, takes its interval over the resamples that
+    hold both labels and reports how many were left out; a tail test with
+    no text of one label is reported as unavailable. The draw ensemble
+    follows M5: each draw is centred and scaled by the mean and standard
+    deviation of all of its selection scores (every selection condition),
+    then the draws are averaged. In stage B the variant contrasts are
+    pooled over the three cases of `qwen3-1.7b-base`, the only cases that
+    have the variants. The score check of 6.1 reports, per checkpoint and
+    task, the largest absolute difference between the scores under each
+    `post` condition and under the original prompt, over the readers of
+    text tokens (R, LS, the variants and the shuffled control), both sizes
+    and every draw.
+  - Checks (sections 4.7 and 6.1). The binding check compares the token
+    ids from the start of the prompt through the last text token, and so
+    the index of that token. The text-first binding compares the text-first
+    prompt with P-D against the same prompt without it; the tokens of each
+    text in the text-first prompt against the clean prompt are compared and
+    reported only. The numerical check covers the test block; F-D4 and S-D3
+    get the binding check only. `rho` = 0 stops the run unless nothing
+    differs, and any NaN stops it. A stop writes a JSON deviation record
+    and deletes the cache. Each task is extracted in one call, so padded
+    batches mix conditions.
+  - Runs (sections 2.2 and 10). The shuffled-label control shuffles the
+    training and the selection labels within pairs, at 512 pairs and draw
+    0. A run extracts only the readouts its readers use, so the reduced run
+    and the pilot extract `last` and `stim_last`, and the numerical check
+    of the reduced run covers `stim_last` only. The pilot scores only the
+    selection block, on the first 512 pairs of draw 0. The text-first
+    reader is scored only on its two test renderings; the tail test is
+    scored for every reader of the standard layout. The prepare stage loads
+    the checkpoint in float32 on CPU for its tokenizer (about 7 GB of RAM
+    for 1.7B); the L4 and T4 guard applies to the pilot and the fits. An
+    unknown git state counts as a dirty tree, and seed 0 is enforced. A
+    count mismatch in prepare raises an error without a deviation record
+    and is logged here like any stop. The layer chunk is a setting of the
+    run, 7 by default. The fit runs of the chain specs hold a placeholder
+    go, which the fit stage refuses; the author writes the go before each
+    run.
+  - Analysis (section 6). It refuses fit runs from different commits or
+    with different partitions, a pair that is not the base and the
+    post-trained checkpoint of one stage, and a missing reader, condition,
+    size or score array, and it checks that the endpoint has 14 conditions
+    (11 in utility).
+- 2026-12-05, clarifications after the code review of the experiment code
+  (no run of this study had started, no reader had been fitted on a real
+  checkpoint and no score of a test text had been seen). Each item states
+  how the code follows the text above; none changes a choice stated above
+  and none is a deviation.
+  - Analysis commit (section 10). The analysis runs at the commit of the
+    two fit runs, or at a later commit when git shows no change between
+    the two commits in `src/`, `pyproject.toml` and `uv.lock`, so results
+    committed after the fits pass. An unknown analysis commit, or a fit
+    commit that the local repository does not hold, refuses the analysis.
+  - Order of the fit stage (section 6.1). Every task is extracted and
+    passes the binding and numerical checks before the first fit, so a
+    stop leaves no fit and no score of any task. The cache of each task
+    is still deleted after its fits, but the caches of the three tasks are
+    on disk together before the first fit: up to about 49 GB at width
+    1,024 and 98 GB at width 2,048 (section 10).
+  - Checkpoints (sections 2.1 and 10). Every stage runs only on the four
+    checkpoints of section 2.1, and the pilot only on `qwen3-0.6b-base`.
+  - Chain specs (section 10). The go is written into a copy of the spec
+    outside the repository, never into the tracked file, because every
+    stage refuses a tree with a changed tracked file.
+  - Analysis (section 6). Every score array must hold the declared draws,
+    pairs and conditions. A tail test with no text of one label, and a
+    reader with a score of a tail text that is not finite, are reported as
+    unavailable. At 512 pairs the decision table holds the estimates and
+    intervals with no test, pass or outcome. Ref against Ref-clean is
+    reported on every test condition, the verbatim decoys included.
+
 ## 10. Compute plan and order of runs
 
 GPU runs are on Colab only. A 1.7B checkpoint never runs on an L4 or a T4.
