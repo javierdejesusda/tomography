@@ -928,6 +928,33 @@ Entries after the commit of this file, in date order:
     post-trained checkpoint of one stage, and a missing reader, condition,
     size or score array, and it checks that the endpoint has 14 conditions
     (11 in utility).
+- 2026-12-05, clarifications after the code review of the experiment code
+  (no run of this study had started, no reader had been fitted on a real
+  checkpoint and no score of a test text had been seen). Each item states
+  how the code follows the text above; none changes a choice stated above
+  and none is a deviation.
+  - Analysis commit (section 10). The analysis runs at the commit of the
+    two fit runs, or at a later commit when git shows no change between
+    the two commits in `src/`, `pyproject.toml` and `uv.lock`, so results
+    committed after the fits pass. An unknown analysis commit, or a fit
+    commit that the local repository does not hold, refuses the analysis.
+  - Order of the fit stage (section 6.1). Every task is extracted and
+    passes the binding and numerical checks before the first fit, so a
+    stop leaves no fit and no score of any task. The cache of each task
+    is still deleted after its fits, but the caches of the three tasks are
+    on disk together before the first fit: up to about 49 GB at width
+    1,024 and 98 GB at width 2,048 (section 10).
+  - Checkpoints (sections 2.1 and 10). Every stage runs only on the four
+    checkpoints of section 2.1, and the pilot only on `qwen3-0.6b-base`.
+  - Chain specs (section 10). The go is written into a copy of the spec
+    outside the repository, never into the tracked file, because every
+    stage refuses a tree with a changed tracked file.
+  - Analysis (section 6). Every score array must hold the declared draws,
+    pairs and conditions. A tail test with no text of one label, and a
+    reader with a score of a tail text that is not finite, are reported as
+    unavailable. At 512 pairs the decision table holds the estimates and
+    intervals with no test, pass or outcome. Ref against Ref-clean is
+    reported on every test condition, the verbatim decoys included.
 
 ## 10. Compute plan and order of runs
 
