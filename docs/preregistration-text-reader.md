@@ -988,6 +988,36 @@ Entries after the commit of this file, in date order:
     holds on truth and utility for both checkpoints. Comparisons 1 and 2
     are therefore not tested, and stage A makes no positive claim.
 
+- 2026-12-06, steps 5 and 6 of section 10 ran on one Colab A100 runtime
+  ("NVIDIA A100-SXM4-40GB") at commit `9c76d2f9`, with a clean tree in every
+  run, under the author's go for stage B on A100 (about 7.5 h, about 72
+  units, 109 with the margin), given after the stage A outcome was seen. The
+  go is in the `run_log.json` of both fit runs. The first two requests for
+  the runtime found no A100 free; the third, 8 minutes after the first, got
+  one.
+  - Stage B (step 5): prepare `3a133f8063e8` (50 s), fit of
+    `qwen3-1.7b-base` `95b521c0729a` (17,211 s, full run) and fit of
+    `qwen3-1.7b` `37054ffe785e` (6,875 s, reduced run of section 2.2), peak
+    GPU memory 27,278 MiB and 11,150 MiB. The runtime used 66.40 units
+    (balance 434.93 to 368.53) over about 6 h 56 min, setup included.
+  - Numerical check (section 6.1) on the GPU: largest ratio to `rho`
+    8.3e-4 for `qwen3-1.7b-base` and 4.9e-4 for `qwen3-1.7b`, under the
+    1e-3 stop.
+  - Deviation (step 6), the same as in stage A. The stage B analysis,
+    planned on CPU, ran as the last job of the chain on the same runtime
+    (`qwen3-1.7b-base/404995495985`, 60 s), with the same commit and the
+    fits above. No data, rule or setting changed.
+  - Stage B outcome (section 6.4): the precondition fails. On sentiment the
+    lower bound of `delta_0` is -0.051 for `qwen3-1.7b-base` and -0.049 for
+    `qwen3-1.7b`, below -0.02; it holds on truth and utility for both
+    checkpoints. Comparisons 1 and 2 are therefore not tested, and stage B
+    makes no positive claim.
+  - Statement about the study (sections 1.3 and 6.4): both stages have the
+    same outcome. The precondition fails on sentiment for all four
+    checkpoints, so the study makes no positive claim. The gain on the worst
+    condition and its cost on original prompts are reported case by case in
+    the `cases.json` of the two analysis runs.
+
 ## 10. Compute plan and order of runs
 
 GPU runs are on Colab only. A 1.7B checkpoint never runs on an L4 or a T4.
