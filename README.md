@@ -183,8 +183,9 @@ uv run tomography chain run chain.toml
 
 `i2` runs from [`chains/i2-stage-a.toml`](chains/i2-stage-a.toml) (an L4) and
 [`chains/i2-stage-b.toml`](chains/i2-stage-b.toml) (an A100): prepare, the
-fits of the two checkpoints, then the analysis on CPU. The L4 timing pilot
-runs first, as the one command in the stage A spec. Each fit needs the
+fits of the two checkpoints, then the analysis on CPU. Prepare only
+tokenizes, so it loads the pinned config and tokenizer but no model weights.
+The L4 timing pilot runs first, as the one command in the stage A spec. Each fit needs the
 author's go in place of the placeholder of the spec, and every stage refuses
 a tree with a changed tracked file, so the go goes into a copy of the spec
 outside the repository, never into the tracked file. From the clone

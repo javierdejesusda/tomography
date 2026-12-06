@@ -25,6 +25,7 @@ from dataclasses import replace
 import datetime
 import gc
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -36,9 +37,13 @@ from typing import Literal
 from typing import NoReturn
 from typing import cast
 
+import huggingface_hub.constants
 import numpy as np
 from numpy.typing import ArrayLike
 import torch
+from transformers import AutoConfig
+from transformers import AutoModelForCausalLM
+from transformers import AutoTokenizer
 
 from tomography.activations import _select_tokens
 from tomography.datasets.ethics import load_ethics_utility
@@ -56,8 +61,11 @@ from tomography.experiments.i1_invariance import Placement
 from tomography.experiments.i1_invariance import RenderedText
 from tomography.experiments.i1_invariance import TaskPartition
 from tomography.experiments.i1_invariance import Wording
+from tomography.model import MODELS as CHECKPOINTS
 from tomography.model import LoadedModel
+from tomography.model import UnknownCheckpointError
 from tomography.model import load_model
+from tomography.model import wrap_model
 from tomography.reading import invariance_stats
 from tomography.reading import multireadout as mr
 from tomography.reading import text_reader as tr
@@ -1125,6 +1133,43 @@ def load_reader_model(
         The wrapped model.
     """
     return load_model(key, device=device, dtype=FEATURE_DTYPE)
+
+
+def load_weightless_model(key: str) -> LoadedModel:
+    """Builds a checkpoint's tokenizer view without loading its weights.
+
+    The pinned config and tokenizer are loaded with the settings of
+    `load_model`; the model is built from the config on the meta device,
+    so its parameters hold no data. It serves the tokenization of the
+    prepare stage, which runs no forward pass.
+
+    Args:
+        key: A key of the model registry.
+
+    Returns:
+        The wrapped model, on the meta device.
+
+    Raises:
+        UnknownCheckpointError: If `key` is not in the registry.
+    """
+    checkpoint = CHECKPOINTS.get(key)
+    if checkpoint is None:
+        raise UnknownCheckpointError(
+            f"Unknown checkpoint {key!r}; known: {sorted(CHECKPOINTS)}"
+        )
+    huggingface_hub.constants.HF_HUB_DISABLE_SYMLINKS_WARNING = True
+    os.environ.setdefault("DISABLE_SAFETENSORS_CONVERSION", "1")
+    config = AutoConfig.from_pretrained(
+        checkpoint.repo_id, revision=checkpoint.revision
+    )
+    tokenizer = AutoTokenizer.from_pretrained(
+        checkpoint.repo_id, revision=checkpoint.revision
+    )
+    with torch.device("meta"):
+        model = AutoModelForCausalLM.from_config(  # type: ignore[no-untyped-call]
+            config, dtype=FEATURE_DTYPE
+        )
+    return wrap_model(model, tokenizer, checkpoint=checkpoint)
 
 
 def placement_of(condition: Condition) -> Placement | None:
@@ -2466,11 +2511,14 @@ def _text_first_record(
 
 
 def _prepare(run_dir: RunDir, config: Config, kind: RunKind) -> None:
-    """Stage prepare: partitions, draws and tokenization checks on CPU."""
+    """Stage prepare: partitions, draws and tokenization checks on CPU.
+
+    It only tokenizes, so the model is built without its weights.
+    """
     sources = load_sources()
     partitions = _partitions(sources)
     run_dir.write_json("partitions", _partition_record(partitions, sources))
-    loaded = load_reader_model(config.model, device="cpu")
+    loaded = load_weightless_model(config.model)
     chat = i1.chat_format(loaded)
     checks = {}
     for task, part in partitions.items():

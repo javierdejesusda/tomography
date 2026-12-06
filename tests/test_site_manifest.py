@@ -150,6 +150,23 @@ def test_i1_with_two_runs_of_another_stage_is_ambiguous(
         manifest_module.Manifest(tmp_path).run("i1", "qwen3-0.6b-base")
 
 
+def test_i2_is_selected_by_stage_with_the_fit_by_default(
+    tmp_path: Path,
+) -> None:
+    stages = ("prepare", "pilot", "fit", "analysis")
+    runs = {
+        stage: _run(tmp_path, "i2", "qwen3-0.6b-base", stage[:2], stage=stage)
+        for stage in stages
+    }
+    only_fit = _run(tmp_path, "i2", "qwen3-0.6b", "fi", stage="fit")
+    found = manifest_module.Manifest(tmp_path)
+    assert found.run("i2", "qwen3-0.6b-base") == runs["fit"]
+    for stage in stages:
+        assert found.run("i2", "qwen3-0.6b-base", stage=stage) == runs[stage]
+    assert found.run("i2", "qwen3-0.6b") == only_fit
+    assert found.run("i2", "qwen3-0.6b", stage="analysis") is None
+
+
 def test_m2_skips_the_shuffled_only_runs(tmp_path: Path) -> None:
     full = _run(tmp_path, "m2", "qwen3-0.6b", "f1")
     _run(tmp_path, "m2", "qwen3-0.6b", "s1", reader_series=False)

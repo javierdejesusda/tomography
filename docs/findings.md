@@ -10374,6 +10374,17 @@ Config hashes (12 hex digits), M5:
 | M5 earlier run   | 761d4bf3863f    | none         | none            |
 | M5 earlier pilot | ef35bc0a9953    | none         | none            |
 
+I2: the nine runs were made with a clean tree and seed 0 (`git_sha` and `git_dirty` in each `meta.json`) on Colab runtimes (Linux, Python 3.12.3, torch 2.14.1+cu130, transformers 5.19.0). Stage A, the five runs on the 0.6B pair, ran at `d997768` on an L4 runtime (the `device` field records `cuda:0 (NVIDIA L4)`): the pilot (`612bdc565e13`) from 2026-12-05 14:16:21 to 14:20:36 UTC, prepare (`beca35b5abab`) from 14:32:23 to 14:32:44 UTC, the fit on `qwen3-0.6b-base` (`5531d83d7fc8`) from 14:32:53 to 18:33:57 UTC, the fit on `qwen3-0.6b` (`dc5be5b7367d`) from 18:34:10 to 22:40:17 UTC and the analysis (`10da60f6b841`) from 22:40:32 to 22:41:40 UTC. Stage B, the four runs on the 1.7B pair, ran at `9c76d2f` on an A100 runtime (`cuda:0 (NVIDIA A100-SXM4-40GB)`): prepare (`3a133f8063e8`) from 2026-12-05 23:26:32 to 23:27:10 UTC, the fit on `qwen3-1.7b-base` (`95b521c0729a`) from 23:27:22 to 2026-12-06 04:13:58 UTC, the fit on `qwen3-1.7b` (`37054ffe785e`) from 04:14:16 to 06:08:35 UTC and the analysis (`404995495985`) from 06:08:50 to 06:09:40 UTC. `Manifest.run` picks the fit run of each checkpoint by default and the other stages by `stage`. The runs and their outcome are recorded in section 9 of [preregistration-text-reader.md](preregistration-text-reader.md); this document does not yet report them.
+
+Config hashes (12 hex digits), I2:
+
+| Experiment  | qwen3-0.6b-base | qwen3-0.6b   | qwen3-1.7b-base | qwen3-1.7b   |
+| ----------- | --------------- | ------------ | --------------- | ------------ |
+| I2          | 5531d83d7fc8    | dc5be5b7367d | 95b521c0729a    | 37054ffe785e |
+| I2 prepare  | beca35b5abab    | none         | 3a133f8063e8    | none         |
+| I2 pilot    | 612bdc565e13    | none         | none            | none         |
+| I2 analysis | 10da60f6b841    | none         | 404995495985    | none         |
+
 The files of every run named here are committed under `results/<experiment>/<model>/<hash>/`, copied with
 `tomography export`, which keeps the JSON, NPZ and CSV files the plots read and rewrites local paths. The figures are
 not committed; `tomography plot all --out results` redraws them from these files.
