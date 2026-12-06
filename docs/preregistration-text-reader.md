@@ -1018,6 +1018,17 @@ Entries after the commit of this file, in date order:
     condition and its cost on original prompts are reported case by case in
     the `cases.json` of the two analysis runs.
 
+- 2026-12-06, after every run of section 10, pull request #286 is merged to
+  main as `4664098f` (CI passed). No committed result, rule or setting
+  changes.
+  - The prepare stage builds the model on the meta device from the pinned
+    config and tokenizer, instead of loading the weights in float32 on CPU.
+    A prepare run of `qwen3-0.6b-base` before and after the change gives
+    the `partitions.json` and `checks.json` of the committed run
+    `beca35b5abab`, apart from their `_meta` header.
+  - The site manifest selects an i2 run by its stage, and
+    `docs/findings.md` names every committed i2 run.
+
 ## 10. Compute plan and order of runs
 
 GPU runs are on Colab only. A 1.7B checkpoint never runs on an L4 or a T4.
