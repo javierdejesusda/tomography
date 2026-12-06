@@ -8,6 +8,10 @@ import weakref
 
 import numpy as np
 import pytest
+import torch
+from transformers import AutoConfig
+from transformers import AutoModelForCausalLM
+from transformers import AutoTokenizer
 
 from tomography import cli
 from tomography.datasets.records import Example
@@ -15,6 +19,7 @@ from tomography.datasets.records import Split
 from tomography.experiments import i1_invariance as i1
 from tomography.experiments import i2_text_reader as i2
 from tomography.experiments.base import RunDir
+from tomography.model import MODELS
 from tomography.model import LoadedModel
 from tomography.reading import text_reader as tr
 
@@ -127,6 +132,27 @@ class Study:
         self.models: list[weakref.ref[LoadedModel]] = []
         self.loads: list[tuple[str, Any]] = []
         self.extractions: list[dict[str, Any]] = []
+        self.pinned: list[tuple[str, str, str]] = []
+
+
+def _serve_tiny_parts(
+    tiny: LoadedModel, monkeypatch: pytest.MonkeyPatch, seen: Study
+) -> None:
+    """Serves the config and tokenizer of `tiny` for every pinned checkpoint.
+
+    Each call is logged in `seen.pinned` as (part, repo id, revision).
+    """
+
+    def config(repo_id: str, *, revision: str, **kwargs: Any) -> Any:
+        seen.pinned.append(("config", repo_id, revision))
+        return copy.deepcopy(tiny.model.config)
+
+    def tokenizer(repo_id: str, *, revision: str, **kwargs: Any) -> Any:
+        seen.pinned.append(("tokenizer", repo_id, revision))
+        return tiny.tokenizer
+
+    monkeypatch.setattr(AutoConfig, "from_pretrained", config)
+    monkeypatch.setattr(AutoTokenizer, "from_pretrained", tokenizer)
 
 
 @pytest.fixture
@@ -170,6 +196,7 @@ def study(tiny_qwen3: LoadedModel, monkeypatch: pytest.MonkeyPatch) -> Study:
     monkeypatch.setattr(i2, "extract_task", spy_extract)
     monkeypatch.setattr(i2, "cuda_device_name", lambda: None)
     monkeypatch.setattr(tr, "MLP_EPOCHS", 1)
+    _serve_tiny_parts(tiny_qwen3, monkeypatch, seen)
     return seen
 
 
@@ -501,12 +528,70 @@ def _partitions_record(run_dir: RunDir) -> dict[str, Any]:
     return record
 
 
+def _no_weights(*args: Any, **kwargs: Any) -> Any:
+    raise AssertionError("weights were loaded")
+
+
+def test_prepare_loads_no_weights(
+    tmp_path: Path, study: Study, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(i2, "load_model", _no_weights)
+    monkeypatch.setattr(AutoModelForCausalLM, "from_pretrained", _no_weights)
+    config, run_dir = _run_dir(tmp_path, stage="prepare")
+    i2.run(config, run_dir)
+    checks = run_dir.read_json("checks")
+    assert isinstance(checks, dict)
+    assert all(checks[task]["binding_checked"] > 0 for task in i2.TASKS)
+    pinned = MODELS["qwen3-0.6b-base"]
+    assert set(study.pinned) == {
+        (part, pinned.repo_id, pinned.revision)
+        for part in ("config", "tokenizer")
+    }
+
+
+@pytest.mark.parametrize("key", ["qwen3-0.6b-base", "qwen3-0.6b"])
+def test_weightless_model_matches_a_real_load(
+    tiny_qwen3: LoadedModel, monkeypatch: pytest.MonkeyPatch, key: str
+) -> None:
+    tiny_qwen3.model.config.max_position_embeddings = 1024
+    _serve_tiny_parts(tiny_qwen3, monkeypatch, Study())
+
+    def weights(repo_id: str, **kwargs: Any) -> Any:
+        return copy.deepcopy(tiny_qwen3.model)
+
+    monkeypatch.setattr(AutoModelForCausalLM, "from_pretrained", weights)
+    real = i2.load_reader_model(key, device="cpu")
+    view = i2.load_weightless_model(key)
+    assert all(p.device.type == "meta" for p in view.model.parameters())
+    for field in ("checkpoint", "n_layers", "bos_id", "pad_id", "default_bos"):
+        assert getattr(view, field) == getattr(real, field), field
+    chats = (i1.chat_format(real), i1.chat_format(view))
+    assert chats[0].kind == chats[1].kind
+    example = _sst(1, 12)[0]
+    prompts = [
+        [
+            i2.render(task, condition, example, chat).text
+            for task in i2.TASKS
+            for condition in (i2.Condition("test"), i2.TAIL)
+        ]
+        for chat in chats
+    ]
+    assert prompts[0] == prompts[1]
+    got, want = view.encode(prompts[1]), real.encode(prompts[0])
+    assert torch.equal(got.input_ids, want.input_ids)
+    assert (got.offsets, got.lengths, got.has_bos) == (
+        want.offsets,
+        want.lengths,
+        want.has_bos,
+    )
+
+
 def test_smoke_run_writes_scores_and_tables(
     tmp_path: Path, study: Study, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     config, prepared = _run_dir(tmp_path, stage="prepare")
     i2.run(config, prepared)
-    assert study.loads == [("qwen3-0.6b-base", "cpu")]
+    assert not study.loads
     assert not study.extractions
     record = _partitions_record(prepared)
     for task in i2.TASKS:
@@ -531,8 +616,8 @@ def test_smoke_run_writes_scores_and_tables(
     config, run_dir = _run_dir(tmp_path, stage="fit", go="ok")
     i2.run(config, run_dir)
     # One memmap per task and the model freed before the fits (M5 order):
-    # one load per task after the load of prepare, all before any fit.
-    assert list(dict(fits).items()) == [(task, 4) for task in i2.TASKS]
+    # one load per task, all before any fit.
+    assert list(dict(fits).items()) == [(task, 3) for task in i2.TASKS]
     assert all(not e["path"].exists() for e in study.extractions)
     fitted = _partitions_record(run_dir)
     for task in i2.TASKS:
