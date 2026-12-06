@@ -2,10 +2,12 @@
 
 import copy
 import json
+import os
 from pathlib import Path
 from typing import Any
 import weakref
 
+import huggingface_hub.constants
 import numpy as np
 import pytest
 import torch
@@ -140,8 +142,14 @@ def _serve_tiny_parts(
 ) -> None:
     """Serves the config and tokenizer of `tiny` for every pinned checkpoint.
 
-    Each call is logged in `seen.pinned` as (part, repo id, revision).
+    Each call is logged in `seen.pinned` as (part, repo id, revision). The
+    two global settings the loaders write are registered first, so the
+    teardown of `monkeypatch` restores them.
     """
+    monkeypatch.setattr(
+        huggingface_hub.constants, "HF_HUB_DISABLE_SYMLINKS_WARNING", True
+    )
+    monkeypatch.setenv("DISABLE_SAFETENSORS_CONVERSION", "1")
 
     def config(repo_id: str, *, revision: str, **kwargs: Any) -> Any:
         seen.pinned.append(("config", repo_id, revision))
@@ -584,6 +592,44 @@ def test_weightless_model_matches_a_real_load(
         want.lengths,
         want.has_bos,
     )
+
+
+def test_the_loader_settings_are_restored_after_a_test(
+    tiny_qwen3: LoadedModel, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        huggingface_hub.constants, "HF_HUB_DISABLE_SYMLINKS_WARNING", False
+    )
+    monkeypatch.delenv("DISABLE_SAFETENSORS_CONVERSION", raising=False)
+    with pytest.MonkeyPatch.context() as inner:
+        _serve_tiny_parts(tiny_qwen3, inner, Study())
+        i2.load_weightless_model("qwen3-0.6b-base")
+    assert huggingface_hub.constants.HF_HUB_DISABLE_SYMLINKS_WARNING is False
+    assert "DISABLE_SAFETENSORS_CONVERSION" not in os.environ
+
+
+def test_prepare_writes_the_same_records_with_or_without_weights(
+    tmp_path: Path,
+    study: Study,
+    tiny_qwen3: LoadedModel,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def no_forward(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("prepare ran a forward pass")
+
+    monkeypatch.setattr(type(tiny_qwen3.model), "forward", no_forward)
+    config, weightless = _run_dir(tmp_path / "weightless", stage="prepare")
+    i2.run(config, weightless)
+    monkeypatch.setattr(
+        i2,
+        "load_weightless_model",
+        lambda key: i2.load_reader_model(key, device="cpu"),
+    )
+    config, loaded = _run_dir(tmp_path / "loaded", stage="prepare")
+    i2.run(config, loaded)
+    assert study.loads == [("qwen3-0.6b-base", "cpu")]
+    for name in ("partitions", "checks"):
+        assert weightless.read_json(name) == loaded.read_json(name), name
 
 
 def test_smoke_run_writes_scores_and_tables(
