@@ -18,6 +18,7 @@ P9D_DEFAULT_TEMPLATE = "fewshot"
 R8_DEFAULT_TASK = "obqa"
 I1_DEFAULT_STAGE = "1"
 I1_LATEST_STAGE = "mechanism"
+I2_DEFAULT_STAGE = "fit"
 M3_DEFAULT_CELL_SETS = "prompt"
 M3_DEFAULT_LOGISTIC_C = "0.01,0.1,1,10"
 M3_DEFAULT_CELL_HEAD = "linear"
@@ -179,8 +180,10 @@ class Manifest:
         `LATEST`; `i1` keeps the run of the selected stage (`1` by default,
         the stage 1 tournament) and, of several mechanism runs, the latest
         (a rerun at the frozen commit supersedes an earlier one); a tie or a
-        run with no start time leaves the latest rule ambiguous; any other
-        cell must hold one run. The `m3`
+        run with no start time leaves the latest rule ambiguous; `i2` keeps
+        the run of the selected stage (`fit` by default, since every
+        checkpoint of the study has a fit run); any other cell must hold
+        one run. The `m3`
         rule first keeps the runs of the selected `logistic_c` grid (the
         default grid unless another is selected), so a run of a wider grid
         never stands in for the default one, and of the selected `cell_head`
@@ -195,7 +198,8 @@ class Manifest:
             exp: Experiment id.
             model: Checkpoint key.
             **select: `method` for `p1`, `template` for `p9d`, `stage` for
-                `i1` (`0`, `1`, `mechanism` or `summary`), `task` for
+                `i1` (`0`, `1`, `mechanism` or `summary`) and for `i2`
+                (`prepare`, `pilot`, `fit` or `analysis`), `task` for
                 `r8`, and `cell_sets` (comma separated, in config order),
                 `logistic_c` (comma separated numbers, in config order),
                 `cell_head`, `poolings` (comma separated, in config order)
@@ -224,6 +228,9 @@ class Manifest:
             runs = [r for r in runs if str(r.config.get("stage")) == stage]
             if stage == I1_LATEST_STAGE:
                 runs = _latest(runs)
+        elif exp == "i2":
+            stage = select.get("stage", I2_DEFAULT_STAGE)
+            runs = [r for r in runs if r.config.get("stage") == stage]
         elif exp == "r8":
             runs = _only_task(runs, select.get("task", R8_DEFAULT_TASK))
         elif exp == "m3":
