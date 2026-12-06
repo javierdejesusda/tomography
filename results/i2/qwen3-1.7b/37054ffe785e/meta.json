@@ -1,0 +1,23 @@
+{
+  "experiment": "i2",
+  "config_hash": "37054ffe785e",
+  "seed": 0,
+  "git_sha": "9c76d2f92aff2865c7fab39cc3e5794093e40dbf",
+  "git_dirty": false,
+  "device": "cuda:0 (NVIDIA A100-SXM4-40GB)",
+  "platform": "Linux-6.6.159+-x86_64-with-glibc2.39",
+  "versions": {
+    "python": "3.12.3",
+    "tomography": "0.1.0",
+    "torch": "2.14.1+cu130",
+    "transformers": "5.19.0",
+    "numpy": "2.5.4",
+    "scikit-learn": "1.9.1",
+    "datasets": "5.1.0",
+    "peft": "0.21.2",
+    "matplotlib": "3.11.2",
+    "plotly": "7.1.0"
+  },
+  "started_at": "2026-12-06T04:14:16+00:00",
+  "finished_at": "2026-12-06T06:08:35+00:00"
+}

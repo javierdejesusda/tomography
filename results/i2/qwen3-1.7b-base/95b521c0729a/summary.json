@@ -1,0 +1,178 @@
+{
+  "_meta": {
+    "experiment": "i2",
+    "config_hash": "95b521c0729a",
+    "seed": 0,
+    "git_sha": "9c76d2f92aff2865c7fab39cc3e5794093e40dbf",
+    "git_dirty": false,
+    "device": "cuda:0 (NVIDIA A100-SXM4-40GB)",
+    "platform": "Linux-6.6.159+-x86_64-with-glibc2.39",
+    "versions": {
+      "python": "3.12.3",
+      "tomography": "0.1.0",
+      "torch": "2.14.1+cu130",
+      "transformers": "5.19.0",
+      "numpy": "2.5.4",
+      "scikit-learn": "1.9.1",
+      "datasets": "5.1.0",
+      "peft": "0.21.2",
+      "matplotlib": "3.11.2",
+      "plotly": "7.1.0"
+    },
+    "started_at": "2026-12-05T23:27:22+00:00",
+    "finished_at": null,
+    "config": {
+      "experiment": "i2",
+      "model": "qwen3-1.7b-base",
+      "seed": 0,
+      "stage": "fit",
+      "go": "Stage B on A100, user go 2026-12-06 (about 7.5 h, about 72 units, 109 with margin)",
+      "batch_size": 8,
+      "layer_chunk": 7,
+      "fit_device": "auto",
+      "base_run": "",
+      "post_run": ""
+    }
+  },
+  "data": {
+    "stage": "fit",
+    "run_kind": "full",
+    "model": "qwen3-1.7b-base",
+    "tasks": [
+      "sentiment",
+      "truth_negations",
+      "utility"
+    ],
+    "readers": [
+      "R",
+      "Ref",
+      "LS",
+      "Ref-clean",
+      "V-mean",
+      "V-max",
+      "V-text3",
+      "V-cons",
+      "text-first",
+      "shuffled"
+    ],
+    "readouts": [
+      "last",
+      "stim_last",
+      "mean",
+      "max"
+    ],
+    "sizes": {
+      "sentiment": [
+        [
+          512,
+          5
+        ],
+        [
+          2048,
+          3
+        ]
+      ],
+      "truth_negations": [
+        [
+          512,
+          5
+        ],
+        [
+          644,
+          3
+        ]
+      ],
+      "utility": [
+        [
+          512,
+          5
+        ],
+        [
+          2048,
+          3
+        ]
+      ]
+    },
+    "commit": "9c76d2f92aff2865c7fab39cc3e5794093e40dbf",
+    "cuda_device": "NVIDIA A100-SXM4-40GB",
+    "fit_device": "cuda",
+    "batch_size": 8,
+    "layer_chunk": 7,
+    "timings": {
+      "partitions_s": 14.080565868999997,
+      "extract_sentiment_s": 1216.481981188,
+      "extract_truth_negations_s": 511.37731717500014,
+      "extract_utility_s": 938.659603003,
+      "fit_sentiment_s": 6537.109305756001,
+      "fit_truth_negations_s": 3656.2691096060007,
+      "fit_utility_s": 4321.49349533,
+      "fit_s_by_reader": {
+        "R": 1901.767793385996,
+        "Ref": 1254.5103523160014,
+        "LS": 1121.2849888419973,
+        "Ref-clean": 304.6431174350114,
+        "V-mean": 1858.6911043939995,
+        "V-max": 1861.5721844860032,
+        "V-text3": 3641.761443952005,
+        "V-cons": 1891.697427433001,
+        "text-first": 535.6340210129924,
+        "shuffled": 132.82972083799996
+      },
+      "total_s": 17195.561585578
+    },
+    "peak_memory": {
+      "extract": {
+        "gpu_max_allocated_bytes": 7392587264
+      },
+      "fit": {
+        "gpu_max_allocated_bytes": 21103633920
+      }
+    },
+    "binding_checked": {
+      "sentiment": 7056,
+      "truth_negations": 4248,
+      "utility": 7056
+    },
+    "numerical": {
+      "sentiment": {
+        "max_ratio": 0.0005932212235069979,
+        "max_abs_diff": 0.01702880859375,
+        "worst": {
+          "condition": "test/text-first/P-D/post/against",
+          "reference": "test/text-first",
+          "readout": "max",
+          "layer": 14,
+          "ratio": 0.0005932212235069979,
+          "max_abs_diff": 0.0011597871780395508,
+          "rho": 1.9550668992979303
+        }
+      },
+      "truth_negations": {
+        "max_ratio": 0.0008268159584607678,
+        "max_abs_diff": 0.005859375,
+        "worst": {
+          "condition": "test/P-D/post/random",
+          "reference": "test/clean",
+          "readout": "stim_last",
+          "layer": 25,
+          "ratio": 0.0008268159584607678,
+          "max_abs_diff": 0.0047607421875,
+          "rho": 5.757922472085299
+        }
+      },
+      "utility": {
+        "max_ratio": 0.00041701634984426,
+        "max_abs_diff": 0.008544921875,
+        "worst": {
+          "condition": "test/P-D/post/random",
+          "reference": "test/clean",
+          "readout": "stim_last",
+          "layer": 28,
+          "ratio": 0.00041701634984426,
+          "max_abs_diff": 0.008544921875,
+          "rho": 20.490615963118014
+        }
+      }
+    }
+  }
+}
