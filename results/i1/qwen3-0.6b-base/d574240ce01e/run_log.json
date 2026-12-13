@@ -1,0 +1,67 @@
+{
+  "_meta": {
+    "experiment": "i1",
+    "config_hash": "d574240ce01e",
+    "seed": 0,
+    "git_sha": "944bd081cf4ab6b93033d8f493679e22734f6a40",
+    "git_dirty": false,
+    "device": "cpu",
+    "platform": "Windows-11-10.0.26300-SP0",
+    "versions": {
+      "python": "3.12.6",
+      "tomography": "0.1.0",
+      "torch": "2.14.1+cu130",
+      "transformers": "5.19.0",
+      "numpy": "2.5.4",
+      "scikit-learn": "1.9.1",
+      "datasets": "5.1.0",
+      "peft": "0.21.2",
+      "matplotlib": "3.11.2",
+      "plotly": "7.1.0"
+    },
+    "started_at": "2026-12-13T13:21:25+00:00",
+    "finished_at": null,
+    "config": {
+      "experiment": "i1",
+      "model": "qwen3-0.6b-base",
+      "seed": 0,
+      "batch_size": 8,
+      "stage": "summary",
+      "input_run": "",
+      "stage1_run": "",
+      "mechanism_runs": [
+        "results/i1/qwen3-0.6b-base/3e764bdcf866",
+        "results/i1/qwen3-0.6b/261d81377b61",
+        "results/i1/qwen3-1.7b-base/e91abf9eef7c",
+        "results/i1/qwen3-1.7b/77d7923970d0",
+        "results/i1/qwen3-4b-base/3eadfa18ab7f",
+        "results/i1/qwen3-4b/1cf25758d591"
+      ],
+      "go": "2026-12-13 user go: proceed with all (Step 7 summary of decoy-mechanism preregistration)",
+      "workers": 1
+    }
+  },
+  "data": {
+    "go": "2026-12-13 user go: proceed with all (Step 7 summary of decoy-mechanism preregistration)",
+    "mechanism_runs": [
+      "results/i1/qwen3-0.6b-base/3e764bdcf866",
+      "results/i1/qwen3-0.6b/261d81377b61",
+      "results/i1/qwen3-1.7b-base/e91abf9eef7c",
+      "results/i1/qwen3-1.7b/77d7923970d0",
+      "results/i1/qwen3-4b-base/3eadfa18ab7f",
+      "results/i1/qwen3-4b/1cf25758d591"
+    ],
+    "models": [
+      "qwen3-0.6b-base",
+      "qwen3-0.6b",
+      "qwen3-1.7b-base",
+      "qwen3-1.7b",
+      "qwen3-4b-base",
+      "qwen3-4b"
+    ],
+    "seed": 0,
+    "permutation_seed": 17,
+    "partitions_sha256": "a7ba1571543ba7466a1b63b1f22597bf98892da6109081474d83e9755b9ad5f3",
+    "git_sha": "1fd6681b25908c1d4a1e77f13841a2eb7a72bec1"
+  }
+}

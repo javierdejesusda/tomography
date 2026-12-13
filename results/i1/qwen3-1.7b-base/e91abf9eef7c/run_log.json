@@ -1,0 +1,49 @@
+{
+  "_meta": {
+    "experiment": "i1",
+    "config_hash": "e91abf9eef7c",
+    "seed": 0,
+    "git_sha": "1fd6681b25908c1d4a1e77f13841a2eb7a72bec1",
+    "git_dirty": false,
+    "device": "cpu",
+    "platform": "Linux-7.0.14-22-pve-x86_64-with-glibc2.36",
+    "versions": {
+      "python": "3.12.13",
+      "tomography": "0.1.0",
+      "torch": "2.14.1+cpu",
+      "transformers": "5.19.0",
+      "numpy": "2.5.4",
+      "scikit-learn": "1.9.1",
+      "datasets": "5.1.0",
+      "peft": "0.21.2",
+      "matplotlib": "3.11.2",
+      "plotly": "7.1.0"
+    },
+    "started_at": "2026-12-01T12:58:20+00:00",
+    "finished_at": null,
+    "config": {
+      "experiment": "i1",
+      "model": "qwen3-1.7b-base",
+      "seed": 0,
+      "batch_size": 8,
+      "stage": "mechanism",
+      "input_run": "results/i1/qwen3-1.7b-base/4cde9b0c4896",
+      "stage1_run": "",
+      "mechanism_runs": [],
+      "go": "2026-11-30 user go: try now the colab for the gpus and run everything (Step 6 mechanism qwen3-1.7b-base)",
+      "workers": 1
+    }
+  },
+  "data": {
+    "go": "2026-11-30 user go: try now the colab for the gpus and run everything (Step 6 mechanism qwen3-1.7b-base)",
+    "stage0_cache": "results/i1/qwen3-1.7b-base/4cde9b0c4896",
+    "stage1_run": null,
+    "partitions_sha256": "a7ba1571543ba7466a1b63b1f22597bf98892da6109081474d83e9755b9ad5f3",
+    "completed_tasks": [
+      "sentiment",
+      "truth",
+      "truth_negations",
+      "utility"
+    ]
+  }
+}

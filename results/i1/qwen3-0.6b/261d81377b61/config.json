@@ -1,0 +1,12 @@
+{
+  "experiment": "i1",
+  "model": "qwen3-0.6b",
+  "seed": 0,
+  "batch_size": 8,
+  "stage": "mechanism",
+  "input_run": "results/i1/qwen3-0.6b/b7cecfc73105",
+  "stage1_run": "",
+  "mechanism_runs": [],
+  "go": "2026-11-30 user go: try now the colab for the gpus and run everything (Step 6 mechanism qwen3-0.6b)",
+  "workers": 1
+}

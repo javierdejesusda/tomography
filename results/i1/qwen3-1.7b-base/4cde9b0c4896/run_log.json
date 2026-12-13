@@ -1,0 +1,40 @@
+{
+  "_meta": {
+    "experiment": "i1",
+    "config_hash": "4cde9b0c4896",
+    "seed": 0,
+    "git_sha": "1fd6681b25908c1d4a1e77f13841a2eb7a72bec1",
+    "git_dirty": false,
+    "device": "cuda:0 (NVIDIA L4)",
+    "platform": "Linux-6.6.159+-x86_64-with-glibc2.39",
+    "versions": {
+      "python": "3.12.3",
+      "tomography": "0.1.0",
+      "torch": "2.14.1+cu130",
+      "transformers": "5.19.0",
+      "numpy": "2.5.4",
+      "scikit-learn": "1.9.1",
+      "datasets": "5.1.0",
+      "peft": "0.21.2",
+      "matplotlib": "3.11.2",
+      "plotly": "7.1.0"
+    },
+    "started_at": "2026-11-30T19:17:09+00:00",
+    "finished_at": null,
+    "config": {
+      "experiment": "i1",
+      "model": "qwen3-1.7b-base",
+      "seed": 0,
+      "batch_size": 8,
+      "stage": 0,
+      "input_run": "",
+      "stage1_run": "",
+      "mechanism_runs": [],
+      "go": "2026-11-30 user go: try now the colab for the gpus and run everything (stage 0 qwen3-1.7b-base on Colab)",
+      "workers": 1
+    }
+  },
+  "data": {
+    "go": "2026-11-30 user go: try now the colab for the gpus and run everything (stage 0 qwen3-1.7b-base on Colab)"
+  }
+}
