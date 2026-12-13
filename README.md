@@ -162,6 +162,9 @@ the design of every experiment.
 | `m1` | How do six finders compare on reading, steering and erasure? | all 10 |
 | `m2` | Which reader wins when scorer, readout and layer rule are compared on the same features, also under a misleading sentence and new wordings? | the 0.6B and 1.7B pairs (one run each, plus a shuffled-only run on three) |
 | `m3` | Does a reader trained through every cell (token and layer) of the prompt, by one softmax over them or their maximum, beat M2's one-row readouts, also under a misleading sentence and new wordings? | the 0.6B and 1.7B pairs (stage 1 one run each, and one more each with a wider C grid; stage 2 one run each on the 0.6B pair and one per task on the 1.7B pair; two 28-layer truth runs on qwen3-1.7b-base, with M2's C grid and a wider one; with the wider grid, one flat-reader run per checkpoint and one MLP-head run per checkpoint of the 0.6B pair) |
+| `m4` | Do layer ensembles, cross-task transfer, token-forest readers and pooled-matrix heads beat single-layer M2 readers on the same splits, also under a misleading sentence and paraphrases? | the 0.6B and 1.7B pairs (one run each) |
+| `m5` | At larger training sets, do multi-readout neural readers and multi-layer stackers beat single-layer linear readers under a misleading sentence and new wordings? | the 0.6B pair and `qwen3-1.7b-base` (full runs with the 7-point alpha grid; plus two pilots and an earlier 5-point run on `qwen3-0.6b-base`) |
+| `i1` | Does a two-position invariance reader hold up under unseen decoys ([earlier preregistration](docs/preregistration-invariance-reader.md)), and does the on-axis decoy shift relative to the class gap predict last-token AUROC loss across checkpoints ([decoy-mechanism preregistration](docs/preregistration-decoy-mechanism.md))? | all 6 Qwen3 checkpoints (stage 0 JSON records and mechanism runs on all 6; stage 1, earlier mechanism run and step 7 summary on `qwen3-0.6b-base`) |
 | `i2` | Does a reader of the last text token at every layer, trained on several prompt wordings, beat the published reader and a logistic regression on the same token when a sentence asserts a label? ([preregistered](docs/preregistration-text-reader.md)) | the 0.6B pair, then the 1.7B pair (a reduced run of `qwen3-1.7b`) |
 | `lr1` | Train one LoRRA adapter on Alpaca: loss curve and held-out loss | all 10 |
 | `a1` | How much do directions from different seeds agree? | all 10 |
@@ -205,7 +208,7 @@ status|pull|down|ssh|resume`; read `--help` of each). The API key comes from
 `RUNPOD_API_KEY` only; `start` and `resume` require `--max-hours`.
 
 To collect finished runs into a committable tree and redraw every figure
-(figures are not committed; readers, sweeps, per-item files, per-item scores and signals are not exported):
+(figures are not committed; readers, sweeps, activation caches, per-item files, per-item scores and signals are not exported):
 
 ```bash
 uv run tomography export --out results <folder-with-runs>
