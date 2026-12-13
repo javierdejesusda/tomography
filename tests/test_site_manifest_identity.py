@@ -39,6 +39,7 @@ SELECTIONS: dict[str, dict[str, str]] = {
     "P9d concept": {"template": "concept"},
     "I1 stage 0": {"stage": "0"},
     "I1 stage 1": {"stage": "1"},
+    "I1 summary": {"stage": "summary"},
     "I2 prepare": {"stage": "prepare"},
     "I2 pilot": {"stage": "pilot"},
     "I2 analysis": {"stage": "analysis"},

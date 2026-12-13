@@ -359,3 +359,72 @@ Deviations: none at the time of writing. Entries in date order:
   matching sha256. With `qwen3-0.6b/b7cecfc73105` (laptop, 2026-11-29), all five stage 0 caches are complete and
   verified. Results seen at the time of this entry: none beyond these checks; zero step 6 mechanism runs and zero R
   or D values on any of the five new checkpoints had been computed.
+- 2026-12-13 (step 6 mechanism runs completed and logged): the five confirmatory mechanism runs ran at `S_frozen`
+  (`1fd6681b25908c1d4a1e77f13841a2eb7a72bec1`, `git_dirty = false`, seed 0, non-empty `go`, shared
+  `partitions_sha256 = a7ba1571543ba7466a1b63b1f22597bf98892da6109081474d83e9755b9ad5f3`, all four tasks completed,
+  `relative_shift_nan_count = 0` across all 6 runs x 4 tasks x 2 positions x 2 baselines):
+  - `qwen3-0.6b/261d81377b61` (cache `b7cecfc73105`): 2026-11-30 22:27:27 to 23:19:16 UTC (`3,109 s`), Windows 11 CPU.
+  - `qwen3-1.7b-base/e91abf9eef7c` (cache `4cde9b0c4896`): 2026-12-01 12:58:20 to 14:50:09 UTC (`6,709 s`; wrapper wall
+    `6,724 s`), Linux CPU (`Linux-7.0.14-22-pve`, 8 threads).
+  - `qwen3-1.7b/77d7923970d0` (cache `f9b1207aac87`): 2026-12-01 14:50:24 to 15:52:17 UTC (`3,713 s`; wrapper wall
+    `3,729 s`), Linux CPU (`Linux-7.0.14-22-pve`, 8 threads).
+  - `qwen3-4b-base/3eadfa18ab7f` (cache `bd4413fa06d2`): 2026-12-01 13:01:13 to 15:21:57 UTC (`8,444 s`; wrapper wall
+    `8,460 s`), Linux CPU (`Linux-7.0.14-22-pve`, 8 threads).
+  - `qwen3-4b/1cf25758d591` (cache `e35e785e4c8d`): 2026-12-01 15:22:10 to 16:07:31 UTC (`2,721 s`; wrapper wall
+    `2,732 s`), Linux CPU (`Linux-7.0.14-22-pve`, 8 threads).
+  Ordering: the first step 6 run (`261d81377b61`) started at 2026-11-30 22:27:27 UTC, after the last stage 0 pass
+  (`qwen3-4b/e35e785e4c8d`) finished at 2026-11-30 21:10:06 UTC. Operational notes required by sections 1.2, 5 and 6:
+  (1) CPU host split: `qwen3-0.6b-base` (`3e764bdcf866`, step 3 gate) and `qwen3-0.6b` (`261d81377b61`) ran on Windows
+  11 CPU while the 1.7B and 4B pairs ran on Linux CPU (`Linux-7.0.14-22-pve`); across the 20 confirmatory cells the
+  closest adjacent values are `1.6e-4` apart for `D` and `4.9e-4` for `R`, more than 30 times larger than the maximum
+  cross-OS AUROC drift observed in step 3 (`5.0e-6`), so cross-OS drift cannot change any rank.
+  (2) Discarded partial runs: two Windows mechanism runs started on 2026-12-01 12:53:06 UTC
+  (`i1_qwen3-1.7b-base_8ade7078f08c` and `i1_qwen3-4b-base_0311efd89f72`, configs differing from the kept runs only in
+  the `input_run` path) were interrupted before finishing (`finished_at = null`, no `mechanism.json` written, no R or D
+  produced), discarded, and rerun whole from `S_frozen` and seed 0 on Linux CPU as section 5 requires.
+  (3) L-BFGS iteration-cap warnings (sections 1.2 and 6): `invariance.py:580: RuntimeWarning: L-BFGS reached its
+  iteration cap` (`maxiter = 20000`, stderr only) was logged once per process (under Python's default once-per-location
+  warning filter) in the Linux step 6 logs for `qwen3-1.7b-base`, `qwen3-1.7b` and `qwen3-4b`, and did not appear for
+  `qwen3-4b-base`; stderr logs for the two Windows runs (`3e764bdcf866`, `261d81377b61`) were not saved to disk. In
+  every run the returned iterates were kept without retrying or altering optimizer settings, as section 1.2 requires.
+  (4) `device` metadata field: `meta.json` for the two Windows runs (`3e764bdcf866`, `261d81377b61`) records
+  `cuda:0 (NVIDIA GeForce RTX 4070 Laptop GPU)` because `_device_name()` only reports CUDA availability when
+  `CUDA_VISIBLE_DEVICES` is unset; the mechanism reader uses numpy and scipy with no torch calls, so computation ran on
+  CPU.
+- 2026-12-13 (step 7 summary run and outcome): summary run `i1/qwen3-0.6b-base/d574240ce01e` ran once on CPU
+  (2026-12-13 13:21:25 to 13:21:26 UTC, `git_dirty = false`, seed 0, non-empty `go`) at commit
+  `944bd081cf4ab6b93033d8f493679e22734f6a40` (step 7 is not pinned to `S_frozen` in section 5; the summary path in
+  `i1_invariance.py` and `invariance_stats.py` has zero logic changes between `S_frozen` and `944bd081`, an export of
+  `S_frozen` via `git archive` reproduced `summary.json` bit-identically with 0 numeric differences, and an independent
+  cross-family recomputation from the six raw `mechanism.json` files matched all 945 numeric fields to `6.66e-16`).
+  Prerequisite manifest/export PR #287 (`4f993956`) defaulted `i1` manifest selection to stage `mechanism` and excluded
+  `activations_*.npz` in `export.py` before exporting the JSON-only stage 0, mechanism and summary records to
+  `results/i1/`.
+  - Confirmatory H1 (`last`, `B3`, 20 unseen cells in section 1.3 order): `spearman_rho = 0.7158` (`0.7157894737`),
+    one-sided permutation `p = 0.0006` (`6 / 10,001`; 5 of 10,000 permutations reaching `rho_obs - 1e-12`),
+    **H1 supported** (`p < 0.05`); `kendall_tau_b = 0.5158` (`p = 0.0011`). Observed flips (mean `against` AUROC < 0.5):
+    2 of 20 (`qwen3-0.6b` `truth`: R = 0.255, D = 0.150, against AUROC = 0.483; `qwen3-0.6b` `truth_negations`: R = 0.722,
+    D = 0.522, against AUROC = 0.320). Threshold tables on the 20 cells: `R > 0.5` gives tp=1, fp=4, tn=14, fn=1
+    (accuracy 0.75, precision 0.20, recall 0.50, specificity 0.778); `R > 1.0` gives tp=0, fp=0, tn=18, fn=2 (accuracy
+    0.90, precision null, recall 0.00, specificity 1.00).
+  - Descriptive analyses (section 2; no decision rule):
+    - `all_checkpoints_last_B3` (24 cells including seen `qwen3-0.6b-base`): `spearman_rho = 0.7322`,
+      `kendall_tau_b = 0.5290` (`R > 0.5`: tp=3, fp=4, tn=16, fn=1, accuracy 0.792; `R > 1.0`: tp=1, fp=0, tn=20, fn=3,
+      accuracy 0.875).
+    - `stim_B4` (20 cells; 0 flips, both R and D near zero): `spearman_rho = -0.1203`, `kendall_tau_b = -0.0947`.
+    - `mean_diff` (20 cells): `last_B1` `spearman_rho = 0.5910` (`kendall_tau_b = 0.4526`, `R > 0.5` acc 0.80, `R > 1.0`
+      acc 0.90); `stim_B2` `spearman_rho = 0.2256` (`kendall_tau_b = 0.1053`, 0 flips).
+    - `per_decoy` (`last`, `B3`, 20 cells): `F-D1` vs `S-D1/S-D2` `rho = 0.4917 / 0.3895`, `F-D2` `0.5414 / 0.2617`,
+      `F-D3` `0.5173 / 0.3789` (range 0.262 to 0.541).
+    - `within_task` (`last`, `B3`, 5 checkpoints each): `sentiment` `rho = 0.700` (`tau_b = 0.600`), `truth` `0.700`
+      (`0.600`), `truth_negations` `0.500` (`0.200`), `utility` `0.700` (`0.600`).
+    - `within_checkpoint` (`last`, `B3`, 4 tasks each): `qwen3-0.6b` `rho = 0.400` (`tau_b = 0.333`), `qwen3-1.7b-base`
+      `0.400` (`0.333`), `qwen3-1.7b` `-0.200` (`0.000`), `qwen3-4b-base` `0.800` (`0.667`), `qwen3-4b` `0.000` (`0.000`).
+    - `contrasts` (`last`, `B3`, base minus post-trained mean over 4 tasks): 0.6B `mean_R_diff = +0.159`,
+      `mean_D_diff = +0.062`; 1.7B `mean_R_diff = +0.345`, `mean_D_diff = +0.139`; 4B `mean_R_diff = -0.074`,
+      `mean_D_diff = -0.018`.
+  - Section 6 caveat: the 20 confirmatory cells are not independent units (cells share tasks across checkpoints and
+    checkpoints across tasks, `n_eff < 20`), so the permutation p value describes these 20 cells under literal
+    exchangeability only; it supports the rank association of H1 without establishing a causal effect or a universal
+    flip threshold (`R > 0.5` precision is 0.20, and within-checkpoint rank correlations on post-trained 1.7B and 4B
+    are `-0.20` and `0.00`).
