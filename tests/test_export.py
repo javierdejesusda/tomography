@@ -108,6 +108,8 @@ def test_is_exported_keeps_the_files_the_plots_and_docs_need(
         "signals_popqa.npz",
         "scores_sentiment.npz",
         "scores_truth_polarity.npz",
+        "activations_sentiment.npz",
+        "activations_truth_negations.npz",
         "figures/curves.png",
         "figures/table.json",
         "run.log",
@@ -172,6 +174,7 @@ def test_export_applies_the_whitelist_and_blacklist(tmp_path: Path) -> None:
     (run.path / "figures" / "curves.png").write_bytes(b"png")
     run.write_arrays("curves_val", values=np.zeros(3))
     run.write_arrays("signals_x", values=np.zeros(3))
+    run.write_arrays("activations_sentiment", values=np.zeros(3))
 
     export_runs([tmp_path / "r1"], tmp_path / "dest")
 

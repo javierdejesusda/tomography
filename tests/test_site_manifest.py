@@ -89,13 +89,19 @@ def test_i1_is_selected_by_stage(tmp_path: Path) -> None:
     tour = _run(tmp_path, "i1", "qwen3-0.6b-base", "s1", stage=1)
     mech = _run(tmp_path, "i1", "qwen3-0.6b-base", "me", stage="mechanism")
     summ = _run(tmp_path, "i1", "qwen3-0.6b-base", "su", stage="summary")
+    _run(tmp_path, "i1", "qwen3-0.6b", "c0", stage=0)
+    only_mech = _run(tmp_path, "i1", "qwen3-0.6b", "m0", stage="mechanism")
     found = manifest_module.Manifest(tmp_path)
-    assert found.run("i1", "qwen3-0.6b-base") == tour
+    assert found.run("i1", "qwen3-0.6b-base") == mech
     assert found.run("i1", "qwen3-0.6b-base", stage="0") == cache
     assert found.run("i1", "qwen3-0.6b-base", stage=0) == cache
+    assert found.run("i1", "qwen3-0.6b-base", stage="1") == tour
+    assert found.run("i1", "qwen3-0.6b-base", stage=1) == tour
     assert found.run("i1", "qwen3-0.6b-base", stage="mechanism") == mech
     assert found.run("i1", "qwen3-0.6b-base", stage="summary") == summ
     assert found.run("i1", "qwen3-0.6b-base", stage="2") is None
+    assert found.run("i1", "qwen3-0.6b") == only_mech
+    assert found.run("i1", "qwen3-0.6b", stage="1") is None
 
 
 def _i1_runs(root: Path, stage: object, starts: dict[str, str | None]) -> None:
@@ -116,9 +122,9 @@ def test_i1_takes_the_latest_of_several_mechanism_runs(tmp_path: Path) -> None:
         },
     )
     found = manifest_module.Manifest(tmp_path)
-    assert found.run("i1", "qwen3-0.6b-base", stage="mechanism") == (
-        tmp_path / "i1" / "qwen3-0.6b-base" / "a1"
-    )
+    latest = tmp_path / "i1" / "qwen3-0.6b-base" / "a1"
+    assert found.run("i1", "qwen3-0.6b-base") == latest
+    assert found.run("i1", "qwen3-0.6b-base", stage="mechanism") == latest
 
 
 @pytest.mark.parametrize(
@@ -132,10 +138,11 @@ def test_i1_mechanism_runs_tied_or_undated_are_ambiguous(
     _i1_runs(
         tmp_path, "mechanism", {"a1": "2026-11-28T00:00:00+00:00", "a2": later}
     )
+    found = manifest_module.Manifest(tmp_path)
     with pytest.raises(manifest_module.AmbiguousRunError, match="a1, a2"):
-        manifest_module.Manifest(tmp_path).run(
-            "i1", "qwen3-0.6b-base", stage="mechanism"
-        )
+        found.run("i1", "qwen3-0.6b-base")
+    with pytest.raises(manifest_module.AmbiguousRunError, match="a1, a2"):
+        found.run("i1", "qwen3-0.6b-base", stage="mechanism")
 
 
 def test_i1_with_two_runs_of_another_stage_is_ambiguous(
@@ -147,7 +154,9 @@ def test_i1_with_two_runs_of_another_stage_is_ambiguous(
         {"t1": "2026-11-28T00:00:00+00:00", "t2": "2026-11-29T00:00:00+00:00"},
     )
     with pytest.raises(manifest_module.AmbiguousRunError, match="t1, t2"):
-        manifest_module.Manifest(tmp_path).run("i1", "qwen3-0.6b-base")
+        manifest_module.Manifest(tmp_path).run(
+            "i1", "qwen3-0.6b-base", stage="1"
+        )
 
 
 def test_i2_is_selected_by_stage_with_the_fit_by_default(

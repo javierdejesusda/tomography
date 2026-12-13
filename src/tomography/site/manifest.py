@@ -16,7 +16,7 @@ LATEST = frozenset({"c2", "c4", "c5", "m1", "p7"})
 P1_DEFAULT_METHOD = "logistic"
 P9D_DEFAULT_TEMPLATE = "fewshot"
 R8_DEFAULT_TASK = "obqa"
-I1_DEFAULT_STAGE = "1"
+I1_DEFAULT_STAGE = "mechanism"
 I1_LATEST_STAGE = "mechanism"
 I2_DEFAULT_STAGE = "fit"
 M3_DEFAULT_CELL_SETS = "prompt"
@@ -177,8 +177,9 @@ class Manifest:
         selected cell sets (`prompt` by default) and then the run of the
         selected task alone or, with no task selected, those with the most
         tasks; the latest run (by start time) is taken for the experiments in
-        `LATEST`; `i1` keeps the run of the selected stage (`1` by default,
-        the stage 1 tournament) and, of several mechanism runs, the latest
+        `LATEST`; `i1` keeps the run of the selected stage (`mechanism` by
+        default, since every checkpoint of the study has a mechanism run) and,
+        of several mechanism runs, the latest
         (a rerun at the frozen commit supersedes an earlier one); a tie or a
         run with no start time leaves the latest rule ambiguous; `i2` keeps
         the run of the selected stage (`fit` by default, since every
