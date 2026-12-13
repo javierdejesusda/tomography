@@ -38,7 +38,7 @@ SELECTIONS: dict[str, dict[str, str]] = {
     "P1 (all tasks, pca_diff)": {"method": "pca_diff"},
     "P9d concept": {"template": "concept"},
     "I1 stage 0": {"stage": "0"},
-    "I1 mechanism": {"stage": "mechanism"},
+    "I1 stage 1": {"stage": "1"},
     "I2 prepare": {"stage": "prepare"},
     "I2 pilot": {"stage": "pilot"},
     "I2 analysis": {"stage": "analysis"},
