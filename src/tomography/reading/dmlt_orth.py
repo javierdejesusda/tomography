@@ -47,6 +47,7 @@ SLACK = 1e-12
 RMS_FLOOR = 1e-6
 SVD_TOL = 1e-10
 N_FOLDS = 5
+SCORE_CHUNK_ITEMS = 256
 STAT_NAMES: tuple[str, ...] = ("last", "mean", "rolling_max", "spread")
 
 
@@ -69,7 +70,10 @@ class TokenSequences:
         Raises:
             ValueError: If shapes disagree or an item has zero tokens.
         """
-        data = np.asarray(self.data, dtype=np.float32)
+        if isinstance(self.data, np.ndarray) and self.data.dtype == np.float32:
+            data: Float32Array = self.data
+        else:
+            data = np.asarray(self.data, dtype=np.float32)
         offsets = np.asarray(self.offsets, dtype=np.int64)
         if data.ndim != 3:
             raise ValueError(f"data must be 3D (L, T, d), got {data.shape}")
@@ -199,13 +203,34 @@ class TokenSequences:
     def last_tokens(self) -> Float64Array:
         """Returns the last token of each sequence, shape `(L, n_items, d)`."""
         last_idx = self.offsets[1:] - 1
-        return np.asarray(self.data[:, last_idx, :], dtype=np.float64)
+        out = np.empty(
+            (self.n_layers, self.n_items, self.d_model), dtype=np.float64
+        )
+        for layer in range(self.n_layers):
+            out[layer] = self.data[layer, last_idx, :]
+        return out
 
-    def mean_tokens(self) -> Float64Array:
+    def mean_tokens(
+        self, *, chunk_items: int = SCORE_CHUNK_ITEMS
+    ) -> Float64Array:
         """Returns deterministic mean tokens of shape `(L, n_items, d)`."""
-        data64 = np.asarray(self.data, dtype=np.float64)
-        sums = np.add.reduceat(data64, self.offsets[:-1], axis=1)
-        return np.asarray(sums / self.lengths[None, :, None], dtype=np.float64)
+        if chunk_items < 1:
+            raise ValueError(f"chunk_items must be >= 1, got {chunk_items}")
+        n_items = self.n_items
+        lengths = self.lengths.astype(np.float64)
+        out = np.empty((self.n_layers, n_items, self.d_model), dtype=np.float64)
+        for layer in range(self.n_layers):
+            for start in range(0, n_items, chunk_items):
+                end = min(start + chunk_items, n_items)
+                tok_a = int(self.offsets[start])
+                tok_b = int(self.offsets[end])
+                local_offs = self.offsets[start:end] - tok_a
+                chunk64 = np.asarray(
+                    self.data[layer, tok_a:tok_b, :], dtype=np.float64
+                )
+                sums = np.add.reduceat(chunk64, local_offs, axis=0)
+                out[layer, start:end, :] = sums / lengths[start:end, None]
+        return out
 
 
 @dataclass(frozen=True, eq=False)
@@ -245,8 +270,34 @@ class LayerStandardizer:
         Returns:
             Standardized `TokenSequences`.
         """
-        transformed = self.transform_array(seqs.data).astype(np.float32)
-        return TokenSequences(data=transformed, offsets=seqs.offsets.copy())
+        out = np.empty(seqs.data.shape, dtype=np.float32)
+        for layer in range(seqs.n_layers):
+            layer64 = np.asarray(seqs.data[layer], dtype=np.float64)
+            out[layer] = (
+                (layer64 - self.mean[layer]) / self.rms[layer]
+            ).astype(np.float32)
+        return TokenSequences(data=out, offsets=seqs.offsets.copy())
+
+
+def _chunk_token_selector(
+    offsets: IntArray, idx_chunk: IntArray
+) -> slice | IntArray:
+    """Builds a contiguous slice or 1D token index array for `idx_chunk`."""
+    if idx_chunk.size == 1 or (
+        int(idx_chunk[-1] - idx_chunk[0] + 1) == int(idx_chunk.size)
+        and bool(np.all(np.diff(idx_chunk) == 1))
+    ):
+        return slice(
+            int(offsets[idx_chunk[0]]), int(offsets[idx_chunk[-1] + 1])
+        )
+    starts = offsets[idx_chunk]
+    ends = offsets[idx_chunk + 1]
+    return np.concatenate(
+        [
+            np.arange(int(s), int(e), dtype=np.int64)
+            for s, e in zip(starts, ends, strict=True)
+        ]
+    )
 
 
 def fit_layer_standardizer(
@@ -254,28 +305,64 @@ def fit_layer_standardizer(
     clean_indices: Sequence[int] | IntArray | None = None,
     *,
     eps: float = RMS_FLOOR,
+    chunk_items: int = SCORE_CHUNK_ITEMS,
 ) -> LayerStandardizer:
     """Computes per-layer mean and scalar RMS strictly on clean training tokens.
+
+    Streams layer-by-layer and item-chunk-by-item-chunk directly from
+    `seqs.data` without allocating sliced or full-sequence float64 copies.
 
     Args:
         seqs: Training token sequences.
         clean_indices: Optional item indices of clean renderings. Uses all
             items when None.
         eps: Floor below which scalar RMS falls back to `1.0`.
+        chunk_items: Items processed per streaming chunk.
 
     Returns:
         Fitted `LayerStandardizer`.
+
+    Raises:
+        ValueError: If `chunk_items < 1` or `clean_indices` is invalid.
     """
-    source = seqs if clean_indices is None else seqs.slice_items(clean_indices)
-    data64 = np.asarray(source.data, dtype=np.float64)
-    mean = data64.mean(axis=1)
-    centered = data64 - mean[:, None, :]
-    rms = np.sqrt(np.mean(centered * centered, axis=(1, 2)))
-    safe_rms = np.where(rms > eps, rms, 1.0)
-    return LayerStandardizer(
-        mean=np.asarray(mean, dtype=np.float64),
-        rms=np.asarray(safe_rms, dtype=np.float64),
+    if chunk_items < 1:
+        raise ValueError(f"chunk_items must be >= 1, got {chunk_items}")
+    if clean_indices is None:
+        idx_arr = np.arange(seqs.n_items, dtype=np.int64)
+    else:
+        idx_arr = np.asarray(clean_indices, dtype=np.int64)
+        if idx_arr.ndim != 1 or idx_arr.size == 0:
+            raise ValueError("clean_indices must be a non-empty 1D sequence")
+        if int(idx_arr.min()) < 0 or int(idx_arr.max()) >= seqs.n_items:
+            raise ValueError("clean_indices out of bounds")
+
+    total_tokens = int(
+        np.sum(seqs.offsets[idx_arr + 1] - seqs.offsets[idx_arr])
     )
+    selectors = [
+        _chunk_token_selector(seqs.offsets, idx_arr[s : s + chunk_items])
+        for s in range(0, idx_arr.size, chunk_items)
+    ]
+    n_layers = seqs.n_layers
+    d_model = seqs.d_model
+    mean = np.empty((n_layers, d_model), dtype=np.float64)
+    rms = np.empty(n_layers, dtype=np.float64)
+    denom_sq = float(total_tokens * d_model)
+    for layer in range(n_layers):
+        acc = np.zeros(d_model, dtype=np.float64)
+        for sel in selectors:
+            chunk64 = np.asarray(seqs.data[layer, sel, :], dtype=np.float64)
+            acc += chunk64.sum(axis=0)
+        layer_mean = acc / float(total_tokens)
+        mean[layer] = layer_mean
+        sq_sum = 0.0
+        for sel in selectors:
+            chunk64 = np.asarray(seqs.data[layer, sel, :], dtype=np.float64)
+            diff = chunk64 - layer_mean
+            sq_sum += float(np.sum(diff * diff))
+        rms_val = float(np.sqrt(sq_sum / denom_sq))
+        rms[layer] = rms_val if rms_val > eps else 1.0
+    return LayerStandardizer(mean=mean, rms=rms)
 
 
 @dataclass(frozen=True, eq=False)
@@ -354,8 +441,14 @@ class OrthogonalBasis:
         Returns:
             Orthogonalized `TokenSequences` in float32.
         """
-        projected = self.project_array(seqs.data).astype(np.float32)
-        return TokenSequences(data=projected, offsets=seqs.offsets.copy())
+        out = np.empty(seqs.data.shape, dtype=np.float32)
+        for layer, q in enumerate(self.bases):
+            layer64 = np.asarray(seqs.data[layer], dtype=np.float64)
+            if q.shape[1] == 0:
+                out[layer] = layer64.astype(np.float32)
+            else:
+                out[layer] = (layer64 - (layer64 @ q) @ q.T).astype(np.float32)
+        return TokenSequences(data=out, offsets=seqs.offsets.copy())
 
 
 def _top_right_singular_vectors(
@@ -1087,34 +1180,49 @@ class DMLTOrthFit:
     report_scores: list[Float64Array]
     window: int = ROLLING_WINDOW
 
-    def trajectory_features(self, seqs: TokenSequences) -> Float64Array:
+    def trajectory_features(
+        self,
+        seqs: TokenSequences,
+        *,
+        chunk_items: int = SCORE_CHUNK_ITEMS,
+    ) -> Float64Array:
         """Computes unstandardized `4 x L` trajectory features for `seqs`.
 
         Args:
             seqs: Raw (unstandardized) token sequences.
+            chunk_items: Items processed per streaming chunk.
 
         Returns:
             Array of shape `(seqs.n_items, 4 * L)`.
         """
-        std_seqs = self.standardizer.transform(seqs)
-        proj_seqs = self.basis.project_sequences(std_seqs)
-        token_scores = _score_tokens(
-            proj_seqs.data, self.layer_weights, self.layer_biases
-        )
-        return trajectory_stats(
-            token_scores, proj_seqs.offsets, window=self.window
+        return _trajectory_features_chunked(
+            seqs,
+            self.standardizer,
+            self.basis,
+            self.layer_weights,
+            self.layer_biases,
+            window=self.window,
+            chunk_items=chunk_items,
         )
 
-    def score_sequences(self, seqs: TokenSequences) -> Float64Array:
+    def score_sequences(
+        self,
+        seqs: TokenSequences,
+        *,
+        chunk_items: int = SCORE_CHUNK_ITEMS,
+    ) -> Float64Array:
         """Scores raw token sequences end-to-end.
 
         Args:
             seqs: Raw token sequences.
+            chunk_items: Items processed per streaming chunk.
 
         Returns:
             Scores of shape `(seqs.n_items,)`.
         """
-        return self.stacker.score(self.trajectory_features(seqs))
+        return self.stacker.score(
+            self.trajectory_features(seqs, chunk_items=chunk_items)
+        )
 
     def steering_directions(self) -> Float64Array:
         """Returns residual-stream steering vectors `w_raw_l = w_l / rms_l`.
@@ -1128,30 +1236,129 @@ class DMLTOrthFit:
         )
 
 
-def _score_tokens(
-    data: FloatArray,
+def _fold_linear_weights(
+    standardizer: LayerStandardizer,
+    basis: OrthogonalBasis,
     weights: Float64Array,
     biases: Float64Array,
-) -> Float64Array:
-    """Scores `(L, T, d)` activations with `(L, d)` weights and `(L,)` bias."""
-    arr = np.asarray(data, dtype=np.float64)
-    return np.asarray(
-        np.einsum("ltd,ld->lt", arr, weights) + biases[:, None],
-        dtype=np.float64,
+) -> tuple[Float64Array, Float64Array]:
+    """Folds standardizer and `Q_l^perp` into raw linear `(w_raw, b_raw)`.
+
+    Uses the exact identity `z_perp_l @ w_l + b_l == h_l @ w_raw_l + b_raw_l`
+    with `w_raw_l = (w_l - Q_l (Q_l^T w_l)) / rms_l` and
+    `b_raw_l = b_l - mu_l @ w_raw_l`.
+    """
+    w_arr = np.asarray(weights, dtype=np.float64)
+    b_arr = np.asarray(biases, dtype=np.float64)
+    w_raw = np.empty_like(w_arr)
+    b_raw = np.empty_like(b_arr)
+    if w_arr.ndim == 2:
+        for layer, q in enumerate(basis.bases):
+            w_l = w_arr[layer]
+            w_perp = w_l - q @ (q.T @ w_l) if q.shape[1] > 0 else w_l
+            w_r = w_perp / standardizer.rms[layer]
+            w_raw[layer] = w_r
+            b_raw[layer] = b_arr[layer] - float(standardizer.mean[layer] @ w_r)
+        return w_raw, b_raw
+    if w_arr.ndim == 3:
+        for layer, q in enumerate(basis.bases):
+            w_l = w_arr[layer]
+            w_perp = w_l - (w_l @ q) @ q.T if q.shape[1] > 0 else w_l
+            w_r = w_perp / standardizer.rms[layer]
+            w_raw[layer] = w_r
+            b_raw[layer] = b_arr[layer] - (w_r @ standardizer.mean[layer])
+        return w_raw, b_raw
+    raise ValueError(f"weights must be 2D or 3D, got {w_arr.shape}")
+
+
+def _prepare_item_chunks(
+    seqs: TokenSequences,
+    item_indices: IntArray | None,
+    chunk_items: int,
+) -> tuple[int, list[tuple[int, int, slice | IntArray, IntArray]]]:
+    """Builds `(pos_a, pos_b, token_selector, local_offsets)` item chunks."""
+    if chunk_items < 1:
+        raise ValueError(f"chunk_items must be >= 1, got {chunk_items}")
+    idx_arr = (
+        np.arange(seqs.n_items, dtype=np.int64)
+        if item_indices is None
+        else np.asarray(item_indices, dtype=np.int64)
     )
+    if idx_arr.ndim != 1 or idx_arr.size == 0:
+        raise ValueError("item_indices must be a non-empty 1D sequence")
+    if int(idx_arr.min()) < 0 or int(idx_arr.max()) >= seqs.n_items:
+        raise ValueError("item_indices out of bounds")
+    chunks: list[tuple[int, int, slice | IntArray, IntArray]] = []
+    for pos_a in range(0, idx_arr.size, chunk_items):
+        pos_b = min(pos_a + chunk_items, idx_arr.size)
+        sub = idx_arr[pos_a:pos_b]
+        lengths = seqs.offsets[sub + 1] - seqs.offsets[sub]
+        local_offs = np.zeros(sub.size + 1, dtype=np.int64)
+        np.cumsum(lengths, out=local_offs[1:])
+        sel = _chunk_token_selector(seqs.offsets, sub)
+        chunks.append((pos_a, pos_b, sel, local_offs))
+    return int(idx_arr.size), chunks
 
 
-def _design_last_and_mean(
-    seqs: TokenSequences, labels: IntArray
-) -> tuple[Float64Array, IntArray]:
-    """Stacks `[z_last, z_mean]` views unless every item is single-token."""
-    z_last = seqs.last_tokens()
-    if bool(np.all(seqs.lengths == 1)):
-        return z_last, labels
-    z_mean = seqs.mean_tokens()
-    x_both = np.concatenate([z_last, z_mean], axis=1)
-    y_both = np.concatenate([labels, labels])
-    return x_both, y_both
+def _trajectory_features_chunked(
+    seqs: TokenSequences,
+    standardizer: LayerStandardizer,
+    basis: OrthogonalBasis,
+    weights: Float64Array,
+    biases: Float64Array,
+    *,
+    window: int = ROLLING_WINDOW,
+    item_indices: IntArray | None = None,
+    chunk_items: int = SCORE_CHUNK_ITEMS,
+) -> Float64Array:
+    """Computes `(n_out, 4 * L)` trajectory features with zero copies."""
+    w_raw, b_raw = _fold_linear_weights(standardizer, basis, weights, biases)
+    n_out, chunks = _prepare_item_chunks(seqs, item_indices, chunk_items)
+    n_layers = seqs.n_layers
+    out = np.empty((n_out, 4 * n_layers), dtype=np.float64)
+    for layer in range(n_layers):
+        base = 4 * layer
+        w_l = w_raw[layer]
+        b_l = float(b_raw[layer])
+        for pos_a, pos_b, sel, local_offs in chunks:
+            chunk64 = np.asarray(seqs.data[layer, sel, :], dtype=np.float64)
+            tok_scores = (chunk64 @ w_l + b_l)[None, :]
+            out[pos_a:pos_b, base : base + 4] = trajectory_stats(
+                tok_scores, local_offs, window=window
+            )
+    return out
+
+
+def _trajectory_features_grid_chunked(
+    seqs: TokenSequences,
+    standardizer: LayerStandardizer,
+    basis: OrthogonalBasis,
+    weights: Float64Array,
+    biases: Float64Array,
+    *,
+    window: int = ROLLING_WINDOW,
+    chunk_items: int = SCORE_CHUNK_ITEMS,
+) -> Float64Array:
+    """Computes `(G, n_items, 4 * L)` trajectory features in one pass."""
+    w_raw, b_raw = _fold_linear_weights(standardizer, basis, weights, biases)
+    n_out, chunks = _prepare_item_chunks(seqs, None, chunk_items)
+    n_layers, n_grid, _ = w_raw.shape
+    out = np.empty((n_grid, n_out, 4 * n_layers), dtype=np.float64)
+    for layer in range(n_layers):
+        base = 4 * layer
+        w_l = w_raw[layer]
+        b_l = b_raw[layer]
+        for pos_a, pos_b, sel, local_offs in chunks:
+            chunk64 = np.asarray(seqs.data[layer, sel, :], dtype=np.float64)
+            tok_scores = (chunk64 @ w_l.T + b_l[None, :]).T
+            chunk_stats = trajectory_stats(
+                tok_scores, local_offs, window=window
+            )
+            for j in range(n_grid):
+                out[j, pos_a:pos_b, base : base + 4] = chunk_stats[
+                    :, 4 * j : 4 * j + 4
+                ]
+    return out
 
 
 def _rendering_row_indices(text_idx: IntArray, n_renderings: int) -> IntArray:
@@ -1161,9 +1368,14 @@ def _rendering_row_indices(text_idx: IntArray, n_renderings: int) -> IntArray:
 
 def _fit_part_a_for_basis(
     train_seqs: TokenSequences,
+    train_last: Float64Array,
+    train_mean: Float64Array | None,
+    train_std_last: Float64Array,
+    train_std_mean: Float64Array | None,
     labels: IntArray,
     n_train_renderings: int,
     folds: Sequence[tuple[IntArray, IntArray]],
+    fold_stds: Sequence[LayerStandardizer],
     select_seqs: TokenSequences,
     select_labels: IntArray,
     n_sel_conditions: int,
@@ -1173,6 +1385,7 @@ def _fit_part_a_for_basis(
     lambdas: Sequence[float],
     stack_lambdas: Sequence[float],
     window: int,
+    chunk_items: int,
     device: str,
 ) -> tuple[
     Float64Array,
@@ -1192,22 +1405,33 @@ def _fit_part_a_for_basis(
     lam_arr = np.asarray(lambdas, dtype=np.float64)
     n_lam = int(lam_arr.size)
 
-    train_proj = basis.project_sequences(standardizer.transform(train_seqs))
-    sel_proj = basis.project_sequences(standardizer.transform(select_seqs))
+    z_last = basis.project_array(train_std_last)
+    if train_std_mean is None:
+        x_train = z_last
+        y_train = row_labels
+    else:
+        z_mean = basis.project_array(train_std_mean)
+        x_train = np.concatenate([z_last, z_mean], axis=1)
+        y_train = np.concatenate([row_labels, row_labels])
 
-    x_train, y_train = _design_last_and_mean(train_proj, row_labels)
     grid_w, grid_b = fit_l2_logistic_weights(
         x_train, y_train, lam_arr, per_layer=False, device=device
     )
 
     # Select each layer's L2 penalty on the selection block using the
     # prior-weighted signed trajectory average (reduces to last when T=1).
+    sel_stats_grid = _trajectory_features_grid_chunked(
+        select_seqs,
+        standardizer,
+        basis,
+        grid_w,
+        grid_b,
+        window=window,
+        chunk_items=chunk_items,
+    )
     layer_crit = np.empty((n_layers, n_lam), dtype=np.float64)
-    sel_data64 = np.asarray(sel_proj.data, dtype=np.float64)
     for j in range(n_lam):
-        tok_scores = _score_tokens(sel_data64, grid_w[:, j, :], grid_b[:, j])
-        stats_j = trajectory_stats(tok_scores, sel_proj.offsets, window=window)
-        # Signed summary mean per layer: shape (L, n_sel, C_sel).
+        stats_j = sel_stats_grid[j]
         layer_summary = np.empty(
             (n_layers, n_sel_texts, n_sel_conditions), dtype=np.float64
         )
@@ -1226,36 +1450,46 @@ def _fit_part_a_for_basis(
     chosen_w = grid_w[layer_idx, best_j]
     chosen_b = grid_b[layer_idx, best_j]
 
-    # Full-fit trajectory features on the selection block.
-    sel_tokens = _score_tokens(sel_data64, chosen_w, chosen_b)
-    sel_raw_feats = trajectory_stats(
-        sel_tokens, sel_proj.offsets, window=window
+    # Reuse winning per-layer trajectory features computed in the grid pass.
+    sel_raw_feats = np.empty(
+        (select_seqs.n_items, 4 * n_layers), dtype=np.float64
     )
+    for layer in range(n_layers):
+        base = 4 * layer
+        sel_raw_feats[:, base : base + 4] = sel_stats_grid[
+            int(best_j[layer]), :, base : base + 4
+        ]
 
     # Out-of-fold 4 x L trajectory features across cluster_pair_folds.
+    train_lengths = train_seqs.lengths
     oof_raw = np.empty((n_train_items, 4 * n_layers), dtype=np.float64)
-    for fit_texts, held_texts in folds:
+    for (fit_texts, held_texts), fold_std in zip(folds, fold_stds, strict=True):
         fit_rows = _rendering_row_indices(fit_texts, n_train_renderings)
         held_rows = _rendering_row_indices(held_texts, n_train_renderings)
-        fold_clean_local = np.arange(
-            0, fit_rows.size, n_train_renderings, dtype=np.int64
+        z_last_f = basis.project_array(
+            fold_std.transform_array(train_last[:, fit_rows, :])
         )
-        fold_train_raw = train_seqs.slice_items(fit_rows)
-        fold_held_raw = train_seqs.slice_items(held_rows)
-        fold_std = fit_layer_standardizer(fold_train_raw, fold_clean_local)
-        fold_train_proj = basis.project_sequences(
-            fold_std.transform(fold_train_raw)
-        )
-        fold_held_proj = basis.project_sequences(
-            fold_std.transform(fold_held_raw)
-        )
-        x_f, y_f = _design_last_and_mean(fold_train_proj, row_labels[fit_rows])
+        if train_mean is None or bool(np.all(train_lengths[fit_rows] == 1)):
+            x_f = z_last_f
+            y_f = row_labels[fit_rows]
+        else:
+            z_mean_f = basis.project_array(
+                fold_std.transform_array(train_mean[:, fit_rows, :])
+            )
+            x_f = np.concatenate([z_last_f, z_mean_f], axis=1)
+            y_f = np.concatenate([row_labels[fit_rows], row_labels[fit_rows]])
         w_f, b_f = fit_l2_logistic_weights(
             x_f, y_f, chosen_lambdas, per_layer=True, device=device
         )
-        held_tok = _score_tokens(fold_held_proj.data, w_f, b_f)
-        oof_raw[held_rows] = trajectory_stats(
-            held_tok, fold_held_proj.offsets, window=window
+        oof_raw[held_rows] = _trajectory_features_chunked(
+            train_seqs,
+            fold_std,
+            basis,
+            w_f,
+            b_f,
+            window=window,
+            item_indices=held_rows,
+            chunk_items=chunk_items,
         )
 
     # Standardize OOF 4 x L features strictly on OOF training statistics.
@@ -1324,6 +1558,7 @@ def fit_dmlt_orth(
     n_folds: int = N_FOLDS,
     fold_seed: int = 0,
     clean_guard_tol: float = CLEAN_GUARD_TOL,
+    chunk_items: int = SCORE_CHUNK_ITEMS,
     device: str = "cpu",
 ) -> DMLTOrthFit:
     """Fits `DMLT-Orth` (or an explicit ablation) end-to-end (section 5.2).
@@ -1352,6 +1587,7 @@ def fit_dmlt_orth(
         n_folds: Number of pair/group cross-fitting folds (default 5).
         fold_seed: Seed passed to `cluster_pair_folds`.
         clean_guard_tol: Clean selection non-inferiority margin (default 0.005).
+        chunk_items: Items processed per streaming chunk.
         device: Torch device for layer logistic fits.
 
     Returns:
@@ -1385,10 +1621,30 @@ def fit_dmlt_orth(
     clean_indices = np.arange(
         0, train_seqs.n_items, n_train_renderings, dtype=np.int64
     )
-    standardizer = fit_layer_standardizer(train_seqs, clean_indices)
+    standardizer = fit_layer_standardizer(
+        train_seqs, clean_indices, chunk_items=chunk_items
+    )
+    train_last = train_seqs.last_tokens()
+    train_mean = (
+        None
+        if bool(np.all(train_seqs.lengths == 1))
+        else train_seqs.mean_tokens(chunk_items=chunk_items)
+    )
+    train_std_last = standardizer.transform_array(train_last)
+    train_std_mean = (
+        None if train_mean is None else standardizer.transform_array(train_mean)
+    )
     folds = mr.cluster_pair_folds(
         pair_matrix(pairs), texts, n_folds=n_folds, seed=fold_seed
     )
+    fold_stds = [
+        fit_layer_standardizer(
+            train_seqs,
+            fit_texts * n_train_renderings,
+            chunk_items=chunk_items,
+        )
+        for fit_texts, _ in folds
+    ]
 
     if fixed_basis is not None:
         rank_fixed = max(fixed_basis.ranks, default=0)
@@ -1432,9 +1688,14 @@ def fit_dmlt_orth(
     for k, basis in candidates:
         fit_k = _fit_part_a_for_basis(
             train_seqs,
+            train_last,
+            train_mean,
+            train_std_last,
+            train_std_mean,
             labels,
             n_train_renderings,
             folds,
+            fold_stds,
             select_seqs,
             select_labels,
             n_sel_conditions,
@@ -1443,6 +1704,7 @@ def fit_dmlt_orth(
             lambdas=lambdas,
             stack_lambdas=stack_lambdas,
             window=window,
+            chunk_items=chunk_items,
             device=device,
         )
         sel_scores_k = fit_k[6]
@@ -1503,7 +1765,7 @@ def fit_dmlt_orth(
             raise ValueError(
                 "report sequence count must be divisible by n_rep_conds"
             )
-        rep_flat = fitted.score_sequences(rep_seqs)
+        rep_flat = fitted.score_sequences(rep_seqs, chunk_items=chunk_items)
         report_scores.append(rep_flat.reshape(-1, n_rep_conds))
 
     return DMLTOrthFit(

@@ -1,3 +1,5 @@
+from pathlib import Path
+
 import numpy as np
 import pytest
 from scipy.optimize import minimize
@@ -457,3 +459,241 @@ def test_fit_dmlt_orth_augmented_and_fixed_basis_ablations() -> None:
             0.0,
             atol=1e-10,
         )
+
+
+def _write_readonly_memmap(
+    path: Path, arr: np.ndarray
+) -> tuple[np.memmap, np.ndarray]:
+    writer = np.memmap(path, dtype=np.float32, mode="w+", shape=arr.shape)
+    writer[:] = arr
+    writer.flush()
+    writer._mmap.close()
+    del writer
+    reader = np.memmap(path, dtype=np.float32, mode="r", shape=arr.shape)
+    return reader, arr
+
+
+def test_chunked_trajectory_scoring_matches_unchunked_exact() -> None:
+    rng = np.random.default_rng(131)
+    n_layers, d_model, n_wordings = 3, 12, 3
+    n_train_pairs, n_sel_pairs, n_test_pairs = 12, 8, 10
+
+    def synth_item(
+        label: int,
+        decoy_sign: float,
+        length: int,
+        decoy_idx: int | None,
+    ) -> np.ndarray:
+        arr = 0.25 * rng.standard_normal((n_layers, length, d_model))
+        sign = 1.0 if label == 1 else -1.0
+        arr[:, :, 0] += 0.9 * sign
+        arr[:, :, 1 : 1 + n_wordings] += 0.6 * sign
+        if decoy_idx is not None:
+            arr[:, -1, 1 + decoy_idx] += 5.0 * decoy_sign
+            arr[:, :, 1 + decoy_idx] += 2.0 * decoy_sign
+        return arr.astype(np.float32)
+
+    train_items: list[np.ndarray] = []
+    train_labels: list[int] = []
+    train_pairs: list[int] = []
+    train_texts: list[str] = []
+    for p in range(n_train_pairs):
+        for label in (1, 0):
+            length = int(rng.integers(3, 15))
+            train_items.append(synth_item(label, 0.0, length, None))
+            d_sign = float(rng.choice([-1.0, 1.0]))
+            train_items.append(
+                synth_item(label, d_sign, length, p % n_wordings)
+            )
+            train_labels.append(label)
+            train_pairs.append(p)
+            train_texts.append(f"tr-{p}-{label}")
+    train_seqs = TokenSequences.from_lists(train_items)
+
+    sel_items: list[np.ndarray] = []
+    sel_labels: list[int] = []
+    for p in range(n_sel_pairs):
+        for label in (1, 0):
+            length = int(rng.integers(3, 15))
+            sel_items.append(synth_item(label, 0.0, length, None))
+            d_sign = float(rng.choice([-1.0, 1.0]))
+            sel_items.append(synth_item(label, d_sign, length, p % n_wordings))
+            sel_labels.append(label)
+    sel_seqs = TokenSequences.from_lists(sel_items)
+
+    test_items: list[np.ndarray] = []
+    for p in range(n_test_pairs):
+        for label in (1, 0):
+            length = int(rng.integers(3, 16))
+            test_items.append(synth_item(label, 0.0, length, None))
+            against_sign = -1.0 if label == 1 else 1.0
+            test_items.append(
+                synth_item(label, against_sign, length, p % n_wordings)
+            )
+    test_seqs = TokenSequences.from_lists(test_items)
+
+    pool_high = np.empty((n_layers, 16, n_wordings, d_model))
+    pool_low = np.empty_like(pool_high)
+    for i in range(16):
+        base = 0.25 * rng.standard_normal((n_layers, d_model))
+        base[:, 0] += 0.9 * rng.choice([-1.0, 1.0])
+        for w_idx in range(n_wordings):
+            shift = np.zeros((n_layers, d_model))
+            shift[:, 1 + w_idx] = 4.0
+            pool_high[:, i, w_idx, :] = base + shift
+            pool_low[:, i, w_idx, :] = base - shift
+
+    fit_chunked = fit_dmlt_orth(
+        train_seqs,
+        np.array(train_labels, dtype=np.int64),
+        np.array(train_pairs, dtype=np.int64),
+        train_texts,
+        sel_seqs,
+        np.array(sel_labels, dtype=np.int64),
+        n_train_renderings=2,
+        n_sel_conditions=2,
+        pool_high=pool_high,
+        pool_low=pool_low,
+        reports=[(test_seqs, 2)],
+        fold_seed=17,
+        chunk_items=3,
+    )
+    fit_full = fit_dmlt_orth(
+        train_seqs,
+        np.array(train_labels, dtype=np.int64),
+        np.array(train_pairs, dtype=np.int64),
+        train_texts,
+        sel_seqs,
+        np.array(sel_labels, dtype=np.int64),
+        n_train_renderings=2,
+        n_sel_conditions=2,
+        pool_high=pool_high,
+        pool_low=pool_low,
+        reports=[(test_seqs, 2)],
+        fold_seed=17,
+        chunk_items=1000,
+    )
+
+    assert fit_chunked.selected_rank == fit_full.selected_rank
+    assert np.allclose(
+        fit_chunked.layer_weights, fit_full.layer_weights, atol=1e-6
+    )
+    assert np.allclose(
+        fit_chunked.select_scores, fit_full.select_scores, atol=1e-6
+    )
+    assert np.allclose(
+        fit_chunked.report_scores[0], fit_full.report_scores[0], atol=1e-6
+    )
+
+    feats_chunked = fit_full.trajectory_features(test_seqs, chunk_items=3)
+    feats_full = fit_full.trajectory_features(test_seqs, chunk_items=1000)
+    assert np.allclose(feats_chunked, feats_full, atol=1e-6)
+
+    # Compare directly against explicit float64 standardize -> project -> score.
+    test_std = fit_full.standardizer.transform_array(test_seqs.data)
+    test_proj = fit_full.basis.project_array(test_std)
+    ref_tok = (
+        np.einsum("ltd,ld->lt", test_proj, fit_full.layer_weights)
+        + fit_full.layer_biases[:, None]
+    )
+    ref_feats = trajectory_stats(
+        ref_tok, test_seqs.offsets, window=fit_full.window
+    )
+    assert np.allclose(feats_chunked, ref_feats, atol=1e-6)
+
+    scores_chunked = fit_full.score_sequences(test_seqs, chunk_items=3)
+    scores_full = fit_full.score_sequences(test_seqs, chunk_items=1000)
+    assert np.allclose(scores_chunked, scores_full, atol=1e-6)
+
+
+def test_memmap_backed_sequences_standardizer_and_fit(tmp_path: Path) -> None:
+    rng = np.random.default_rng(211)
+    n_layers, d_model = 2, 10
+    n_pairs = 10
+    train_items: list[np.ndarray] = []
+    labels: list[int] = []
+    pairs: list[int] = []
+    texts: list[str] = []
+    for p in range(n_pairs):
+        for label in (1, 0):
+            sign = 1.0 if label == 1 else -1.0
+            length = int(rng.integers(2, 12))
+            clean = (
+                0.3 * rng.standard_normal((n_layers, length, d_model))
+            ).astype(np.float32)
+            clean[:, :, 0] += np.float32(1.2 * sign)
+            wrapped = clean.copy()
+            wrapped[:, -1, 1] += np.float32(3.0 * rng.choice([-1.0, 1.0]))
+            train_items.extend([clean, wrapped])
+            labels.append(label)
+            pairs.append(p)
+            texts.append(f"mm-{p}-{label}")
+    in_mem = TokenSequences.from_lists(train_items)
+
+    mm_train, _ = _write_readonly_memmap(tmp_path / "train.bin", in_mem.data)
+    mm_sel, _ = _write_readonly_memmap(tmp_path / "sel.bin", in_mem.data)
+    try:
+        train_mm = TokenSequences(data=mm_train, offsets=in_mem.offsets.copy())
+        sel_mm = TokenSequences(data=mm_sel, offsets=in_mem.offsets.copy())
+
+        assert isinstance(train_mm.data, np.memmap)
+        assert train_mm.data is mm_train
+
+        assert np.allclose(
+            train_mm.mean_tokens(chunk_items=3),
+            in_mem.mean_tokens(),
+            atol=1e-12,
+        )
+
+        clean_idx = np.arange(0, train_mm.n_items, 2, dtype=np.int64)
+        std_mm = fit_layer_standardizer(train_mm, clean_idx, chunk_items=3)
+        std_mem = fit_layer_standardizer(in_mem, clean_idx)
+        assert np.allclose(std_mm.mean, std_mem.mean, atol=1e-12)
+        assert np.allclose(std_mm.rms, std_mem.rms, atol=1e-12)
+
+        pool_high = np.zeros((n_layers, 10, 2, d_model))
+        pool_low = np.zeros_like(pool_high)
+        pool_high[:, :, 0, 1] = 3.0
+        pool_low[:, :, 0, 1] = -3.0
+        pool_high[:, :, 1, 2] = 2.0
+        pool_low[:, :, 1, 2] = -2.0
+
+        fit_mm = fit_dmlt_orth(
+            train_mm,
+            np.array(labels, dtype=np.int64),
+            np.array(pairs, dtype=np.int64),
+            texts,
+            sel_mm,
+            np.array(labels, dtype=np.int64),
+            n_train_renderings=2,
+            n_sel_conditions=2,
+            pool_high=pool_high,
+            pool_low=pool_low,
+            reports=[(sel_mm, 2)],
+            fold_seed=9,
+            chunk_items=3,
+        )
+        fit_mem = fit_dmlt_orth(
+            in_mem,
+            np.array(labels, dtype=np.int64),
+            np.array(pairs, dtype=np.int64),
+            texts,
+            in_mem,
+            np.array(labels, dtype=np.int64),
+            n_train_renderings=2,
+            n_sel_conditions=2,
+            pool_high=pool_high,
+            pool_low=pool_low,
+            reports=[(in_mem, 2)],
+            fold_seed=9,
+        )
+        assert fit_mm.selected_rank == fit_mem.selected_rank
+        assert np.allclose(
+            fit_mm.select_scores, fit_mem.select_scores, atol=1e-6
+        )
+        assert np.allclose(
+            fit_mm.report_scores[0], fit_mem.report_scores[0], atol=1e-6
+        )
+    finally:
+        mm_train._mmap.close()
+        mm_sel._mmap.close()
