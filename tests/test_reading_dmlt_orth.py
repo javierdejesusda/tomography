@@ -894,6 +894,12 @@ def test_fit_dmlt_orth_layer_chunk_parity() -> None:
         rtol=1e-12,
     )
     np.testing.assert_allclose(
+        fit_one.stacker.bias,
+        fit_full.stacker.bias,
+        atol=1e-12,
+        rtol=1e-12,
+    )
+    np.testing.assert_allclose(
         fit_one.select_scores, fit_full.select_scores, atol=1e-12, rtol=1e-12
     )
     np.testing.assert_allclose(
@@ -945,6 +951,12 @@ def test_fit_dmlt_orth_layer_chunk_parity() -> None:
     np.testing.assert_allclose(
         fit_b_one.stacker.weights,
         fit_b_full.stacker.weights,
+        atol=1e-12,
+        rtol=1e-12,
+    )
+    np.testing.assert_allclose(
+        fit_b_one.stacker.bias,
+        fit_b_full.stacker.bias,
         atol=1e-12,
         rtol=1e-12,
     )
@@ -1018,3 +1030,39 @@ def test_steering_directions_reprojects_out_basis_drift() -> None:
     for layer, q in enumerate(basis.bases):
         leak = float(np.max(np.abs(q.T @ steering[layer])))
         assert leak < 1e-12
+
+
+def test_fit_shrunk_stack_converges_past_objective_ulp_floor() -> None:
+    rng = np.random.default_rng(1)
+    n_rows, n_layers = 48, 4
+    n_feat = 4 * n_layers
+    labels = np.array([1] * 24 + [0] * 24, dtype=np.int64)
+    base_sig = rng.standard_normal((n_rows, 1))
+    z_base = base_sig + 0.3 * rng.standard_normal((n_rows, n_feat))
+    z_base[labels == 1, :] += 2.0
+    z_base[labels == 0, :] -= 1.2
+    z_base = (z_base - z_base.mean(axis=0)) / z_base.std(axis=0)
+    prior = shrunk_stack_prior(n_layers)
+    lam = 100.0
+    y_signed = 2.0 * labels.astype(np.float64) - 1.0
+
+    w_ref, b_ref = fit_shrunk_stack(z_base, labels, prior=prior, lam=lam)
+
+    def grad_norm(z_mat: np.ndarray, w_val: np.ndarray, b_val: float) -> float:
+        margin = y_signed * (z_mat @ w_val + b_val)
+        resid = -(y_signed / float(n_rows)) * expit(-margin)
+        gw = z_mat.T @ resid + lam * (w_val - prior)
+        gb = float(resid.sum())
+        return float(np.hypot(np.linalg.norm(gw), abs(gb)))
+
+    assert grad_norm(z_base, w_ref, b_ref) < 1e-11
+    for seed in range(32):
+        prng = np.random.default_rng(5000 + seed)
+        jitter = (
+            prng.integers(-4, 5, size=z_base.shape) * np.finfo(np.float64).eps
+        )
+        z_pert = z_base * (1.0 + jitter)
+        w_cur, b_cur = fit_shrunk_stack(z_pert, labels, prior=prior, lam=lam)
+        assert grad_norm(z_pert, w_cur, b_cur) < 1e-11
+        np.testing.assert_allclose(w_cur, w_ref, atol=1e-12, rtol=1e-12)
+        np.testing.assert_allclose(b_cur, b_ref, atol=1e-12, rtol=1e-12)

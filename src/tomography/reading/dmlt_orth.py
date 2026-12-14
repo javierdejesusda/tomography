@@ -1095,6 +1095,14 @@ def fit_shrunk_stack(
             diff @ diff
         )
 
+    def _grad_norm(w_val: Float64Array, b_val: float) -> float:
+        margin_val = y_signed * (z @ w_val + b_val)
+        r_val = -(y_signed * inv_n) * expit(-margin_val)
+        gw_val = z.T @ r_val + lam * (w_val - p)
+        gb_val = float(r_val.sum())
+        return float(np.hypot(np.linalg.norm(gw_val), abs(gb_val)))
+
+    eps_tol = 16.0 * float(np.finfo(np.float64).eps)
     cur_loss = _objective(w, bias)
     converged = False
     for _ in range(40):
@@ -1104,7 +1112,8 @@ def fit_shrunk_stack(
         r = -(y_signed * inv_n) * p_neg
         gw = z.T @ r + lam * (w - p)
         gb = float(r.sum())
-        if float(np.hypot(np.linalg.norm(gw), abs(gb))) < 1e-11:
+        cur_gnorm = float(np.hypot(np.linalg.norm(gw), abs(gb)))
+        if cur_gnorm < 1e-11:
             converged = True
             break
         w_h = inv_n * p_neg * p_pos
@@ -1131,11 +1140,17 @@ def fit_shrunk_stack(
             break
         alpha = 1.0
         accepted = False
+        loss_slack = eps_tol * max(1.0, abs(cur_loss))
         while alpha > 1e-10:
             cand_w = w + alpha * dw
             cand_b = bias + alpha * db
             cand_loss = _objective(cand_w, cand_b)
-            if cand_loss <= cur_loss + 1e-4 * alpha * slope:
+            # Accept Armijo decrease, or geometric gradient-norm decay when
+            # the true objective drop is below float64 ULP precision.
+            if cand_loss <= cur_loss + 1e-4 * alpha * slope or (
+                cand_loss <= cur_loss + loss_slack
+                and _grad_norm(cand_w, cand_b) < 0.9 * cur_gnorm
+            ):
                 w = cand_w
                 bias = cand_b
                 cur_loss = cand_loss
@@ -1169,7 +1184,7 @@ def fit_shrunk_stack(
             np.append(w, bias),
             jac=True,
             method="L-BFGS-B",
-            options={"gtol": 1e-11, "ftol": 1e-15, "maxiter": 1000},
+            options={"gtol": 1e-11, "ftol": 0.0, "maxiter": 1000},
         )
         w = np.asarray(res.x[:n_feat], dtype=np.float64)
         bias = float(res.x[n_feat])
