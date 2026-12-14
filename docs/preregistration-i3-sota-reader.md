@@ -606,6 +606,64 @@ commit and seed.
 
 Deviations: none at the time of writing.
 
+### 2026-12-14 - Pre-GPU implementation, verification, and review log
+
+- **Results seen at time of entry:** zero GPU or empirical reader results. Only
+  CPU unit/integration tests and zero-GPU `prepare` dry-runs have been run.
+- **Implementation and hardening commits on `feat/i3-sota-reader` (base
+  `main` @ `c17992ac`, preregistration locked @ `7b95e883`):**
+  - Core implementation: `abd139a9` (`SmolLM2-1.7B` registry entries and
+    `Truth_is_Universal` loader), `89e85f36` (`DMLT-Orth` reader and paired-level
+    orthogonalization), `4e77387c` (December 2026 SOTA comparator suite and
+    calibration metrics), `c3672ce4` (stratified bootstrap, hypothesis rules, and
+    steering diagnostics), `9a06930f` (`i3_sota_reader` experiment runner).
+  - Memory, disk, and GPU batching hardening (exact float32 activations
+    preserved throughout; no downcasting): `081bd01b` (streamed standardization
+    and chunked trajectory scoring in `dmlt_orth`), `a68a10c7` (lazy comparator
+    scoring, last-token standardization, chunked GPU gradient accumulation),
+    `6e3af868` (streamed test scoring, disk memmaps, pool boundary extraction,
+    LayerMix steering window), `cc636442` (layer-chunked `dmlt_orth` logistic
+    fits and re-projected steering directions), `7cd61522` (in-place comparator
+    standardization/projection, layer-chunked `logistic_stack` folds, layer-wise
+    `fit_diff_mean`), `2c21791c` (clean/augmented phase split and id-keyed memmap
+    tracking).
+- **Pre-merge verification:**
+  - Zero-GPU CPU `prepare` dry-runs (at `9a06930f`) across all 4 Stage A/C
+    tokenizer-template combinations (`qwen3-0.6b-base`, `qwen3-0.6b`,
+    `smollm2-1.7b`, `smollm2-1.7b-instruct`): `0` `EXPECTED_COUNTS` mismatches,
+    `0` deviation records, and `0/76,448` tokenization binding failures (`19,112`
+    checks per checkpoint).
+  - Independent code review at `2c21791c`: approved for merge with zero blocking
+    findings.
+  - Full repository verification at `2c21791c`: `ruff check .`, `ruff format
+    --check .` (424 files), `mypy src` (199 files), `codespell`, and full CPU
+    `pytest` (`9,914 passed, 2 skipped`, `0` failures).
+- **Implementation clarifications recorded before any GPU run:**
+  1. **Regime I `Q_paired` boundary token (section 5.2 step 1):** Under equal
+     inputs per regime, Regime I builds `Q_paired` from the last stimulus-span
+     token (`stim_last`) rather than the final prompt token (`full_last`).
+     Because tokenization binding guarantees identical stimulus-span activations
+     under `post` decoys, `post` paired contrasts are identically zero in Regime
+     I and Regime I `Q_paired` is spanned by `pre` and `head` decoy placements.
+     Regime II builds `Q_paired` from the final prompt token (`full_last`) across
+     all placements.
+  2. **CUDA logistic solver precision (section 5.2):** In `dmlt_orth.py`, L2
+     logistic fits run in float64 on CPU; on CUDA (`fit_device="auto"`), matrix
+     products execute in exact float32 with TF32 explicitly disabled
+     (`allow_tf32 = False`) while solver state, objective, and parameter updates
+     stay float64 (no downcasting below float32; CPU vs CUDA solutions agree to
+     `~1e-6`).
+  3. **Outcome table mapping (section 1.3):** In `sota_reader_stats.study_outcome`,
+     when `precondition` passes, "H3 passes, H1/H2 fail" is evaluated as
+     `h3 and not (h1 and h2)` (`regime1_only`), and when `precondition` passes
+     while neither `h1 and h2` nor `h3` passes, the function returns
+     `no_superiority` and reports all contrasts case by case.
+- **Pre-Stage-A engineering items deferred past initial merge (do not affect the
+  Regime II clean `truth_universal` `N = 64` pilot):** free-disk preflight check
+  before `np.memmap` allocation, explicit regime-order check and `fit_device`
+  metadata logging, Stage A/B scratch-disk layout calibration from real pilot
+  `df -h` and token counts, and 3-lambda batching in `fit_ema_max`.
+
 ## 10. Compute plan and GPU approval gate
 
 - All GPU runs execute on Colab using the Google AI Ultra account compute
