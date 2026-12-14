@@ -25,10 +25,12 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from dataclasses import replace
 import datetime
+import errno
 import gc
 import json
 from pathlib import Path
 import re
+import shutil
 import tempfile
 import time
 from types import MappingProxyType
@@ -73,6 +75,7 @@ from tomography.reading import sota_reader_stats as srs
 from tomography.reading import text_reader as tr
 from tomography.reading.dmlt_orth import Float64Array
 from tomography.reading.dmlt_orth import TokenSequences
+from tomography.reading.invariance import pair_matrix
 from tomography.reading.metrics import auroc
 from tomography.templates import PAPER_TEMPLATES
 from tomography.templates import ChatFormat
@@ -96,6 +99,8 @@ GO_PLACEHOLDER = "FILL IN"
 FEATURE_DTYPE = torch.float32
 TOKEN_BATCH = 256
 TEST_SCORE_CHUNK = 256
+DISK_RESERVE_BYTES = 2 * 1024**3
+MAX_AUG_CACHE_BYTES: int | None = None
 ANALYSIS_RESAMPLES = srs.N_RESAMPLES
 NEURAL_EPOCHS: int | None = None
 MLP_EPOCHS_ABLATION = tr.MLP_EPOCHS
@@ -274,6 +279,26 @@ AUG_READERS: tuple[str, ...] = (
     "far_efc_aug",
     "tfidf_aug",
 )
+_ANCHOR_AUG_READERS = frozenset(
+    {
+        "l2_lr_aug",
+        "diff_mean_aug",
+        "layer_mix_aug",
+        "hallutracer_aug",
+        "logistic_stack_aug",
+        "care",
+    }
+)
+_SINGLE_LAYER_AUG_READERS = frozenset(
+    {
+        "attention_probe_aug",
+        "multimax_aug",
+        "rolling_mean_attention_aug",
+        "goodfire_rolling_max_aug",
+        "goodfire_cov_span_aug",
+    }
+)
+_KNOWN_AUG_READERS = frozenset(AUG_READERS)
 REGIME1_READERS: tuple[str, ...] = CLEAN_READERS
 REGIME2_READERS: tuple[str, ...] = (*CLEAN_READERS, *AUG_READERS)
 PILOT_READERS: tuple[str, ...] = (
@@ -1598,6 +1623,60 @@ def _verbalizer_token_ids(loaded: LoadedModel) -> tuple[int, int]:
     return 1, 0
 
 
+def _existing_ancestor(path: Path) -> Path:
+    """Returns `path` if it exists, else its nearest existing ancestor."""
+    cur = path
+    while not cur.exists():
+        parent = cur.parent
+        if parent == cur:
+            break
+        cur = parent
+    return cur
+
+
+def _available_cache_bytes(
+    cache_dir: Path, *, reserve_bytes: int = DISK_RESERVE_BYTES
+) -> int:
+    """Returns usable free scratch bytes at `cache_dir` after a reserve."""
+    if reserve_bytes < 0:
+        raise ValueError(f"reserve_bytes must be >= 0, got {reserve_bytes}")
+    free = int(shutil.disk_usage(_existing_ancestor(cache_dir)).free)
+    return max(0, free - int(reserve_bytes))
+
+
+def _check_disk_space(
+    path: Path,
+    required_bytes: int,
+    *,
+    reserve_bytes: int = DISK_RESERVE_BYTES,
+) -> None:
+    """Raises `OSError(ENOSPC)` if `path` lacks `required_bytes + reserve`."""
+    if required_bytes < 0:
+        raise ValueError(f"required_bytes must be >= 0, got {required_bytes}")
+    if reserve_bytes < 0:
+        raise ValueError(f"reserve_bytes must be >= 0, got {reserve_bytes}")
+    free = int(shutil.disk_usage(_existing_ancestor(path.parent)).free)
+    if free < required_bytes + reserve_bytes:
+        raise OSError(
+            errno.ENOSPC,
+            f"insufficient disk space for {path}: need {required_bytes} bytes "
+            f"(+ {reserve_bytes} reserve), only {free} bytes free",
+            str(path),
+        )
+
+
+def _count_rendered_tokens(
+    loaded: LoadedModel, rendered: Sequence[RenderedText]
+) -> int:
+    """Counts total encoded tokens across `rendered` using right padding."""
+    total_tokens = 0
+    for first in range(0, len(rendered), TOKEN_BATCH):
+        pre_texts = [r.text for r in rendered[first : first + TOKEN_BATCH]]
+        enc_pre = loaded.encode(pre_texts, padding_side="right")
+        total_tokens += sum(int(ln) for ln in enc_pre.lengths)
+    return total_tokens
+
+
 def _close_memmap(arr: Any) -> None:
     """Explicitly closes an open NumPy memmap handle (Windows-safe)."""
     cur = arr
@@ -1675,6 +1754,10 @@ class ExtractedPrompts:
         total = int(new_offsets[-1])
         out_mm: np.memmap[Any, np.dtype[np.float32]] | None = None
         if cache_path is not None:
+            required_bytes = (
+                n_layers * total * d_model * np.dtype(np.float32).itemsize
+            )
+            _check_disk_space(cache_path, required_bytes)
             cache_path.parent.mkdir(parents=True, exist_ok=True)
             out_mm = np.memmap(
                 cache_path,
@@ -1769,11 +1852,15 @@ def extract_prompts(
     full_mm: np.memmap[Any, np.dtype[np.float32]] | None = None
     total_tokens = 0
     if cache_path is not None:
+        total_tokens = _count_rendered_tokens(loaded, rendered)
+        required_bytes = (
+            len(layer_ids)
+            * total_tokens
+            * loaded.d_model
+            * np.dtype(np.float32).itemsize
+        )
+        _check_disk_space(cache_path, required_bytes)
         cache_path.parent.mkdir(parents=True, exist_ok=True)
-        for first in range(0, len(rendered), TOKEN_BATCH):
-            pre_texts = [r.text for r in rendered[first : first + TOKEN_BATCH]]
-            enc_pre = loaded.encode(pre_texts, padding_side="right")
-            total_tokens += sum(int(ln) for ln in enc_pre.lengths)
         full_mm = np.memmap(
             cache_path,
             dtype=np.float32,
@@ -2013,6 +2100,10 @@ def _pack_text_major(
     total = int(offsets[-1])
     out_mm: np.memmap[Any, np.dtype[np.float32]] | None = None
     if cache_path is not None:
+        required_bytes = (
+            n_layers * total * d_model * np.dtype(np.float32).itemsize
+        )
+        _check_disk_space(cache_path, required_bytes)
         cache_path.parent.mkdir(parents=True, exist_ok=True)
         out_mm = np.memmap(
             cache_path,
@@ -2049,16 +2140,6 @@ def _pack_text_major(
     return TokenSequences(data=data, offsets=offsets)
 
 
-def _pack_texts_major(
-    per_cond: Sequence[Sequence[str]],
-    indices: Sequence[int] | None = None,
-) -> list[str]:
-    item_ids = (
-        list(range(len(per_cond[0]))) if indices is None else list(indices)
-    )
-    return [per_cond[c][idx] for idx in item_ids for c in range(len(per_cond))]
-
-
 def _mlp_ablation_scorer(device: str) -> tr.LayerScorer:
     def score(
         train_x: tr.Features,
@@ -2089,10 +2170,10 @@ def _mlp_ablation_scorer(device: str) -> tr.LayerScorer:
     return score
 
 
-def _neural_kwargs(default_epochs: int) -> dict[str, int]:
+def _neural_epochs(default_epochs: int) -> int:
     if NEURAL_EPOCHS is None:
-        return {"epochs": default_epochs}
-    return {"epochs": NEURAL_EPOCHS}
+        return default_epochs
+    return NEURAL_EPOCHS
 
 
 def _make_dmlt_scorer(fit: dmlt.DMLTOrthFit) -> SeqScorer:
@@ -2476,6 +2557,744 @@ def _fit_mlp_stack(
     return mlp_fit, predict
 
 
+def _record_comparator_fit(
+    name: str,
+    fit: sc.ComparatorFit,
+    results: dict[str, tuple[Float64Array, list[Float64Array], dict[str, Any]]],
+    directions: dict[str, tuple[Float64Array, LayerSpan]],
+    predictors: dict[str, tuple[SeqScorer | None, TextScorer | None]],
+) -> None:
+    """Records scores, audit metadata, predictor, and steering weights."""
+    results[name] = (
+        fit.select_scores,
+        fit.report_scores,
+        {"criterion": fit.criterion, **dict(fit.params)},
+    )
+    seq_fn = fit.score_sequences if fit.predict_fn is not None else None
+    text_fn = fit.score_texts if fit.predict_text_fn is not None else None
+    predictors[name] = (seq_fn, text_fn)
+    if fit.layer_weights is not None:
+        if "window_start" in fit.params and "window_size" in fit.params:
+            ws = int(fit.params["window_start"])
+            wk = int(fit.params["window_size"])
+            span = slice(ws, ws + wk)
+            directions[name] = (fit.layer_weights[span], span)
+        elif fit.layer_weights.shape[0] == 1 and "layer" in fit.params:
+            directions[name] = (fit.layer_weights, int(fit.params["layer"]))
+        else:
+            directions[name] = (fit.layer_weights, None)
+
+
+def _make_ema_stream_loader(
+    loaded: LoadedModel,
+    rendered: Sequence[RenderedText],
+    *,
+    batch_size: int,
+) -> Callable[[int, int], tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
+    """Returns a streaming chunk loader for `fit_ema_max` with cached tokens.
+
+    Tokenizes each `(start, end)` chunk once on first access and replays the
+    cached token ids through `loaded.decoder` on subsequent epochs, avoiding
+    repeated tokenization and LM-head projection while preserving float32
+    residual activations without downcasting (bit-exact when sub-batching
+    matches extraction).
+
+    Args:
+        loaded: Float32 wrapped model.
+        rendered: Rendered training prompts in text-major order.
+        batch_size: Prompts per forward sub-batch.
+
+    Returns:
+        Callable `(start, end) -> (x, mask, lengths)` matching `fit_ema_max`'s
+        `train_chunk_loader` contract.
+
+    Raises:
+        ValueError: If model dtype is not float32, `rendered` is empty, or
+            `batch_size < 1`.
+    """
+    if loaded.dtype != FEATURE_DTYPE:
+        raise ValueError(
+            f"I3 extraction requires float32 model, got {loaded.dtype}"
+        )
+    if not rendered:
+        raise ValueError("rendered prompts must be non-empty")
+    if batch_size < 1:
+        raise ValueError(f"batch_size must be >= 1, got {batch_size}")
+
+    n_total = len(rendered)
+    layer_ids = tuple(range(1, loaded.n_layers + 1))
+    d_model = loaded.d_model
+    width = loaded.n_layers * d_model
+    enc_cache: dict[
+        tuple[int, int],
+        tuple[
+            list[
+                tuple[
+                    torch.Tensor,
+                    torch.Tensor,
+                    torch.Tensor,
+                    tuple[int, ...],
+                ]
+            ],
+            int,
+            torch.Tensor,
+            torch.Tensor,
+        ],
+    ] = {}
+
+    def load_chunk(
+        start: int, end: int
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        if start < 0 or end <= start or end > n_total:
+            raise ValueError(
+                f"invalid chunk bounds [{start}:{end}] for {n_total} items"
+            )
+        key = (start, end)
+        cached = enc_cache.get(key)
+        if cached is None:
+            sub_batches: list[
+                tuple[
+                    torch.Tensor,
+                    torch.Tensor,
+                    torch.Tensor,
+                    tuple[int, ...],
+                ]
+            ] = []
+            all_lengths: list[int] = []
+            for sub_a in range(start, end, batch_size):
+                sub_b = min(sub_a + batch_size, end)
+                enc = loaded.encode(
+                    [r.text for r in rendered[sub_a:sub_b]],
+                    padding_side="right",
+                )
+                sub_batches.append(
+                    (
+                        enc.input_ids,
+                        enc.attention_mask,
+                        enc.position_ids,
+                        enc.lengths,
+                    )
+                )
+                all_lengths.extend(int(ln) for ln in enc.lengths)
+            t_max = max(all_lengths)
+            n_chunk = end - start
+            mask_cpu = torch.zeros((n_chunk, t_max), dtype=torch.bool)
+            for row, ln in enumerate(all_lengths):
+                mask_cpu[row, :ln] = True
+            lengths_cpu = torch.tensor(all_lengths, dtype=torch.int64)
+            cached = (sub_batches, t_max, mask_cpu, lengths_cpu)
+            enc_cache[key] = cached
+
+        sub_batches, t_max, mask_cpu, lengths_cpu = cached
+        n_chunk = end - start
+        x_out = torch.zeros(
+            (n_chunk, t_max, width),
+            dtype=torch.float32,
+            device=loaded.device,
+        )
+        row_cursor = 0
+        for (
+            input_ids,
+            attention_mask,
+            position_ids,
+            sub_lengths,
+        ) in sub_batches:
+            sub_n = len(sub_lengths)
+            with (
+                torch.inference_mode(),
+                capture_residuals(loaded, layer_ids) as captured,
+            ):
+                loaded.decoder(
+                    input_ids=input_ids.to(loaded.device),
+                    attention_mask=attention_mask.to(loaded.device),
+                    position_ids=position_ids.to(loaded.device),
+                    use_cache=False,
+                )
+                for l_pos, layer in enumerate(layer_ids):
+                    act = captured[layer].float()
+                    c0 = l_pos * d_model
+                    c1 = c0 + d_model
+                    sub_t = act.shape[1]
+                    x_out[row_cursor : row_cursor + sub_n, :sub_t, c0:c1] = act
+            row_cursor += sub_n
+        x_out.masked_fill_(
+            ~mask_cpu.to(device=loaded.device).unsqueeze(-1), 0.0
+        )
+        return x_out, mask_cpu, lengths_cpu
+
+    return load_chunk
+
+
+def _fit_aug_suite_sharded(
+    *,
+    loaded: LoadedModel,
+    rendered_aug: Sequence[RenderedText],
+    task: str,
+    batch_size: int,
+    tmp_dir: Path,
+    tracked_mmaps: dict[int, Any],
+    shard_layers: int,
+    bytes_per_layer: int | None = None,
+    labels: NDArray[np.int64],
+    pairs: NDArray[np.int64],
+    raw_texts: Sequence[str],
+    select_seqs: TokenSequences,
+    select_texts: Sequence[str],
+    select_labels: NDArray[np.int64],
+    n_train_renderings: int,
+    n_sel_conditions: int,
+    pool_high: Float64Array,
+    pool_low: Float64Array,
+    readers: Sequence[str],
+    seed: int,
+    fold_seed: int,
+    device: str,
+) -> tuple[
+    dict[str, tuple[Float64Array, list[Float64Array], dict[str, Any]]],
+    dict[str, tuple[Float64Array, LayerSpan]],
+    dict[str, tuple[SeqScorer | None, TextScorer | None]],
+]:
+    """Fits `AUG_READERS` via layer-sharded float32 memmaps without downcasting.
+
+    Numerically equivalent to the monolithic `_fit_comparator_suite` path
+    (bit-exact on CPU float64 paths and when forward sub-batching matches).
+
+    Args:
+        loaded: Float32 wrapped model.
+        rendered_aug: Text-major rendered augmented training prompts.
+        task: Task name (validated by `extract_prompts`).
+        batch_size: Prompts per forward pass.
+        tmp_dir: Scratch directory for ephemeral shard memmaps.
+        tracked_mmaps: Active memmap registry closed on cleanup.
+        shard_layers: Maximum layers per shard memmap (`>= 1`).
+        bytes_per_layer: Optional precomputed single-layer float32 byte count
+            for fail-fast EFC disk preflight before the shard loop.
+        labels: Binary training text labels `(n_train,)`.
+        pairs: Pair ids of training texts `(n_train,)`.
+        raw_texts: Raw training texts for `cluster_pair_folds`.
+        select_seqs: Full `L`-layer Regime II selection sequences.
+        select_texts: Regime II selection prompt strings.
+        select_labels: Binary selection text labels `(n_sel,)`.
+        n_train_renderings: Training conditions per text.
+        n_sel_conditions: Selection conditions per text.
+        pool_high: Unlabeled pool activations at high levels.
+        pool_low: Unlabeled pool activations at low levels.
+        readers: Subset of `AUG_READERS` to fit.
+        seed: Draw-level deterministic seed for neural comparators.
+        fold_seed: Seed passed to `cluster_pair_folds`.
+        device: Torch device for probe fits.
+
+    Returns:
+        Tuple `(results, directions, predictors)` matching
+        `_fit_comparator_suite`.
+
+    Raises:
+        ValueError: If `shard_layers < 1` or `readers` contains unknown names.
+    """
+    if shard_layers < 1:
+        raise ValueError(f"shard_layers must be >= 1, got {shard_layers}")
+    wanted = set(readers)
+    unknown = sorted(wanted - _KNOWN_AUG_READERS)
+    if unknown:
+        raise ValueError(f"unsupported augmented readers: {unknown}")
+
+    results: dict[
+        str, tuple[Float64Array, list[Float64Array], dict[str, Any]]
+    ] = {}
+    directions: dict[str, tuple[Float64Array, LayerSpan]] = {}
+    predictors: dict[str, tuple[SeqScorer | None, TextScorer | None]] = {}
+
+    need_dmlt = "dmlt_orth_aug" in wanted
+    need_anchor = bool(_ANCHOR_AUG_READERS & wanted)
+    need_single = bool(_SINGLE_LAYER_AUG_READERS & wanted)
+    need_ema = "ema_max_aug" in wanted
+    need_efc = "far_efc_aug" in wanted
+    need_tfidf = "tfidf_aug" in wanted
+    need_logistic_stack = "logistic_stack_aug" in wanted
+    need_folds = need_dmlt or need_logistic_stack
+    need_shard_pass = need_dmlt or need_anchor or need_single or need_ema
+
+    n_layers = loaded.n_layers
+    d_model = loaded.d_model
+    n_aug_items = len(rendered_aug)
+    if need_efc and bytes_per_layer is not None:
+        efc_layers_preflight = sc._efc_layer_indices(
+            n_layers, max_layers=sc.EFC_LAYERS
+        )
+        _check_disk_space(
+            tmp_dir / "tr_aug_efc.dat",
+            len(efc_layers_preflight) * bytes_per_layer,
+        )
+    std_full: dmlt.LayerStandardizer | None = None
+    fold_stds_full: list[dmlt.LayerStandardizer] | None = None
+
+    if need_shard_pass:
+        clean_idx = np.arange(
+            0, n_aug_items, n_train_renderings, dtype=np.int64
+        )
+        std_mean = np.empty((n_layers, d_model), dtype=np.float64)
+        std_rms = np.empty(n_layers, dtype=np.float64)
+        folds: tuple[tuple[NDArray[np.int64], NDArray[np.int64]], ...] = ()
+        fold_means: list[Float64Array] = []
+        fold_rmss: list[Float64Array] = []
+        if need_folds:
+            folds = tuple(
+                mr.cluster_pair_folds(
+                    pair_matrix(pairs),
+                    raw_texts,
+                    n_folds=N_FOLDS,
+                    seed=fold_seed,
+                )
+            )
+            if need_logistic_stack:
+                fold_means = [
+                    np.empty((n_layers, d_model), dtype=np.float64)
+                    for _ in folds
+                ]
+                fold_rmss = [
+                    np.empty(n_layers, dtype=np.float64) for _ in folds
+                ]
+
+        dmlt_acc: dmlt.DMLTOrthLayerAccumulator | None = (
+            dmlt.DMLTOrthLayerAccumulator(
+                n_layers=n_layers,
+                d_model=d_model,
+                labels=labels,
+                pairs=pairs,
+                texts=raw_texts,
+                select_seqs=select_seqs,
+                select_labels=select_labels,
+                n_train_renderings=n_train_renderings,
+                n_sel_conditions=n_sel_conditions,
+                pool_high=pool_high,
+                pool_low=pool_low,
+                candidate_ranks=CANDIDATE_RANKS,
+                lambdas=LAMBDAS,
+                stack_lambdas=STACK_LAMBDAS,
+                n_folds=N_FOLDS,
+                fold_seed=fold_seed,
+                device=device,
+            )
+            if need_dmlt
+            else None
+        )
+        tr_aug_last: NDArray[np.float32] | None = (
+            np.empty((n_layers, n_aug_items, d_model), dtype=np.float32)
+            if need_anchor
+            else None
+        )
+        single_fits: dict[str, list[sc.ComparatorFit]] = {
+            name: [] for name in _SINGLE_LAYER_AUG_READERS if name in wanted
+        }
+
+        for l0 in range(0, n_layers, shard_layers):
+            l1 = min(l0 + shard_layers, n_layers)
+            shard_path = tmp_dir / f"tr_aug_shard_{l0}_{l1}.dat"
+            shard_ext: ExtractedPrompts | None = None
+            shard_seqs: TokenSequences | None = None
+            try:
+                shard_ext = extract_prompts(
+                    loaded,
+                    rendered_aug,
+                    task=task,
+                    layers=tuple(range(l0 + 1, l1 + 1)),
+                    batch_size=batch_size,
+                    cache_path=shard_path,
+                )
+                _track_mmap(tracked_mmaps, shard_ext.full_data)
+                shard_seqs = shard_ext.as_regime2()
+
+                shard_std = dmlt.fit_layer_standardizer(shard_seqs, clean_idx)
+                std_mean[l0:l1] = shard_std.mean
+                std_rms[l0:l1] = shard_std.rms
+
+                shard_fold_stds: list[dmlt.LayerStandardizer] | None = None
+                if need_folds:
+                    shard_fold_stds = [
+                        dmlt.fit_layer_standardizer(
+                            shard_seqs, fit_t * n_train_renderings
+                        )
+                        for fit_t, _ in folds
+                    ]
+                    if need_logistic_stack:
+                        for f_idx, f_std in enumerate(shard_fold_stds):
+                            fold_means[f_idx][l0:l1] = f_std.mean
+                            fold_rmss[f_idx][l0:l1] = f_std.rms
+
+                shard_last: NDArray[np.float32] | None = None
+                if need_dmlt or need_anchor:
+                    shard_last = shard_seqs.last_tokens_f32()
+                    if tr_aug_last is not None:
+                        tr_aug_last[l0:l1] = shard_last
+
+                if dmlt_acc is not None:
+                    dmlt_acc.add_shard(
+                        l0,
+                        shard_seqs,
+                        shard_last=shard_last,
+                        shard_std=shard_std,
+                        shard_fold_stds=shard_fold_stds,
+                    )
+
+                if "attention_probe_aug" in single_fits:
+                    single_fits["attention_probe_aug"].append(
+                        sc.fit_attention_probe(
+                            shard_seqs,
+                            labels,
+                            select_seqs,
+                            select_labels,
+                            n_train_renderings=n_train_renderings,
+                            n_sel_conditions=n_sel_conditions,
+                            reports=(),
+                            lambdas=NEURAL_LAMBDAS,
+                            seed=seed,
+                            device=device,
+                            epochs=_neural_epochs(60),
+                            layer_offset=l0,
+                            standardizer=shard_std,
+                        )
+                    )
+                if "multimax_aug" in single_fits:
+                    single_fits["multimax_aug"].append(
+                        sc.fit_multimax(
+                            shard_seqs,
+                            labels,
+                            select_seqs,
+                            select_labels,
+                            n_train_renderings=n_train_renderings,
+                            n_sel_conditions=n_sel_conditions,
+                            reports=(),
+                            mlp_width=KRAMAR_MLP_WIDTH,
+                            n_heads=KRAMAR_HEADS,
+                            lambdas=NEURAL_LAMBDAS,
+                            seed=seed,
+                            device=device,
+                            epochs=_neural_epochs(50),
+                            layer_offset=l0,
+                            standardizer=shard_std,
+                        )
+                    )
+                if "rolling_mean_attention_aug" in single_fits:
+                    single_fits["rolling_mean_attention_aug"].append(
+                        sc.fit_rolling_mean_attention(
+                            shard_seqs,
+                            labels,
+                            select_seqs,
+                            select_labels,
+                            n_train_renderings=n_train_renderings,
+                            n_sel_conditions=n_sel_conditions,
+                            reports=(),
+                            mlp_width=KRAMAR_MLP_WIDTH,
+                            n_heads=KRAMAR_HEADS,
+                            lambdas=NEURAL_LAMBDAS,
+                            seed=seed,
+                            device=device,
+                            epochs=_neural_epochs(50),
+                            layer_offset=l0,
+                            standardizer=shard_std,
+                        )
+                    )
+                if "goodfire_rolling_max_aug" in single_fits:
+                    single_fits["goodfire_rolling_max_aug"].append(
+                        sc.fit_goodfire_rolling_max(
+                            shard_seqs,
+                            labels,
+                            select_seqs,
+                            select_labels,
+                            n_train_renderings=n_train_renderings,
+                            n_sel_conditions=n_sel_conditions,
+                            reports=(),
+                            lambdas=LAMBDAS,
+                            device=device,
+                            layer_offset=l0,
+                            standardizer=shard_std,
+                        )
+                    )
+                if "goodfire_cov_span_aug" in single_fits:
+                    single_fits["goodfire_cov_span_aug"].append(
+                        sc.fit_goodfire_cov_span(
+                            shard_seqs,
+                            labels,
+                            select_seqs,
+                            select_labels,
+                            n_train_renderings=n_train_renderings,
+                            n_sel_conditions=n_sel_conditions,
+                            reports=(),
+                            rank=GOODFIRE_RANK,
+                            lambdas=NEURAL_LAMBDAS,
+                            seed=seed,
+                            device=device,
+                            epochs=_neural_epochs(50),
+                            layer_offset=l0,
+                            standardizer=shard_std,
+                        )
+                    )
+            finally:
+                shard_seqs = None
+                if shard_ext is not None:
+                    _release_mmap(tracked_mmaps, shard_ext.full_data)
+                    shard_ext = None
+                gc.collect()
+                shard_path.unlink(missing_ok=True)
+
+        std_full = dmlt.LayerStandardizer(mean=std_mean, rms=std_rms)
+        if need_logistic_stack:
+            fold_stds_full = [
+                dmlt.LayerStandardizer(mean=m, rms=r)
+                for m, r in zip(fold_means, fold_rmss, strict=True)
+            ]
+
+        for name, fits_list in single_fits.items():
+            _record_comparator_fit(
+                name,
+                sc.merge_single_layer_fits(fits_list),
+                results,
+                directions,
+                predictors,
+            )
+
+        if dmlt_acc is not None:
+            dmlt_fit = dmlt_acc.finalize(reports=())
+            results["dmlt_orth_aug"] = (
+                dmlt_fit.select_scores,
+                dmlt_fit.report_scores,
+                {
+                    "selected_rank": dmlt_fit.selected_rank,
+                    "stack_lambda": dmlt_fit.stacker.lam,
+                    "criterion": dmlt_fit.criterion,
+                },
+            )
+            directions["dmlt_orth_aug"] = (dmlt_fit.steering_directions(), None)
+            predictors["dmlt_orth_aug"] = (_make_dmlt_scorer(dmlt_fit), None)
+            del dmlt_acc
+
+        if tr_aug_last is not None:
+            anchor_seqs = TokenSequences.from_single_token(tr_aug_last)
+            if "l2_lr_aug" in wanted:
+                _record_comparator_fit(
+                    "l2_lr_aug",
+                    sc.fit_l2_lr(
+                        anchor_seqs,
+                        labels,
+                        select_seqs,
+                        select_labels,
+                        n_train_renderings=n_train_renderings,
+                        n_sel_conditions=n_sel_conditions,
+                        reports=(),
+                        lambdas=LAMBDAS,
+                        device=device,
+                        standardizer=std_full,
+                    ),
+                    results,
+                    directions,
+                    predictors,
+                )
+            if "diff_mean_aug" in wanted:
+                _record_comparator_fit(
+                    "diff_mean_aug",
+                    sc.fit_diff_mean(
+                        anchor_seqs,
+                        labels,
+                        select_seqs,
+                        select_labels,
+                        n_train_renderings=n_train_renderings,
+                        n_sel_conditions=n_sel_conditions,
+                        reports=(),
+                        standardizer=std_full,
+                    ),
+                    results,
+                    directions,
+                    predictors,
+                )
+            if "layer_mix_aug" in wanted:
+                _record_comparator_fit(
+                    "layer_mix_aug",
+                    sc.fit_layer_mix(
+                        anchor_seqs,
+                        labels,
+                        select_seqs,
+                        select_labels,
+                        n_train_renderings=n_train_renderings,
+                        n_sel_conditions=n_sel_conditions,
+                        reports=(),
+                        lambdas=LAMBDAS,
+                        device=device,
+                        standardizer=std_full,
+                    ),
+                    results,
+                    directions,
+                    predictors,
+                )
+            if "hallutracer_aug" in wanted:
+                _record_comparator_fit(
+                    "hallutracer_aug",
+                    sc.fit_hallutracer(
+                        anchor_seqs,
+                        labels,
+                        select_seqs,
+                        select_labels,
+                        n_train_renderings=n_train_renderings,
+                        n_sel_conditions=n_sel_conditions,
+                        reports=(),
+                        lambdas=LAMBDAS,
+                        device=device,
+                        standardizer=std_full,
+                    ),
+                    results,
+                    directions,
+                    predictors,
+                )
+            if "logistic_stack_aug" in wanted:
+                _record_comparator_fit(
+                    "logistic_stack_aug",
+                    sc.fit_logistic_stack(
+                        anchor_seqs,
+                        labels,
+                        pairs,
+                        raw_texts,
+                        select_seqs,
+                        select_labels,
+                        n_train_renderings=n_train_renderings,
+                        n_sel_conditions=n_sel_conditions,
+                        reports=(),
+                        lambdas=LAMBDAS,
+                        n_folds=N_FOLDS,
+                        fold_seed=fold_seed,
+                        device=device,
+                        standardizer=std_full,
+                        fold_standardizers=fold_stds_full,
+                    ),
+                    results,
+                    directions,
+                    predictors,
+                )
+            if "care" in wanted:
+                _record_comparator_fit(
+                    "care",
+                    sc.fit_care(
+                        anchor_seqs,
+                        labels,
+                        select_seqs,
+                        select_labels,
+                        n_train_renderings=n_train_renderings,
+                        n_sel_conditions=n_sel_conditions,
+                        reports=(),
+                        lambdas=NEURAL_LAMBDAS,
+                        vrex_betas=CARE_VREX_BETAS,
+                        seed=seed,
+                        device=device,
+                        epochs=_neural_epochs(80),
+                        standardizer=std_full,
+                    ),
+                    results,
+                    directions,
+                    predictors,
+                )
+            del anchor_seqs, tr_aug_last
+
+    if need_tfidf:
+        _record_comparator_fit(
+            "tfidf_aug",
+            sc.fit_tfidf_control(
+                [r.text for r in rendered_aug],
+                labels,
+                select_texts,
+                select_labels,
+                n_train_renderings=n_train_renderings,
+                n_sel_conditions=n_sel_conditions,
+                reports=(),
+                lambdas=LAMBDAS,
+            ),
+            results,
+            directions,
+            predictors,
+        )
+
+    if need_efc:
+        efc_layers = sc._efc_layer_indices(n_layers, max_layers=sc.EFC_LAYERS)
+        efc_std = (
+            dmlt.LayerStandardizer(
+                mean=std_full.mean[list(efc_layers)],
+                rms=std_full.rms[list(efc_layers)],
+            )
+            if std_full is not None
+            else None
+        )
+        efc_path = tmp_dir / "tr_aug_efc.dat"
+        efc_ext: ExtractedPrompts | None = None
+        efc_seqs: TokenSequences | None = None
+        try:
+            efc_ext = extract_prompts(
+                loaded,
+                rendered_aug,
+                task=task,
+                layers=tuple(layer + 1 for layer in efc_layers),
+                batch_size=batch_size,
+                cache_path=efc_path,
+            )
+            _track_mmap(tracked_mmaps, efc_ext.full_data)
+            efc_seqs = efc_ext.as_regime2()
+            _record_comparator_fit(
+                "far_efc_aug",
+                sc.fit_far_efc(
+                    efc_seqs,
+                    labels,
+                    select_seqs,
+                    select_labels,
+                    n_train_renderings=n_train_renderings,
+                    n_sel_conditions=n_sel_conditions,
+                    reports=(),
+                    d_proj=EFC_PROJ_DIM,
+                    n_factors=EFC_FACTORS,
+                    lambdas=NEURAL_LAMBDAS,
+                    seed=seed,
+                    device=device,
+                    epochs=_neural_epochs(50),
+                    train_layer_ids=efc_layers,
+                    standardizer=efc_std,
+                ),
+                results,
+                directions,
+                predictors,
+            )
+        finally:
+            efc_seqs = None
+            if efc_ext is not None:
+                _release_mmap(tracked_mmaps, efc_ext.full_data)
+                efc_ext = None
+            gc.collect()
+            efc_path.unlink(missing_ok=True)
+
+    if need_ema:
+        assert std_full is not None
+        ema_loader = _make_ema_stream_loader(
+            loaded, rendered_aug, batch_size=batch_size
+        )
+        _record_comparator_fit(
+            "ema_max_aug",
+            sc.fit_ema_max(
+                None,
+                labels,
+                select_seqs,
+                select_labels,
+                n_train_renderings=n_train_renderings,
+                n_sel_conditions=n_sel_conditions,
+                reports=(),
+                lambdas=NEURAL_LAMBDAS,
+                seed=seed,
+                device=device,
+                epochs=_neural_epochs(50),
+                standardizer=std_full,
+                train_chunk_loader=ema_loader,
+            ),
+            results,
+            directions,
+            predictors,
+        )
+
+    return results, directions, predictors
+
+
 def _fit_comparator_suite(
     *,
     train_seqs: TokenSequences,
@@ -2713,24 +3532,7 @@ def _fit_comparator_suite(
         predictors["mlp_stack"] = (mlp_predict, None)
 
     def _record_comp(name: str, fit: sc.ComparatorFit) -> None:
-        results[name] = (
-            fit.select_scores,
-            fit.report_scores,
-            {"criterion": fit.criterion, **dict(fit.params)},
-        )
-        seq_fn = fit.score_sequences if fit.predict_fn is not None else None
-        text_fn = fit.score_texts if fit.predict_text_fn is not None else None
-        predictors[name] = (seq_fn, text_fn)
-        if fit.layer_weights is not None:
-            if "window_start" in fit.params and "window_size" in fit.params:
-                ws = int(fit.params["window_start"])
-                wk = int(fit.params["window_size"])
-                span = slice(ws, ws + wk)
-                directions[name] = (fit.layer_weights[span], span)
-            elif fit.layer_weights.shape[0] == 1 and "layer" in fit.params:
-                directions[name] = (fit.layer_weights, int(fit.params["layer"]))
-            else:
-                directions[name] = (fit.layer_weights, None)
+        _record_comparator_fit(name, fit, results, directions, predictors)
 
     if f"l2_lr{suffix}" in wanted:
         _record_comp(
@@ -2823,7 +3625,7 @@ def _fit_comparator_suite(
                 lambdas=NEURAL_LAMBDAS,
                 seed=seed,
                 device=device,
-                **_neural_kwargs(60),
+                epochs=_neural_epochs(60),
             ),
         )
     if f"multimax{suffix}" in wanted:
@@ -2842,7 +3644,7 @@ def _fit_comparator_suite(
                 lambdas=NEURAL_LAMBDAS,
                 seed=seed,
                 device=device,
-                **_neural_kwargs(50),
+                epochs=_neural_epochs(50),
             ),
         )
     if f"rolling_mean_attention{suffix}" in wanted:
@@ -2861,7 +3663,7 @@ def _fit_comparator_suite(
                 lambdas=NEURAL_LAMBDAS,
                 seed=seed,
                 device=device,
-                **_neural_kwargs(50),
+                epochs=_neural_epochs(50),
             ),
         )
     if f"ema_max{suffix}" in wanted:
@@ -2878,7 +3680,7 @@ def _fit_comparator_suite(
                 lambdas=NEURAL_LAMBDAS,
                 seed=seed,
                 device=device,
-                **_neural_kwargs(50),
+                epochs=_neural_epochs(50),
             ),
         )
     if f"goodfire_rolling_max{suffix}" in wanted:
@@ -2911,7 +3713,7 @@ def _fit_comparator_suite(
                 lambdas=NEURAL_LAMBDAS,
                 seed=seed,
                 device=device,
-                **_neural_kwargs(50),
+                epochs=_neural_epochs(50),
             ),
         )
     if f"far_efc{suffix}" in wanted:
@@ -2930,7 +3732,7 @@ def _fit_comparator_suite(
                 lambdas=NEURAL_LAMBDAS,
                 seed=seed,
                 device=device,
-                **_neural_kwargs(50),
+                epochs=_neural_epochs(50),
             ),
         )
     if suffix == "_aug" and "care" in wanted:
@@ -2948,7 +3750,7 @@ def _fit_comparator_suite(
                 vrex_betas=CARE_VREX_BETAS,
                 seed=seed,
                 device=device,
-                **_neural_kwargs(80),
+                epochs=_neural_epochs(80),
             ),
         )
     if f"tfidf{suffix}" in wanted:
@@ -3395,13 +4197,29 @@ def _run_ood_lodo(
 def _fit_stage(run_dir: RunDir, config: Config, cuda: str | None) -> None:
     t_start = time.perf_counter()
     is_pilot = config.stage == "pilot"
+    active_regimes: tuple[Regime, ...] = ("regime2",) if is_pilot else REGIMES
+    if "regime2" in active_regimes and active_regimes[-1] != "regime2":
+        raise ValueError(
+            "regime2 must be the final active regime so Phase 1 caches can "
+            f"be released safely, got {active_regimes!r}"
+        )
+    if MAX_AUG_CACHE_BYTES is not None and MAX_AUG_CACHE_BYTES < 0:
+        raise ValueError(
+            f"MAX_AUG_CACHE_BYTES must be >= 0, got {MAX_AUG_CACHE_BYTES}"
+        )
+    if not is_pilot:
+        unknown_aug = sorted(set(AUG_READERS) - _KNOWN_AUG_READERS)
+        if unknown_aug:
+            raise ValueError(f"unsupported augmented readers: {unknown_aug}")
+    device = config.fit_device
+    if device == "auto":
+        device = "cuda" if torch.cuda.is_available() else "cpu"
+    run_dir.update_meta(fit_device=device)
+
     sources = load_sources()
     partitions = prepare_partitions(sources)
     run_dir.write_json("partitions", _partition_record(partitions, sources))
     tasks: tuple[TaskName, ...] = (PILOT_TASK,) if is_pilot else TASKS
-    device = config.fit_device
-    if device == "auto":
-        device = "cuda" if torch.cuda.is_available() else "cpu"
 
     loaded = load_reader_model(config.model)
     chat = i1.chat_format(loaded)
@@ -3492,9 +4310,6 @@ def _fit_stage(run_dir: RunDir, config: Config, cuda: str | None) -> None:
             test_labels = np.array([e.label for e in test_ex], dtype=np.int64)
             min_size = min(t_draws)
             max_size = max(t_draws)
-            active_regimes: tuple[Regime, ...] = (
-                ("regime2",) if is_pilot else REGIMES
-            )
 
             predictors: list[_FittedPredictor] = []
             steering_dirs: dict[str, tuple[Float64Array, LayerSpan]] = {}
@@ -3502,9 +4317,9 @@ def _fit_stage(run_dir: RunDir, config: Config, cuda: str | None) -> None:
             with tempfile.TemporaryDirectory(prefix=f"i3_{task}_") as tmp_root:
                 tmp_dir = Path(tmp_root)
                 tr_clean_path_full = tmp_dir / "tr_clean.dat"
+                sel_r2_path = tmp_dir / "sel_packed_regime2.dat"
                 tr_clean_ext: ExtractedPrompts | None = None
-                sel_ext: dict[str, ExtractedPrompts] = {}
-                sel_paths: list[Path] = []
+                sel_ext: ExtractedPrompts | None = None
                 tracked_mmaps: dict[int, Any] = {}
                 try:
                     tr_clean_ext = extract_prompts(
@@ -3521,21 +4336,19 @@ def _fit_stage(run_dir: RunDir, config: Config, cuda: str | None) -> None:
                     )
                     _track_mmap(tracked_mmaps, tr_clean_ext.full_data)
 
-                    for ci, c in enumerate(sel_conds):
-                        sel_c_path = tmp_dir / f"sel_{ci}.dat"
-                        ext = extract_prompts(
-                            loaded,
-                            [
-                                render(task, c, e, chat, seed=config.seed)
-                                for e in sel_ex
-                            ],
-                            task=task,
-                            batch_size=config.batch_size,
-                            cache_path=sel_c_path,
-                        )
-                        sel_ext[c.name] = ext
-                        sel_paths.append(sel_c_path)
-                        _track_mmap(tracked_mmaps, ext.full_data)
+                    rendered_sel = [
+                        render(task, c, e, chat, seed=config.seed)
+                        for e in sel_ex
+                        for c in sel_conds
+                    ]
+                    sel_ext = extract_prompts(
+                        loaded,
+                        rendered_sel,
+                        task=task,
+                        batch_size=config.batch_size,
+                        cache_path=sel_r2_path,
+                    )
+                    _track_mmap(tracked_mmaps, sel_ext.full_data)
 
                     pool_tokens: dict[
                         str, tuple[Float64Array, Float64Array]
@@ -3561,13 +4374,9 @@ def _fit_stage(run_dir: RunDir, config: Config, cuda: str | None) -> None:
                             ("zero_shot", "zero_shot_log_odds"),
                             ("entropy", "next_token_entropy"),
                         ):
-                            sel_ctrl_map[ctrl_name] = np.stack(
-                                [
-                                    getattr(sel_ext[c.name], attr)
-                                    for c in sel_conds
-                                ],
-                                axis=1,
-                            )
+                            sel_ctrl_map[ctrl_name] = np.asarray(
+                                getattr(sel_ext, attr), dtype=np.float64
+                            ).reshape(len(sel_ex), len(sel_conds))
 
                     r_clean = (
                         PILOT_READERS
@@ -3583,46 +4392,17 @@ def _fit_stage(run_dir: RunDir, config: Config, cuda: str | None) -> None:
                         pool_high, pool_low, pool_clean = _pool_tensors(
                             pool_tokens, regime
                         )
-                        sel_r1_paths: list[Path] = []
-                        sel_per_cond: list[TokenSequences] = []
-                        for ci, c in enumerate(sel_conds):
-                            if regime == "regime1":
-                                r1_path = tmp_dir / f"sel_r1_{ci}.dat"
-                                sel_r1_paths.append(r1_path)
-                                s_seq = sel_ext[c.name].as_regime1(
-                                    cache_path=r1_path
-                                )
-                                _track_mmap(tracked_mmaps, s_seq.data)
-                            else:
-                                s_seq = sel_ext[c.name].as_regime2()
-                            sel_per_cond.append(s_seq)
-
-                        sel_pack_path = tmp_dir / f"sel_packed_{regime}.dat"
-                        sel_seqs = _pack_text_major(
-                            sel_per_cond, cache_path=sel_pack_path
-                        )
-                        _track_mmap(tracked_mmaps, sel_seqs.data)
-                        sel_texts = _pack_texts_major(
-                            [sel_ext[c.name].texts(regime) for c in sel_conds]
-                        )
-                        if sel_r1_paths:
-                            for s_seq in sel_per_cond:
-                                _release_mmap(tracked_mmaps, s_seq.data)
-                            sel_per_cond.clear()
-                            gc.collect()
-                            for r1_path in sel_r1_paths:
-                                r1_path.unlink(missing_ok=True)
+                        assert sel_ext is not None
+                        sel_r1_path: Path | None = None
+                        if regime == "regime1":
+                            sel_r1_path = tmp_dir / "sel_packed_regime1.dat"
+                            sel_seqs = sel_ext.as_regime1(
+                                cache_path=sel_r1_path
+                            )
+                            _track_mmap(tracked_mmaps, sel_seqs.data)
                         else:
-                            sel_per_cond.clear()
-
-                        if regime == "regime2":
-                            for ext_item in sel_ext.values():
-                                _release_mmap(tracked_mmaps, ext_item.full_data)
-                            sel_ext.clear()
-                            gc.collect()
-                            for sel_c_path in sel_paths:
-                                sel_c_path.unlink(missing_ok=True)
-                            sel_paths.clear()
+                            sel_seqs = sel_ext.as_regime2()
+                        sel_texts = sel_ext.texts(regime)
 
                         assert tr_clean_ext is not None
                         tr_r1_path: Path | None = None
@@ -3815,11 +4595,12 @@ def _fit_stage(run_dir: RunDir, config: Config, cuda: str | None) -> None:
                         if regime == "regime1":
                             _release_mmap(tracked_mmaps, sel_seqs.data)
                             del sel_seqs
+                            assert sel_r1_path is not None
                             assert tr_r1_path is not None
                             _release_mmap(tracked_mmaps, tr_clean_base.data)
                             del tr_clean_base
                             gc.collect()
-                            sel_pack_path.unlink(missing_ok=True)
+                            sel_r1_path.unlink(missing_ok=True)
                             tr_r1_path.unlink(missing_ok=True)
                             continue
 
@@ -3832,6 +4613,8 @@ def _fit_stage(run_dir: RunDir, config: Config, cuda: str | None) -> None:
                         tr_clean_path_full.unlink(missing_ok=True)
 
                         if not is_pilot and AUG_READERS:
+                            aug_cache_modes: list[dict[str, Any]] = []
+                            checks[task]["aug_cache_modes"] = aug_cache_modes
                             for size, per_size in t_draws.items():
                                 aug_sel_buf: dict[str, list[Float64Array]] = {}
                                 for draw_idx, draw_pairs in enumerate(per_size):
@@ -3877,52 +4660,163 @@ def _fit_stage(run_dir: RunDir, config: Config, cuda: str | None) -> None:
                                         for u in uids
                                         for c in tr_conds
                                     ]
-                                    tr_aug_path = tmp_dir / "tr_aug_draw.dat"
-                                    tr_aug_ext = extract_prompts(
-                                        loaded,
-                                        rendered_aug,
-                                        task=task,
-                                        batch_size=config.batch_size,
-                                        cache_path=tr_aug_path,
+                                    total_aug_tokens = _count_rendered_tokens(
+                                        loaded, rendered_aug
                                     )
-                                    _track_mmap(
-                                        tracked_mmaps, tr_aug_ext.full_data
+                                    bytes_per_layer = (
+                                        total_aug_tokens
+                                        * loaded.d_model
+                                        * np.dtype(np.float32).itemsize
                                     )
-                                    tr_aug_seqs = tr_aug_ext.as_regime2()
-                                    tr_aug_texts = tr_aug_ext.texts(regime)
-                                    (
-                                        aug_res,
-                                        _,
-                                        aug_preds,
-                                    ) = _fit_comparator_suite(
-                                        train_seqs=tr_aug_seqs,
-                                        train_texts=tr_aug_texts,
-                                        labels=y_tr,
-                                        pairs=p_tr,
-                                        raw_texts=raw_tr,
-                                        select_seqs=sel_seqs,
-                                        select_texts=sel_texts,
-                                        select_labels=sel_labels,
-                                        n_train_renderings=len(tr_conds),
-                                        n_sel_conditions=len(sel_conds),
-                                        reports=(),
-                                        report_texts=(),
-                                        pool_high=pool_high,
-                                        pool_low=pool_low,
-                                        pool_clean=pool_clean,
-                                        readers=AUG_READERS,
-                                        suffix="_aug",
-                                        seed=d_seed + 17,
-                                        fold_seed=f_seed,
-                                        device=device,
+                                    tr_aug_bytes = (
+                                        loaded.n_layers * bytes_per_layer
                                     )
-                                    del tr_aug_seqs
-                                    _release_mmap(
-                                        tracked_mmaps, tr_aug_ext.full_data
+                                    avail_bytes = _available_cache_bytes(
+                                        tmp_dir,
+                                        reserve_bytes=2 * DISK_RESERVE_BYTES,
                                     )
-                                    del tr_aug_ext
-                                    gc.collect()
-                                    tr_aug_path.unlink(missing_ok=True)
+                                    budget_bytes = (
+                                        avail_bytes
+                                        if MAX_AUG_CACHE_BYTES is None
+                                        else min(
+                                            avail_bytes, MAX_AUG_CACHE_BYTES
+                                        )
+                                    )
+                                    if tr_aug_bytes <= budget_bytes:
+                                        aug_cache_modes.append(
+                                            {
+                                                "size": int(size),
+                                                "draw_idx": int(draw_idx),
+                                                "mode": "monolithic",
+                                                "shard_layers": int(
+                                                    loaded.n_layers
+                                                ),
+                                                "tr_aug_bytes": int(
+                                                    tr_aug_bytes
+                                                ),
+                                                "budget_bytes": int(
+                                                    budget_bytes
+                                                ),
+                                            }
+                                        )
+                                        tr_aug_path = (
+                                            tmp_dir / "tr_aug_draw.dat"
+                                        )
+                                        tr_aug_ext: ExtractedPrompts | None = (
+                                            None
+                                        )
+                                        tr_aug_seqs: TokenSequences | None = (
+                                            None
+                                        )
+                                        try:
+                                            tr_aug_ext = extract_prompts(
+                                                loaded,
+                                                rendered_aug,
+                                                task=task,
+                                                batch_size=config.batch_size,
+                                                cache_path=tr_aug_path,
+                                            )
+                                            _track_mmap(
+                                                tracked_mmaps,
+                                                tr_aug_ext.full_data,
+                                            )
+                                            tr_aug_seqs = (
+                                                tr_aug_ext.as_regime2()
+                                            )
+                                            tr_aug_texts = tr_aug_ext.texts(
+                                                regime
+                                            )
+                                            (
+                                                aug_res,
+                                                _,
+                                                aug_preds,
+                                            ) = _fit_comparator_suite(
+                                                train_seqs=tr_aug_seqs,
+                                                train_texts=tr_aug_texts,
+                                                labels=y_tr,
+                                                pairs=p_tr,
+                                                raw_texts=raw_tr,
+                                                select_seqs=sel_seqs,
+                                                select_texts=sel_texts,
+                                                select_labels=sel_labels,
+                                                n_train_renderings=len(
+                                                    tr_conds
+                                                ),
+                                                n_sel_conditions=len(sel_conds),
+                                                reports=(),
+                                                report_texts=(),
+                                                pool_high=pool_high,
+                                                pool_low=pool_low,
+                                                pool_clean=pool_clean,
+                                                readers=AUG_READERS,
+                                                suffix="_aug",
+                                                seed=d_seed + 17,
+                                                fold_seed=f_seed,
+                                                device=device,
+                                            )
+                                        finally:
+                                            tr_aug_seqs = None
+                                            if tr_aug_ext is not None:
+                                                _release_mmap(
+                                                    tracked_mmaps,
+                                                    tr_aug_ext.full_data,
+                                                )
+                                                tr_aug_ext = None
+                                            gc.collect()
+                                            tr_aug_path.unlink(missing_ok=True)
+                                    else:
+                                        shard_layers = max(
+                                            1,
+                                            min(
+                                                loaded.n_layers,
+                                                budget_bytes
+                                                // max(1, bytes_per_layer),
+                                            ),
+                                        )
+                                        aug_cache_modes.append(
+                                            {
+                                                "size": int(size),
+                                                "draw_idx": int(draw_idx),
+                                                "mode": "sharded",
+                                                "shard_layers": int(
+                                                    shard_layers
+                                                ),
+                                                "tr_aug_bytes": int(
+                                                    tr_aug_bytes
+                                                ),
+                                                "budget_bytes": int(
+                                                    budget_bytes
+                                                ),
+                                            }
+                                        )
+                                        (
+                                            aug_res,
+                                            _,
+                                            aug_preds,
+                                        ) = _fit_aug_suite_sharded(
+                                            loaded=loaded,
+                                            rendered_aug=rendered_aug,
+                                            task=task,
+                                            batch_size=config.batch_size,
+                                            tmp_dir=tmp_dir,
+                                            tracked_mmaps=tracked_mmaps,
+                                            shard_layers=shard_layers,
+                                            bytes_per_layer=bytes_per_layer,
+                                            labels=y_tr,
+                                            pairs=p_tr,
+                                            raw_texts=raw_tr,
+                                            select_seqs=sel_seqs,
+                                            select_texts=sel_texts,
+                                            select_labels=sel_labels,
+                                            n_train_renderings=len(tr_conds),
+                                            n_sel_conditions=len(sel_conds),
+                                            pool_high=pool_high,
+                                            pool_low=pool_low,
+                                            readers=AUG_READERS,
+                                            seed=d_seed + 17,
+                                            fold_seed=f_seed,
+                                            device=device,
+                                        )
 
                                     for r_name, (
                                         s_arr,
@@ -3955,17 +4849,18 @@ def _fit_stage(run_dir: RunDir, config: Config, cuda: str | None) -> None:
                                         f"{regime}.selection.{size}.{r_name}"
                                     ] = np.stack(stack_list, axis=0)
 
-                        _release_mmap(tracked_mmaps, sel_seqs.data)
                         del sel_seqs
+                        _release_mmap(tracked_mmaps, sel_ext.full_data)
+                        sel_ext = None
                         gc.collect()
-                        sel_pack_path.unlink(missing_ok=True)
+                        sel_r2_path.unlink(missing_ok=True)
                 finally:
                     if tr_clean_ext is not None:
                         _release_mmap(tracked_mmaps, tr_clean_ext.full_data)
                         tr_clean_ext = None
-                    for ext_item in sel_ext.values():
-                        _release_mmap(tracked_mmaps, ext_item.full_data)
-                    sel_ext.clear()
+                    if sel_ext is not None:
+                        _release_mmap(tracked_mmaps, sel_ext.full_data)
+                        sel_ext = None
                     for mm_obj in list(tracked_mmaps.values()):
                         _close_memmap(mm_obj)
                     tracked_mmaps.clear()

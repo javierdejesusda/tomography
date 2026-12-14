@@ -1066,3 +1066,241 @@ def test_fit_shrunk_stack_converges_past_objective_ulp_floor() -> None:
         assert grad_norm(z_pert, w_cur, b_cur) < 1e-11
         np.testing.assert_allclose(w_cur, w_ref, atol=1e-12, rtol=1e-12)
         np.testing.assert_allclose(b_cur, b_ref, atol=1e-12, rtol=1e-12)
+
+
+def test_dmlt_orth_layer_accumulator_matches_monolithic_fit() -> None:
+    rng = np.random.default_rng(509)
+    n_layers, d_model, n_wordings = 5, 10, 3
+    n_train_pairs, n_sel_pairs, n_test_pairs = 12, 8, 8
+
+    def synth_item(
+        label: int, decoy_sign: float, length: int, decoy_idx: int | None
+    ) -> np.ndarray:
+        arr = 0.25 * rng.standard_normal((n_layers, length, d_model))
+        sign = 1.0 if label == 1 else -1.0
+        arr[:, :, 0] += 0.85 * sign
+        arr[:, :, 1 : 1 + n_wordings] += 0.45 * sign
+        if decoy_idx is not None:
+            arr[:, -1, 1 + decoy_idx] += 4.5 * decoy_sign
+            arr[:, :, 1 + decoy_idx] += 1.8 * decoy_sign
+        return arr.astype(np.float32)
+
+    train_items: list[np.ndarray] = []
+    train_labels: list[int] = []
+    train_pairs: list[int] = []
+    train_texts: list[str] = []
+    for p in range(n_train_pairs):
+        for label in (1, 0):
+            length = int(rng.integers(3, 13))
+            train_items.append(synth_item(label, 0.0, length, None))
+            d_sign = float(rng.choice([-1.0, 1.0]))
+            train_items.append(
+                synth_item(label, d_sign, length, p % n_wordings)
+            )
+            train_labels.append(label)
+            train_pairs.append(p)
+            train_texts.append(f"sh-tr-{p}-{label}")
+    train_seqs = TokenSequences.from_lists(train_items)
+
+    sel_items: list[np.ndarray] = []
+    sel_labels: list[int] = []
+    for p in range(n_sel_pairs):
+        for label in (1, 0):
+            length = int(rng.integers(3, 13))
+            sel_items.append(synth_item(label, 0.0, length, None))
+            d_sign = float(rng.choice([-1.0, 1.0]))
+            sel_items.append(synth_item(label, d_sign, length, p % n_wordings))
+            sel_labels.append(label)
+    sel_seqs = TokenSequences.from_lists(sel_items)
+
+    test_items: list[np.ndarray] = []
+    for p in range(n_test_pairs):
+        for label in (1, 0):
+            length = int(rng.integers(3, 13))
+            test_items.append(synth_item(label, 0.0, length, None))
+            against_sign = -1.0 if label == 1 else 1.0
+            test_items.append(
+                synth_item(label, against_sign, length, p % n_wordings)
+            )
+    test_seqs = TokenSequences.from_lists(test_items)
+
+    pool_high = np.empty((n_layers, 16, n_wordings, d_model))
+    pool_low = np.empty_like(pool_high)
+    for i in range(16):
+        base = 0.25 * rng.standard_normal((n_layers, d_model))
+        base[:, 0] += 0.85 * rng.choice([-1.0, 1.0])
+        for w_idx in range(n_wordings):
+            shift = np.zeros((n_layers, d_model))
+            shift[:, 1 + w_idx] = 4.0
+            pool_high[:, i, w_idx, :] = base + shift
+            pool_low[:, i, w_idx, :] = base - shift
+
+    y_tr = np.array(train_labels, dtype=np.int64)
+    p_tr = np.array(train_pairs, dtype=np.int64)
+    y_sel = np.array(sel_labels, dtype=np.int64)
+
+    ref = fit_dmlt_orth(
+        train_seqs,
+        y_tr,
+        p_tr,
+        train_texts,
+        sel_seqs,
+        y_sel,
+        n_train_renderings=2,
+        n_sel_conditions=2,
+        pool_high=pool_high,
+        pool_low=pool_low,
+        candidate_ranks=(0, 3, 6),
+        reports=[(test_seqs, 2)],
+        fold_seed=23,
+    )
+
+    for shard_spans in (
+        ((0, 1), (1, 2), (2, 3), (3, 4), (4, 5)),
+        ((0, 2), (2, 4), (4, 5)),
+    ):
+        acc = dmlt_orth.DMLTOrthLayerAccumulator(
+            n_layers=n_layers,
+            d_model=d_model,
+            labels=y_tr,
+            pairs=p_tr,
+            texts=train_texts,
+            select_seqs=sel_seqs,
+            select_labels=y_sel,
+            n_train_renderings=2,
+            n_sel_conditions=2,
+            pool_high=pool_high,
+            pool_low=pool_low,
+            candidate_ranks=(0, 3, 6),
+            fold_seed=23,
+        )
+        for l0, l1 in shard_spans:
+            shard_seqs = TokenSequences(
+                data=train_seqs.data[l0:l1], offsets=train_seqs.offsets
+            )
+            acc.add_shard(l0, shard_seqs)
+        got = acc.finalize(reports=[(test_seqs, 2)])
+
+        assert got.selected_rank == ref.selected_rank
+        assert got.rank_diagnostics == ref.rank_diagnostics
+        assert got.criterion == pytest.approx(ref.criterion, abs=1e-12)
+        np.testing.assert_allclose(
+            got.layer_weights, ref.layer_weights, atol=1e-12, rtol=1e-12
+        )
+        np.testing.assert_allclose(
+            got.layer_biases, ref.layer_biases, atol=1e-12, rtol=1e-12
+        )
+        np.testing.assert_allclose(
+            got.layer_lambdas, ref.layer_lambdas, atol=1e-12, rtol=1e-12
+        )
+        np.testing.assert_allclose(
+            got.select_scores, ref.select_scores, atol=1e-12, rtol=1e-12
+        )
+        np.testing.assert_allclose(
+            got.report_scores[0], ref.report_scores[0], atol=1e-12, rtol=1e-12
+        )
+        np.testing.assert_allclose(
+            got.steering_directions(),
+            ref.steering_directions(),
+            atol=1e-12,
+            rtol=1e-12,
+        )
+        np.testing.assert_allclose(
+            got.score_sequences(test_seqs),
+            ref.score_sequences(test_seqs),
+            atol=1e-12,
+            rtol=1e-12,
+        )
+
+    # Validation: incomplete and overlapping shards raise ValueError.
+    incomplete = dmlt_orth.DMLTOrthLayerAccumulator(
+        n_layers=n_layers,
+        d_model=d_model,
+        labels=y_tr,
+        pairs=p_tr,
+        texts=train_texts,
+        select_seqs=sel_seqs,
+        select_labels=y_sel,
+        n_train_renderings=2,
+        n_sel_conditions=2,
+        pool_high=pool_high,
+        pool_low=pool_low,
+        candidate_ranks=(0, 3),
+        fold_seed=23,
+    )
+    first_shard = TokenSequences(
+        data=train_seqs.data[0:2], offsets=train_seqs.offsets
+    )
+    incomplete.add_shard(0, first_shard)
+    with pytest.raises(ValueError, match=r"overlap|already"):
+        incomplete.add_shard(1, first_shard)
+    with pytest.raises(ValueError, match="out of bounds"):
+        incomplete.add_shard(-1, first_shard)
+    with pytest.raises(ValueError, match="out of bounds"):
+        incomplete.add_shard(n_layers - 1, first_shard)
+    bad_d = TokenSequences(
+        data=train_seqs.data[2:3, :, : d_model - 1], offsets=train_seqs.offsets
+    )
+    with pytest.raises(ValueError, match="d_model"):
+        incomplete.add_shard(2, bad_d)
+    bad_n = train_seqs.slice_items([0, 1])
+    bad_n_shard = TokenSequences(data=bad_n.data[2:3], offsets=bad_n.offsets)
+    with pytest.raises(ValueError, match="n_items"):
+        incomplete.add_shard(2, bad_n_shard)
+    with pytest.raises(ValueError, match=r"missing|populated"):
+        incomplete.finalize()
+
+    # fixed_basis path matches fit_dmlt_orth(..., fixed_basis=...) to 1e-12.
+    clean_idx = np.arange(0, train_seqs.n_items, 2, dtype=np.int64)
+    std_ref = dmlt_orth.fit_layer_standardizer(train_seqs, clean_idx)
+    fixed = dmlt_orth.build_paired_subspace(
+        pool_high, pool_low, std_ref.rms, max_rank=3
+    )
+    ref_fixed = fit_dmlt_orth(
+        train_seqs,
+        y_tr,
+        p_tr,
+        train_texts,
+        sel_seqs,
+        y_sel,
+        n_train_renderings=2,
+        n_sel_conditions=2,
+        fixed_basis=fixed,
+        reports=[(test_seqs, 2)],
+        fold_seed=23,
+    )
+    acc_fixed = dmlt_orth.DMLTOrthLayerAccumulator(
+        n_layers=n_layers,
+        d_model=d_model,
+        labels=y_tr,
+        pairs=p_tr,
+        texts=train_texts,
+        select_seqs=sel_seqs,
+        select_labels=y_sel,
+        n_train_renderings=2,
+        n_sel_conditions=2,
+        fixed_basis=fixed,
+        fold_seed=23,
+    )
+    for l0, l1 in ((0, 2), (2, 5)):
+        acc_fixed.add_shard(
+            l0,
+            TokenSequences(
+                data=train_seqs.data[l0:l1], offsets=train_seqs.offsets
+            ),
+        )
+    got_fixed = acc_fixed.finalize(reports=[(test_seqs, 2)])
+    assert got_fixed.selected_rank == ref_fixed.selected_rank
+    assert got_fixed.criterion == pytest.approx(ref_fixed.criterion, abs=1e-12)
+    np.testing.assert_allclose(
+        got_fixed.select_scores,
+        ref_fixed.select_scores,
+        atol=1e-12,
+        rtol=1e-12,
+    )
+    np.testing.assert_allclose(
+        got_fixed.report_scores[0],
+        ref_fixed.report_scores[0],
+        atol=1e-12,
+        rtol=1e-12,
+    )

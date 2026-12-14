@@ -805,3 +805,56 @@ def test_written_files_follow_the_umask(tmp_path: Path) -> None:
 
     assert stat.S_IMODE(json_path.stat().st_mode) == 0o644
     assert stat.S_IMODE(npz_path.stat().st_mode) == 0o644
+
+
+def test_update_meta_persists_extra_fields_and_embeds_them(
+    tmp_path: Path,
+) -> None:
+    run = RunDir.create(_Config(seed=7), out_root=tmp_path)
+    assert set(run.meta) == META_KEYS
+
+    run.update_meta(fit_device="cpu", worker_count=2)
+
+    assert run.meta["fit_device"] == "cpu"
+    assert run.meta["worker_count"] == 2
+    stored = json.loads((run.path / "meta.json").read_text("utf-8"))
+    assert stored["fit_device"] == "cpu"
+    assert stored["worker_count"] == 2
+    assert RunDir.open(run.path).meta["fit_device"] == "cpu"
+
+    out_path = run.write_json("payload", {"ok": True})
+    doc = json.loads(out_path.read_text("utf-8"))
+    assert doc["_meta"]["fit_device"] == "cpu"
+
+    run.finalize()
+    final_meta = json.loads((run.path / "meta.json").read_text("utf-8"))
+    assert final_meta["fit_device"] == "cpu"
+    assert final_meta["finished_at"] is not None
+
+
+@pytest.mark.parametrize(
+    "key",
+    sorted(META_KEYS | {"config"}),
+    ids=sorted(META_KEYS | {"config"}),
+)
+def test_update_meta_rejects_core_keys(tmp_path: Path, key: str) -> None:
+    run = RunDir.create(_Config(), out_root=tmp_path)
+    before = (run.path / "meta.json").read_text("utf-8")
+
+    with pytest.raises(ValueError, match=r"core|reserved"):
+        run.update_meta(**{key: "tampered"})
+
+    assert (run.path / "meta.json").read_text("utf-8") == before
+
+
+def test_update_meta_rejects_non_json_values_without_mutating(
+    tmp_path: Path,
+) -> None:
+    run = RunDir.create(_Config(), out_root=tmp_path)
+    before = (run.path / "meta.json").read_text("utf-8")
+
+    with pytest.raises(TypeError):
+        run.update_meta(fit_device="cpu", bad=object())
+
+    assert "fit_device" not in run.meta
+    assert (run.path / "meta.json").read_text("utf-8") == before
