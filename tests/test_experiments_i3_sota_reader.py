@@ -1726,3 +1726,166 @@ def test_sharded_aug_suite_subsets_and_stream_loader_caching(
         ],
         atol=1e-5,
     )
+
+
+def test_fit_stage_fail_fast_validation_and_aug_cache_telemetry(
+    tiny_qwen3: LoadedModel,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    eight_layer = _build_eight_layer_qwen3(tiny_qwen3)
+    sources = _synthetic_sources()
+    _patch_fast_i3(eight_layer, sources, monkeypatch)
+    monkeypatch.setattr(i3, "TASKS", ("truth_universal",))
+    monkeypatch.setattr(i3, "REGIMES", ("regime2",))
+    monkeypatch.setattr(i3, "CLEAN_READERS", ("l2_lr",))
+
+    load_called = False
+
+    def spy_load(key: str, **kwargs: Any) -> LoadedModel:
+        nonlocal load_called
+        load_called = True
+        return wrap_model(
+            eight_layer.model, eight_layer.tokenizer, checkpoint=MODELS[key]
+        )
+
+    monkeypatch.setattr(i3, "load_reader_model", spy_load)
+
+    # 1. Negative MAX_AUG_CACHE_BYTES fails before loading model or Phase 1.
+    monkeypatch.setattr(i3, "MAX_AUG_CACHE_BYTES", -1)
+    bad_cap_cfg = i3.Config(
+        stage="fit", model="qwen3-0.6b-base", go="bad-cap", fit_device="cpu"
+    )
+    bad_cap_dir = RunDir.create(bad_cap_cfg, out_root=tmp_path)
+    bad_cap_dir._meta["git_dirty"] = False
+    with pytest.raises(ValueError, match="MAX_AUG_CACHE_BYTES"):
+        i3.run(bad_cap_cfg, bad_cap_dir)
+    assert not load_called
+
+    # 2. Unknown AUG_READERS fails before loading model even on monolithic path.
+    monkeypatch.setattr(i3, "MAX_AUG_CACHE_BYTES", None)
+    monkeypatch.setattr(i3, "AUG_READERS", ("l2_lr_aug", "unknown_probe_aug"))
+    bad_reader_cfg = i3.Config(
+        stage="fit", model="qwen3-0.6b-base", go="bad-reader", fit_device="cpu"
+    )
+    bad_reader_dir = RunDir.create(bad_reader_cfg, out_root=tmp_path)
+    bad_reader_dir._meta["git_dirty"] = False
+    with pytest.raises(ValueError, match="unsupported augmented readers"):
+        i3.run(bad_reader_cfg, bad_reader_dir)
+    assert not load_called
+
+    # 3. EFC disk preflight fails fast BEFORE any shard extraction runs.
+    monkeypatch.setattr(i3, "AUG_READERS", ("l2_lr_aug", "far_efc_aug"))
+    partitions = i3.prepare_partitions(sources)
+    part = partitions["truth_universal"]
+    draw_pairs = i3.draws(part, sizes=((8, 1),), seed=0)[8][0]
+    by_uid = {e.uid: e for e in part.reservoir.examples}
+    uids = [u for pair in draw_pairs for u in pair]
+    tr_conds = i3.training_conditions("truth_universal")
+    chat = i1.chat_format(eight_layer)
+    rendered_aug = [
+        i3.render("truth_universal", c, by_uid[u], chat, seed=0)
+        for u in uids
+        for c in tr_conds
+    ]
+    total_aug_tokens = i3._count_rendered_tokens(eight_layer, rendered_aug)
+    bytes_per_layer = (
+        total_aug_tokens * eight_layer.d_model * np.dtype(np.float32).itemsize
+    )
+    sel_ex = i3._pair_examples(part.selection)
+    sel_conds = i3.selection_conditions("truth_universal")
+    sel_tokens = i3._count_rendered_tokens(
+        eight_layer,
+        [
+            i3.render("truth_universal", c, e, chat, seed=0)
+            for e in sel_ex
+            for c in sel_conds
+        ],
+    )
+    sel_bytes = (
+        eight_layer.n_layers
+        * sel_tokens
+        * eight_layer.d_model
+        * np.dtype(np.float32).itemsize
+    )
+    # Give enough free space for Phase 1 + 2 layers, but NOT 6 EFC layers.
+    tight_free = (
+        i3.DISK_RESERVE_BYTES + max(sel_bytes, 3 * bytes_per_layer) + 4096
+    )
+    usage_cls = type(shutil.disk_usage(tmp_path))
+    monkeypatch.setattr(
+        shutil,
+        "disk_usage",
+        lambda _p: usage_cls(
+            total=tight_free + 1024, used=1024, free=tight_free
+        ),
+    )
+    shard_extract_calls: list[str] = []
+    orig_extract = i3.extract_prompts
+
+    def spy_extract_failfast(
+        loaded: LoadedModel,
+        rendered: Sequence[i1.RenderedText],
+        *,
+        task: str,
+        layers: Sequence[int] | None = None,
+        batch_size: int = 8,
+        cache_path: Path | None = None,
+    ) -> i3.ExtractedPrompts:
+        if cache_path is not None and cache_path.name.startswith("tr_aug_"):
+            shard_extract_calls.append(cache_path.name)
+        return orig_extract(
+            loaded,
+            rendered,
+            task=task,
+            layers=layers,
+            batch_size=batch_size,
+            cache_path=cache_path,
+        )
+
+    monkeypatch.setattr(i3, "extract_prompts", spy_extract_failfast)
+    monkeypatch.setattr(i3, "MAX_AUG_CACHE_BYTES", 2 * bytes_per_layer)
+    enospc_cfg = i3.Config(
+        stage="fit",
+        model="qwen3-0.6b-base",
+        go="efc-failfast",
+        fit_device="cpu",
+    )
+    enospc_dir = RunDir.create(enospc_cfg, out_root=tmp_path)
+    enospc_dir._meta["git_dirty"] = False
+    with pytest.raises(OSError, match="insufficient disk space") as exc_info:
+        i3.run(enospc_cfg, enospc_dir)
+    assert exc_info.value.errno == errno.ENOSPC
+    assert shard_extract_calls == []
+
+    # 4. checks[task]["aug_cache_modes"] records monolithic vs sharded mode.
+    monkeypatch.undo()
+    _patch_fast_i3(eight_layer, sources, monkeypatch)
+    monkeypatch.setattr(i3, "TASKS", ("truth_universal",))
+    monkeypatch.setattr(i3, "REGIMES", ("regime2",))
+    monkeypatch.setattr(i3, "CLEAN_READERS", ("l2_lr",))
+    monkeypatch.setattr(i3, "AUG_READERS", ("l2_lr_aug",))
+    for cap, expected_mode, expected_shard_layers in (
+        (None, "monolithic", 8),
+        (3 * bytes_per_layer, "sharded", 3),
+    ):
+        monkeypatch.setattr(i3, "MAX_AUG_CACHE_BYTES", cap)
+        tel_cfg = i3.Config(
+            stage="fit",
+            model="qwen3-0.6b-base",
+            go=f"tel-{expected_mode}",
+            batch_size=8,
+            fit_device="cpu",
+        )
+        tel_dir = RunDir.create(tel_cfg, out_root=tmp_path)
+        tel_dir._meta["git_dirty"] = False
+        tel_dir._meta["git_sha"] = "deadbeef"
+        i3.run(tel_cfg, tel_dir)
+        checks_doc = tel_dir.read_json("checks")
+        assert isinstance(checks_doc, dict)
+        modes = checks_doc["truth_universal"]["aug_cache_modes"]
+        assert len(modes) == 1
+        assert modes[0]["mode"] == expected_mode
+        assert modes[0]["shard_layers"] == expected_shard_layers
+        assert modes[0]["size"] == 8
+        assert modes[0]["draw_idx"] == 0

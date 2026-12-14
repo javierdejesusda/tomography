@@ -2595,8 +2595,9 @@ def _make_ema_stream_loader(
 
     Tokenizes each `(start, end)` chunk once on first access and replays the
     cached token ids through `loaded.decoder` on subsequent epochs, avoiding
-    repeated tokenization and LM-head projection while preserving exact float32
-    residual activations.
+    repeated tokenization and LM-head projection while preserving float32
+    residual activations without downcasting (bit-exact when sub-batching
+    matches extraction).
 
     Args:
         loaded: Float32 wrapped model.
@@ -2733,6 +2734,7 @@ def _fit_aug_suite_sharded(
     tmp_dir: Path,
     tracked_mmaps: dict[int, Any],
     shard_layers: int,
+    bytes_per_layer: int | None = None,
     labels: NDArray[np.int64],
     pairs: NDArray[np.int64],
     raw_texts: Sequence[str],
@@ -2752,7 +2754,10 @@ def _fit_aug_suite_sharded(
     dict[str, tuple[Float64Array, LayerSpan]],
     dict[str, tuple[SeqScorer | None, TextScorer | None]],
 ]:
-    """Fits `AUG_READERS` via layer-sharded memmaps with exact float32 parity.
+    """Fits `AUG_READERS` via layer-sharded float32 memmaps without downcasting.
+
+    Numerically equivalent to the monolithic `_fit_comparator_suite` path
+    (bit-exact on CPU float64 paths and when forward sub-batching matches).
 
     Args:
         loaded: Float32 wrapped model.
@@ -2762,6 +2767,8 @@ def _fit_aug_suite_sharded(
         tmp_dir: Scratch directory for ephemeral shard memmaps.
         tracked_mmaps: Active memmap registry closed on cleanup.
         shard_layers: Maximum layers per shard memmap (`>= 1`).
+        bytes_per_layer: Optional precomputed single-layer float32 byte count
+            for fail-fast EFC disk preflight before the shard loop.
         labels: Binary training text labels `(n_train,)`.
         pairs: Pair ids of training texts `(n_train,)`.
         raw_texts: Raw training texts for `cluster_pair_folds`.
@@ -2810,6 +2817,14 @@ def _fit_aug_suite_sharded(
     n_layers = loaded.n_layers
     d_model = loaded.d_model
     n_aug_items = len(rendered_aug)
+    if need_efc and bytes_per_layer is not None:
+        efc_layers_preflight = sc._efc_layer_indices(
+            n_layers, max_layers=sc.EFC_LAYERS
+        )
+        _check_disk_space(
+            tmp_dir / "tr_aug_efc.dat",
+            len(efc_layers_preflight) * bytes_per_layer,
+        )
     std_full: dmlt.LayerStandardizer | None = None
     fold_stds_full: list[dmlt.LayerStandardizer] | None = None
 
@@ -4188,6 +4203,14 @@ def _fit_stage(run_dir: RunDir, config: Config, cuda: str | None) -> None:
             "regime2 must be the final active regime so Phase 1 caches can "
             f"be released safely, got {active_regimes!r}"
         )
+    if MAX_AUG_CACHE_BYTES is not None and MAX_AUG_CACHE_BYTES < 0:
+        raise ValueError(
+            f"MAX_AUG_CACHE_BYTES must be >= 0, got {MAX_AUG_CACHE_BYTES}"
+        )
+    if not is_pilot:
+        unknown_aug = sorted(set(AUG_READERS) - _KNOWN_AUG_READERS)
+        if unknown_aug:
+            raise ValueError(f"unsupported augmented readers: {unknown_aug}")
     device = config.fit_device
     if device == "auto":
         device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -4590,14 +4613,8 @@ def _fit_stage(run_dir: RunDir, config: Config, cuda: str | None) -> None:
                         tr_clean_path_full.unlink(missing_ok=True)
 
                         if not is_pilot and AUG_READERS:
-                            if (
-                                MAX_AUG_CACHE_BYTES is not None
-                                and MAX_AUG_CACHE_BYTES < 0
-                            ):
-                                raise ValueError(
-                                    "MAX_AUG_CACHE_BYTES must be >= 0, got "
-                                    f"{MAX_AUG_CACHE_BYTES}"
-                                )
+                            aug_cache_modes: list[dict[str, Any]] = []
+                            checks[task]["aug_cache_modes"] = aug_cache_modes
                             for size, per_size in t_draws.items():
                                 aug_sel_buf: dict[str, list[Float64Array]] = {}
                                 for draw_idx, draw_pairs in enumerate(per_size):
@@ -4666,6 +4683,22 @@ def _fit_stage(run_dir: RunDir, config: Config, cuda: str | None) -> None:
                                         )
                                     )
                                     if tr_aug_bytes <= budget_bytes:
+                                        aug_cache_modes.append(
+                                            {
+                                                "size": int(size),
+                                                "draw_idx": int(draw_idx),
+                                                "mode": "monolithic",
+                                                "shard_layers": int(
+                                                    loaded.n_layers
+                                                ),
+                                                "tr_aug_bytes": int(
+                                                    tr_aug_bytes
+                                                ),
+                                                "budget_bytes": int(
+                                                    budget_bytes
+                                                ),
+                                            }
+                                        )
                                         tr_aug_path = (
                                             tmp_dir / "tr_aug_draw.dat"
                                         )
@@ -4740,6 +4773,22 @@ def _fit_stage(run_dir: RunDir, config: Config, cuda: str | None) -> None:
                                                 // max(1, bytes_per_layer),
                                             ),
                                         )
+                                        aug_cache_modes.append(
+                                            {
+                                                "size": int(size),
+                                                "draw_idx": int(draw_idx),
+                                                "mode": "sharded",
+                                                "shard_layers": int(
+                                                    shard_layers
+                                                ),
+                                                "tr_aug_bytes": int(
+                                                    tr_aug_bytes
+                                                ),
+                                                "budget_bytes": int(
+                                                    budget_bytes
+                                                ),
+                                            }
+                                        )
                                         (
                                             aug_res,
                                             _,
@@ -4752,6 +4801,7 @@ def _fit_stage(run_dir: RunDir, config: Config, cuda: str | None) -> None:
                                             tmp_dir=tmp_dir,
                                             tracked_mmaps=tracked_mmaps,
                                             shard_layers=shard_layers,
+                                            bytes_per_layer=bytes_per_layer,
                                             labels=y_tr,
                                             pairs=p_tr,
                                             raw_texts=raw_tr,

@@ -1556,3 +1556,71 @@ def test_fit_far_efc_train_layer_ids_subset_matches_monolithic() -> None:
         atol=1e-12,
         rtol=1e-12,
     )
+
+
+def test_sharded_comparator_api_validation_errors() -> None:
+    tr_s, tr_y, tr_p, tr_t, sel_s, sel_y, _, _ = _make_synthetic_dataset(
+        seed=73,
+        n_layers=4,
+        d_model=8,
+        n_train_pairs=8,
+        n_sel_pairs=4,
+        n_test_pairs=4,
+        n_renderings=2,
+        min_len=4,
+        max_len=10,
+    )
+    with pytest.raises(ValueError, match="layer_offset"):
+        sota_comparators._validate_layer_offset(-1, 2, 4)
+    with pytest.raises(ValueError, match="exceeds"):
+        sota_comparators._validate_layer_offset(3, 2, 4)
+
+    clean_idx = np.arange(0, tr_s.n_items, 2, dtype=np.int64)
+    std_full = fit_layer_standardizer(tr_s, clean_idx)
+    with pytest.raises(ValueError, match="fold_standardizers length"):
+        fit_logistic_stack(
+            tr_s,
+            tr_y,
+            tr_p,
+            tr_t,
+            sel_s,
+            sel_y,
+            n_train_renderings=2,
+            n_sel_conditions=2,
+            lambdas=(1e-2,),
+            n_folds=3,
+            fold_seed=0,
+            standardizer=std_full,
+            fold_standardizers=[std_full],
+        )
+
+    with pytest.raises(ValueError, match="train_chunk_loader and standardizer"):
+        fit_ema_max(
+            None,
+            tr_y,
+            sel_s,
+            sel_y,
+            n_train_renderings=2,
+            n_sel_conditions=2,
+            lambdas=(1e-2,),
+            epochs=1,
+            standardizer=std_full,
+            train_chunk_loader=None,
+        )
+    with pytest.raises(ValueError, match="train_chunk_loader and standardizer"):
+        fit_ema_max(
+            None,
+            tr_y,
+            sel_s,
+            sel_y,
+            n_train_renderings=2,
+            n_sel_conditions=2,
+            lambdas=(1e-2,),
+            epochs=1,
+            standardizer=None,
+            train_chunk_loader=lambda a, b: (
+                torch.zeros((b - a, 4, 32), dtype=torch.float32),
+                torch.ones((b - a, 4), dtype=torch.bool),
+                torch.full((b - a,), 4, dtype=torch.int64),
+            ),
+        )

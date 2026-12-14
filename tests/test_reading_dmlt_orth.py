@@ -1234,5 +1234,73 @@ def test_dmlt_orth_layer_accumulator_matches_monolithic_fit() -> None:
     incomplete.add_shard(0, first_shard)
     with pytest.raises(ValueError, match=r"overlap|already"):
         incomplete.add_shard(1, first_shard)
+    with pytest.raises(ValueError, match="out of bounds"):
+        incomplete.add_shard(-1, first_shard)
+    with pytest.raises(ValueError, match="out of bounds"):
+        incomplete.add_shard(n_layers - 1, first_shard)
+    bad_d = TokenSequences(
+        data=train_seqs.data[2:3, :, : d_model - 1], offsets=train_seqs.offsets
+    )
+    with pytest.raises(ValueError, match="d_model"):
+        incomplete.add_shard(2, bad_d)
+    bad_n = train_seqs.slice_items([0, 1])
+    bad_n_shard = TokenSequences(data=bad_n.data[2:3], offsets=bad_n.offsets)
+    with pytest.raises(ValueError, match="n_items"):
+        incomplete.add_shard(2, bad_n_shard)
     with pytest.raises(ValueError, match=r"missing|populated"):
         incomplete.finalize()
+
+    # fixed_basis path matches fit_dmlt_orth(..., fixed_basis=...) to 1e-12.
+    clean_idx = np.arange(0, train_seqs.n_items, 2, dtype=np.int64)
+    std_ref = dmlt_orth.fit_layer_standardizer(train_seqs, clean_idx)
+    fixed = dmlt_orth.build_paired_subspace(
+        pool_high, pool_low, std_ref.rms, max_rank=3
+    )
+    ref_fixed = fit_dmlt_orth(
+        train_seqs,
+        y_tr,
+        p_tr,
+        train_texts,
+        sel_seqs,
+        y_sel,
+        n_train_renderings=2,
+        n_sel_conditions=2,
+        fixed_basis=fixed,
+        reports=[(test_seqs, 2)],
+        fold_seed=23,
+    )
+    acc_fixed = dmlt_orth.DMLTOrthLayerAccumulator(
+        n_layers=n_layers,
+        d_model=d_model,
+        labels=y_tr,
+        pairs=p_tr,
+        texts=train_texts,
+        select_seqs=sel_seqs,
+        select_labels=y_sel,
+        n_train_renderings=2,
+        n_sel_conditions=2,
+        fixed_basis=fixed,
+        fold_seed=23,
+    )
+    for l0, l1 in ((0, 2), (2, 5)):
+        acc_fixed.add_shard(
+            l0,
+            TokenSequences(
+                data=train_seqs.data[l0:l1], offsets=train_seqs.offsets
+            ),
+        )
+    got_fixed = acc_fixed.finalize(reports=[(test_seqs, 2)])
+    assert got_fixed.selected_rank == ref_fixed.selected_rank
+    assert got_fixed.criterion == pytest.approx(ref_fixed.criterion, abs=1e-12)
+    np.testing.assert_allclose(
+        got_fixed.select_scores,
+        ref_fixed.select_scores,
+        atol=1e-12,
+        rtol=1e-12,
+    )
+    np.testing.assert_allclose(
+        got_fixed.report_scores[0],
+        ref_fixed.report_scores[0],
+        atol=1e-12,
+        rtol=1e-12,
+    )
