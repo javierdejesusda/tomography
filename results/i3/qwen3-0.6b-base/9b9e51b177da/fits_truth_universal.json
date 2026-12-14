@@ -1,0 +1,128 @@
+{
+  "_meta": {
+    "experiment": "i3",
+    "config_hash": "9b9e51b177da",
+    "seed": 0,
+    "git_sha": "7a3abdafaf08da0845c5c394b5e752bbc82471d9",
+    "git_dirty": false,
+    "device": "cuda:0 (NVIDIA L4)",
+    "platform": "Linux-6.6.159+-x86_64-with-glibc2.39",
+    "versions": {
+      "python": "3.12.3",
+      "tomography": "0.1.0",
+      "torch": "2.14.1+cu130",
+      "transformers": "5.19.0",
+      "numpy": "2.5.4",
+      "scikit-learn": "1.9.1",
+      "datasets": "5.1.0",
+      "peft": "0.21.2",
+      "matplotlib": "3.11.2",
+      "plotly": "7.1.0"
+    },
+    "started_at": "2026-12-14T12:50:04+00:00",
+    "finished_at": null,
+    "fit_device": "cuda",
+    "config": {
+      "experiment": "i3",
+      "model": "qwen3-0.6b-base",
+      "seed": 0,
+      "stage": "pilot",
+      "go": "2026-12-14 user approved L4 pilot",
+      "batch_size": 8,
+      "fit_device": "auto",
+      "base_run": "",
+      "post_run": ""
+    }
+  },
+  "data": {
+    "regime2": {
+      "64": {
+        "0": {
+          "dmlt_orth": {
+            "selected_rank": 3,
+            "stack_lambda": 10.0,
+            "criterion": 0.608642578125
+          },
+          "dmlt_no_orth": {
+            "selected_rank": 0,
+            "stack_lambda": 100.0,
+            "criterion": 0.57373046875
+          },
+          "l2_lr": {
+            "criterion": 0.57049560546875,
+            "layer": 16,
+            "lambda": 0.0001
+          },
+          "layer_mix": {
+            "criterion": 0.56854248046875,
+            "window_start": 16,
+            "window_size": 5,
+            "layer_lambdas": [
+              0.1,
+              0.001,
+              1.0,
+              0.0001,
+              0.001,
+              0.001,
+              1.0,
+              1.0,
+              1.0,
+              0.001,
+              0.0001,
+              1.0,
+              0.001,
+              1.0,
+              0.0001,
+              0.0001,
+              0.0001,
+              0.0001,
+              0.0001,
+              0.0001,
+              0.0001,
+              0.0001,
+              0.0001,
+              0.0001,
+              0.0001,
+              0.0001,
+              0.001,
+              0.01
+            ]
+          },
+          "hallutracer": {
+            "criterion": 0.56512451171875,
+            "layer_lambdas": [
+              0.1,
+              0.001,
+              1.0,
+              0.0001,
+              0.001,
+              0.001,
+              1.0,
+              1.0,
+              1.0,
+              0.001,
+              0.0001,
+              1.0,
+              0.001,
+              1.0,
+              0.0001,
+              0.0001,
+              0.0001,
+              0.0001,
+              0.0001,
+              0.0001,
+              0.0001,
+              0.0001,
+              0.0001,
+              0.0001,
+              0.0001,
+              0.0001,
+              0.001,
+              0.01
+            ]
+          }
+        }
+      }
+    }
+  }
+}

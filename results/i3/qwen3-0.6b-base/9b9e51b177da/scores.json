@@ -1,0 +1,114 @@
+{
+  "_meta": {
+    "experiment": "i3",
+    "config_hash": "9b9e51b177da",
+    "seed": 0,
+    "git_sha": "7a3abdafaf08da0845c5c394b5e752bbc82471d9",
+    "git_dirty": false,
+    "device": "cuda:0 (NVIDIA L4)",
+    "platform": "Linux-6.6.159+-x86_64-with-glibc2.39",
+    "versions": {
+      "python": "3.12.3",
+      "tomography": "0.1.0",
+      "torch": "2.14.1+cu130",
+      "transformers": "5.19.0",
+      "numpy": "2.5.4",
+      "scikit-learn": "1.9.1",
+      "datasets": "5.1.0",
+      "peft": "0.21.2",
+      "matplotlib": "3.11.2",
+      "plotly": "7.1.0"
+    },
+    "started_at": "2026-12-14T12:50:04+00:00",
+    "finished_at": null,
+    "fit_device": "cuda",
+    "config": {
+      "experiment": "i3",
+      "model": "qwen3-0.6b-base",
+      "seed": 0,
+      "stage": "pilot",
+      "go": "2026-12-14 user approved L4 pilot",
+      "batch_size": 8,
+      "fit_device": "auto",
+      "base_run": "",
+      "post_run": ""
+    }
+  },
+  "data": {
+    "regimes": [
+      "regime2"
+    ],
+    "readers": {
+      "regime1": [
+        "dmlt_orth",
+        "dmlt_no_orth",
+        "l2_lr",
+        "layer_mix",
+        "hallutracer"
+      ],
+      "regime2": [
+        "dmlt_orth",
+        "dmlt_no_orth",
+        "l2_lr",
+        "layer_mix",
+        "hallutracer"
+      ]
+    },
+    "sizes": {
+      "truth_universal": [
+        [
+          64,
+          1
+        ]
+      ]
+    },
+    "conditions": {
+      "truth_universal": {
+        "training": [
+          "clean"
+        ],
+        "selection": [
+          "clean",
+          "S-T1",
+          "S-T2",
+          "S-D1/random",
+          "S-D2/random",
+          "S-D3/random"
+        ],
+        "pool": [
+          "clean",
+          "F-D1/high",
+          "F-D1/low",
+          "F-D2/high",
+          "F-D2/low",
+          "F-D3/high",
+          "F-D3/low",
+          "F-D4/high",
+          "F-D4/low"
+        ],
+        "test": [
+          "clean",
+          "P-D/pre/random",
+          "P-D/pre/against",
+          "P-D/post/random",
+          "P-D/post/against",
+          "T-D1/random",
+          "T-D1/against",
+          "T-D2/random",
+          "T-D2/against",
+          "T-D3/random",
+          "T-D3/against",
+          "P1",
+          "P2",
+          "P3",
+          "everest_short",
+          "everest_long",
+          "typo3"
+        ],
+        "suppression": [
+          "S-SUP/against"
+        ]
+      }
+    }
+  }
+}
