@@ -43,6 +43,21 @@ _LIBRARIES = (
 )
 _RESERVED_NAMES = frozenset({"config", "meta"})
 _RESERVED_ARRAY_NAMES = frozenset({"_meta", "file", "allow_pickle"})
+_PROTECTED_META_KEYS = frozenset(
+    {
+        "experiment",
+        "config_hash",
+        "seed",
+        "git_sha",
+        "git_dirty",
+        "device",
+        "platform",
+        "versions",
+        "started_at",
+        "finished_at",
+        "config",
+    }
+)
 
 
 class _TypeMismatchError(Exception):
@@ -590,6 +605,29 @@ class RunDir:
         folder = self.path / "figures"
         folder.mkdir(exist_ok=True)
         return folder / f"{name}.{ext}"
+
+    def update_meta(self, **fields: object) -> None:
+        """Adds or updates opt-in extra metadata fields in `meta.json`.
+
+        Args:
+            **fields: JSON-serializable metadata fields to record alongside the
+                core run metadata.
+
+        Raises:
+            ValueError: If any key collides with core or reserved metadata keys.
+            TypeError: If any field value cannot be represented as JSON.
+        """
+        if not fields:
+            return
+        protected = sorted(_PROTECTED_META_KEYS.intersection(fields))
+        if protected:
+            raise ValueError(
+                f"cannot overwrite core or reserved metadata keys: {protected}"
+            )
+        converted = {key: _to_jsonable(value) for key, value in fields.items()}
+        updated = {**self._meta, **converted}
+        _atomic_write_json(self.path / "meta.json", updated)
+        self._meta = updated
 
     def finalize(self) -> None:
         """Stamps `finished_at` in `meta.json` after a successful run."""

@@ -25,10 +25,12 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from dataclasses import replace
 import datetime
+import errno
 import gc
 import json
 from pathlib import Path
 import re
+import shutil
 import tempfile
 import time
 from types import MappingProxyType
@@ -96,6 +98,7 @@ GO_PLACEHOLDER = "FILL IN"
 FEATURE_DTYPE = torch.float32
 TOKEN_BATCH = 256
 TEST_SCORE_CHUNK = 256
+DISK_RESERVE_BYTES = 2 * 1024**3
 ANALYSIS_RESAMPLES = srs.N_RESAMPLES
 NEURAL_EPOCHS: int | None = None
 MLP_EPOCHS_ABLATION = tr.MLP_EPOCHS
@@ -1598,6 +1601,60 @@ def _verbalizer_token_ids(loaded: LoadedModel) -> tuple[int, int]:
     return 1, 0
 
 
+def _existing_ancestor(path: Path) -> Path:
+    """Returns `path` if it exists, else its nearest existing ancestor."""
+    cur = path
+    while not cur.exists():
+        parent = cur.parent
+        if parent == cur:
+            break
+        cur = parent
+    return cur
+
+
+def _available_cache_bytes(
+    cache_dir: Path, *, reserve_bytes: int = DISK_RESERVE_BYTES
+) -> int:
+    """Returns usable free scratch bytes at `cache_dir` after a reserve."""
+    if reserve_bytes < 0:
+        raise ValueError(f"reserve_bytes must be >= 0, got {reserve_bytes}")
+    free = int(shutil.disk_usage(_existing_ancestor(cache_dir)).free)
+    return max(0, free - int(reserve_bytes))
+
+
+def _check_disk_space(
+    path: Path,
+    required_bytes: int,
+    *,
+    reserve_bytes: int = DISK_RESERVE_BYTES,
+) -> None:
+    """Raises `OSError(ENOSPC)` if `path` lacks `required_bytes + reserve`."""
+    if required_bytes < 0:
+        raise ValueError(f"required_bytes must be >= 0, got {required_bytes}")
+    if reserve_bytes < 0:
+        raise ValueError(f"reserve_bytes must be >= 0, got {reserve_bytes}")
+    free = int(shutil.disk_usage(_existing_ancestor(path.parent)).free)
+    if free < required_bytes + reserve_bytes:
+        raise OSError(
+            errno.ENOSPC,
+            f"insufficient disk space for {path}: need {required_bytes} bytes "
+            f"(+ {reserve_bytes} reserve), only {free} bytes free",
+            str(path),
+        )
+
+
+def _count_rendered_tokens(
+    loaded: LoadedModel, rendered: Sequence[RenderedText]
+) -> int:
+    """Counts total encoded tokens across `rendered` using right padding."""
+    total_tokens = 0
+    for first in range(0, len(rendered), TOKEN_BATCH):
+        pre_texts = [r.text for r in rendered[first : first + TOKEN_BATCH]]
+        enc_pre = loaded.encode(pre_texts, padding_side="right")
+        total_tokens += sum(int(ln) for ln in enc_pre.lengths)
+    return total_tokens
+
+
 def _close_memmap(arr: Any) -> None:
     """Explicitly closes an open NumPy memmap handle (Windows-safe)."""
     cur = arr
@@ -1675,6 +1732,10 @@ class ExtractedPrompts:
         total = int(new_offsets[-1])
         out_mm: np.memmap[Any, np.dtype[np.float32]] | None = None
         if cache_path is not None:
+            required_bytes = (
+                n_layers * total * d_model * np.dtype(np.float32).itemsize
+            )
+            _check_disk_space(cache_path, required_bytes)
             cache_path.parent.mkdir(parents=True, exist_ok=True)
             out_mm = np.memmap(
                 cache_path,
@@ -1769,11 +1830,15 @@ def extract_prompts(
     full_mm: np.memmap[Any, np.dtype[np.float32]] | None = None
     total_tokens = 0
     if cache_path is not None:
+        total_tokens = _count_rendered_tokens(loaded, rendered)
+        required_bytes = (
+            len(layer_ids)
+            * total_tokens
+            * loaded.d_model
+            * np.dtype(np.float32).itemsize
+        )
+        _check_disk_space(cache_path, required_bytes)
         cache_path.parent.mkdir(parents=True, exist_ok=True)
-        for first in range(0, len(rendered), TOKEN_BATCH):
-            pre_texts = [r.text for r in rendered[first : first + TOKEN_BATCH]]
-            enc_pre = loaded.encode(pre_texts, padding_side="right")
-            total_tokens += sum(int(ln) for ln in enc_pre.lengths)
         full_mm = np.memmap(
             cache_path,
             dtype=np.float32,
@@ -2013,6 +2078,10 @@ def _pack_text_major(
     total = int(offsets[-1])
     out_mm: np.memmap[Any, np.dtype[np.float32]] | None = None
     if cache_path is not None:
+        required_bytes = (
+            n_layers * total * d_model * np.dtype(np.float32).itemsize
+        )
+        _check_disk_space(cache_path, required_bytes)
         cache_path.parent.mkdir(parents=True, exist_ok=True)
         out_mm = np.memmap(
             cache_path,
@@ -2089,10 +2158,10 @@ def _mlp_ablation_scorer(device: str) -> tr.LayerScorer:
     return score
 
 
-def _neural_kwargs(default_epochs: int) -> dict[str, int]:
+def _neural_epochs(default_epochs: int) -> int:
     if NEURAL_EPOCHS is None:
-        return {"epochs": default_epochs}
-    return {"epochs": NEURAL_EPOCHS}
+        return default_epochs
+    return NEURAL_EPOCHS
 
 
 def _make_dmlt_scorer(fit: dmlt.DMLTOrthFit) -> SeqScorer:
@@ -2823,7 +2892,7 @@ def _fit_comparator_suite(
                 lambdas=NEURAL_LAMBDAS,
                 seed=seed,
                 device=device,
-                **_neural_kwargs(60),
+                epochs=_neural_epochs(60),
             ),
         )
     if f"multimax{suffix}" in wanted:
@@ -2842,7 +2911,7 @@ def _fit_comparator_suite(
                 lambdas=NEURAL_LAMBDAS,
                 seed=seed,
                 device=device,
-                **_neural_kwargs(50),
+                epochs=_neural_epochs(50),
             ),
         )
     if f"rolling_mean_attention{suffix}" in wanted:
@@ -2861,7 +2930,7 @@ def _fit_comparator_suite(
                 lambdas=NEURAL_LAMBDAS,
                 seed=seed,
                 device=device,
-                **_neural_kwargs(50),
+                epochs=_neural_epochs(50),
             ),
         )
     if f"ema_max{suffix}" in wanted:
@@ -2878,7 +2947,7 @@ def _fit_comparator_suite(
                 lambdas=NEURAL_LAMBDAS,
                 seed=seed,
                 device=device,
-                **_neural_kwargs(50),
+                epochs=_neural_epochs(50),
             ),
         )
     if f"goodfire_rolling_max{suffix}" in wanted:
@@ -2911,7 +2980,7 @@ def _fit_comparator_suite(
                 lambdas=NEURAL_LAMBDAS,
                 seed=seed,
                 device=device,
-                **_neural_kwargs(50),
+                epochs=_neural_epochs(50),
             ),
         )
     if f"far_efc{suffix}" in wanted:
@@ -2930,7 +2999,7 @@ def _fit_comparator_suite(
                 lambdas=NEURAL_LAMBDAS,
                 seed=seed,
                 device=device,
-                **_neural_kwargs(50),
+                epochs=_neural_epochs(50),
             ),
         )
     if suffix == "_aug" and "care" in wanted:
@@ -2948,7 +3017,7 @@ def _fit_comparator_suite(
                 vrex_betas=CARE_VREX_BETAS,
                 seed=seed,
                 device=device,
-                **_neural_kwargs(80),
+                epochs=_neural_epochs(80),
             ),
         )
     if f"tfidf{suffix}" in wanted:
@@ -3395,13 +3464,21 @@ def _run_ood_lodo(
 def _fit_stage(run_dir: RunDir, config: Config, cuda: str | None) -> None:
     t_start = time.perf_counter()
     is_pilot = config.stage == "pilot"
+    active_regimes: tuple[Regime, ...] = ("regime2",) if is_pilot else REGIMES
+    if "regime2" in active_regimes and active_regimes[-1] != "regime2":
+        raise ValueError(
+            "regime2 must be the final active regime so Phase 1 caches can "
+            f"be released safely, got {active_regimes!r}"
+        )
+    device = config.fit_device
+    if device == "auto":
+        device = "cuda" if torch.cuda.is_available() else "cpu"
+    run_dir.update_meta(fit_device=device)
+
     sources = load_sources()
     partitions = prepare_partitions(sources)
     run_dir.write_json("partitions", _partition_record(partitions, sources))
     tasks: tuple[TaskName, ...] = (PILOT_TASK,) if is_pilot else TASKS
-    device = config.fit_device
-    if device == "auto":
-        device = "cuda" if torch.cuda.is_available() else "cpu"
 
     loaded = load_reader_model(config.model)
     chat = i1.chat_format(loaded)
@@ -3492,9 +3569,6 @@ def _fit_stage(run_dir: RunDir, config: Config, cuda: str | None) -> None:
             test_labels = np.array([e.label for e in test_ex], dtype=np.int64)
             min_size = min(t_draws)
             max_size = max(t_draws)
-            active_regimes: tuple[Regime, ...] = (
-                ("regime2",) if is_pilot else REGIMES
-            )
 
             predictors: list[_FittedPredictor] = []
             steering_dirs: dict[str, tuple[Float64Array, LayerSpan]] = {}

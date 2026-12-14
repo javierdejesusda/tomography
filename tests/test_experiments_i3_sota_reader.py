@@ -2,9 +2,11 @@
 
 from collections.abc import Sequence
 import copy
+import errno
 import gc
 import json
 from pathlib import Path
+import shutil
 import tempfile
 from typing import Any
 
@@ -1242,3 +1244,123 @@ def test_fit_stage_phase_split_disk_footprint_and_mmap_tracking(
         assert f"regime2.test.{size}.care" in arrays
         assert f"regime2.test.{size}.tfidf_aug" in arrays
     assert "regime2.test.4.shuffled" in arrays
+
+
+def test_disk_space_preflight_blocks_memmap_allocations(
+    tiny_qwen3_long: LoadedModel,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    usage_cls = type(shutil.disk_usage(tmp_path))
+
+    def fake_usage(free_bytes: int) -> Any:
+        return lambda _p: usage_cls(
+            total=free_bytes + 1024, used=1024, free=free_bytes
+        )
+
+    # Reserve subtraction, non-existent child path, clamping, and validation.
+    nested = tmp_path / "does_not_exist" / "leaf"
+    monkeypatch.setattr(shutil, "disk_usage", fake_usage(10_000))
+    assert i3._available_cache_bytes(nested, reserve_bytes=4_000) == 6_000
+    assert i3._available_cache_bytes(nested, reserve_bytes=20_000) == 0
+    with pytest.raises(ValueError, match="reserve_bytes"):
+        i3._available_cache_bytes(tmp_path, reserve_bytes=-1)
+
+    i3._check_disk_space(nested / "ok.dat", 6_000, reserve_bytes=4_000)
+    with pytest.raises(OSError, match="insufficient disk space") as exc_info:
+        i3._check_disk_space(nested / "big.dat", 6_001, reserve_bytes=4_000)
+    assert exc_info.value.errno == errno.ENOSPC
+    assert not nested.exists()
+
+    with pytest.raises(ValueError, match="required_bytes"):
+        i3._check_disk_space(tmp_path / "x.dat", -1)
+
+    # All three np.memmap call sites must raise ENOSPC before creating a file.
+    chat = ChatFormat("plain")
+    examples = tuple(_synthetic_truth_atomic(n_per_topic=2)[:4])
+    rendered = [
+        i3.render("truth_universal", i3.Condition("test"), ex, chat)
+        for ex in examples
+    ]
+    ext_ram = i3.extract_prompts(
+        tiny_qwen3_long, rendered, task="truth_universal", batch_size=2
+    )
+    r2_ram = ext_ram.as_regime2()
+
+    tight_free = i3.DISK_RESERVE_BYTES + 4
+    monkeypatch.setattr(shutil, "disk_usage", fake_usage(tight_free))
+
+    ext_path = tmp_path / "blocked_extract.dat"
+    with pytest.raises(OSError, match="insufficient disk space") as err_ext:
+        i3.extract_prompts(
+            tiny_qwen3_long,
+            rendered,
+            task="truth_universal",
+            batch_size=2,
+            cache_path=ext_path,
+        )
+    assert err_ext.value.errno == errno.ENOSPC
+    assert not ext_path.exists()
+
+    r1_path = tmp_path / "blocked_r1.dat"
+    with pytest.raises(OSError, match="insufficient disk space") as err_r1:
+        ext_ram.as_regime1(cache_path=r1_path)
+    assert err_r1.value.errno == errno.ENOSPC
+    assert not r1_path.exists()
+
+    pack_path = tmp_path / "blocked_pack.dat"
+    with pytest.raises(OSError, match="insufficient disk space") as err_pack:
+        i3._pack_text_major([r2_ram], cache_path=pack_path)
+    assert err_pack.value.errno == errno.ENOSPC
+    assert not pack_path.exists()
+
+
+def test_fit_stage_rejects_regime2_not_last(
+    tiny_qwen3_long: LoadedModel,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sources = _synthetic_sources()
+    _patch_fast_i3(tiny_qwen3_long, sources, monkeypatch)
+    monkeypatch.setattr(i3, "TASKS", ("truth_universal",))
+    monkeypatch.setattr(i3, "REGIMES", ("regime2", "regime1"))
+
+    fit_cfg = i3.Config(
+        stage="fit",
+        model="qwen3-0.6b-base",
+        go="regime-order-check",
+        batch_size=4,
+        fit_device="cpu",
+    )
+    fdir = RunDir.create(fit_cfg, out_root=tmp_path)
+    fdir._meta["git_dirty"] = False
+    fdir._meta["git_sha"] = "deadbeef"
+    with pytest.raises(ValueError, match="regime2"):
+        i3.run(fit_cfg, fdir)
+
+
+def test_fit_stage_records_resolved_fit_device_in_meta(
+    tiny_qwen3_long: LoadedModel,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sources = _synthetic_sources()
+    _patch_fast_i3(tiny_qwen3_long, sources, monkeypatch)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+
+    pilot_cfg = i3.Config(
+        stage="pilot",
+        model="qwen3-0.6b-base",
+        go="meta-fit-device",
+        batch_size=4,
+        fit_device="auto",
+    )
+    pdir = RunDir.create(pilot_cfg, out_root=tmp_path)
+    pdir._meta["git_dirty"] = False
+    i3.run(pilot_cfg, pdir)
+
+    meta = json.loads((pdir.path / "meta.json").read_text("utf-8"))
+    assert meta["fit_device"] == "cpu"
+    assert pdir.meta["fit_device"] == "cpu"
+    part_doc = json.loads((pdir.path / "partitions.json").read_text("utf-8"))
+    assert part_doc["_meta"]["fit_device"] == "cpu"
