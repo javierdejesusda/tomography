@@ -925,3 +925,634 @@ def test_logistic_stack_layer_chunk_parity_and_validation() -> None:
             fold_seed=0,
             layer_chunk=0,
         )
+
+
+def test_fit_ema_max_batches_all_lambdas_in_one_pass_and_matches_single_lambda(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tr_s, tr_y, _, _, sel_s, sel_y, te_s, _ = _make_synthetic_dataset(
+        seed=43,
+        n_layers=4,
+        d_model=8,
+        n_train_pairs=10,
+        n_sel_pairs=6,
+        n_test_pairs=6,
+        n_renderings=2,
+        min_len=4,
+        max_len=14,
+    )
+    lambdas = (1e-3, 1e-2, 1e-1)
+    chunk_size = 12
+    epochs = 6
+    n_chunks = (tr_s.n_items + chunk_size - 1) // chunk_size
+
+    singles = [
+        fit_ema_max(
+            tr_s,
+            tr_y,
+            sel_s,
+            sel_y,
+            n_train_renderings=2,
+            n_sel_conditions=2,
+            reports=[(te_s, 2)],
+            lambdas=(lam,),
+            epochs=epochs,
+            chunk_size=chunk_size,
+        )
+        for lam in lambdas
+    ]
+    best_single = singles[0]
+    for cand in singles[1:]:
+        c_lam = float(cand.params["lambda"])
+        b_lam = float(best_single.params["lambda"])
+        if (cand.criterion > best_single.criterion + 1e-12) or (
+            abs(cand.criterion - best_single.criterion) <= 1e-12
+            and c_lam > b_lam + 1e-12
+        ):
+            best_single = cand
+
+    orig_pad = sota_comparators._pad_selected_layers_chunk
+    chunk_calls = 0
+
+    def spy_pad(*args: object, **kwargs: object) -> object:
+        nonlocal chunk_calls
+        chunk_calls += 1
+        return orig_pad(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(sota_comparators, "_pad_selected_layers_chunk", spy_pad)
+    batched = fit_ema_max(
+        tr_s,
+        tr_y,
+        sel_s,
+        sel_y,
+        n_train_renderings=2,
+        n_sel_conditions=2,
+        reports=[(te_s, 2)],
+        lambdas=lambdas,
+        epochs=epochs,
+        chunk_size=chunk_size,
+    )
+
+    assert chunk_calls == n_chunks * epochs
+    assert batched.params == best_single.params
+    assert batched.criterion == pytest.approx(best_single.criterion, abs=1e-12)
+    np.testing.assert_allclose(
+        batched.select_scores, best_single.select_scores, atol=1e-12, rtol=1e-12
+    )
+    np.testing.assert_allclose(
+        batched.report_scores[0],
+        best_single.report_scores[0],
+        atol=1e-12,
+        rtol=1e-12,
+    )
+    assert batched.layer_weights is not None
+    assert best_single.layer_weights is not None
+    np.testing.assert_allclose(
+        batched.layer_weights, best_single.layer_weights, atol=1e-12, rtol=1e-12
+    )
+
+    # Single-batch fast path (n_items <= chunk_size) also matches single-lambda.
+    chunk_calls = 0
+    batched_full = fit_ema_max(
+        tr_s,
+        tr_y,
+        sel_s,
+        sel_y,
+        n_train_renderings=2,
+        n_sel_conditions=2,
+        reports=[(te_s, 2)],
+        lambdas=lambdas,
+        epochs=epochs,
+        chunk_size=1000,
+    )
+    assert chunk_calls == 1
+    singles_full = [
+        fit_ema_max(
+            tr_s,
+            tr_y,
+            sel_s,
+            sel_y,
+            n_train_renderings=2,
+            n_sel_conditions=2,
+            reports=[(te_s, 2)],
+            lambdas=(lam,),
+            epochs=epochs,
+            chunk_size=1000,
+        )
+        for lam in lambdas
+    ]
+    best_full = singles_full[0]
+    for cand in singles_full[1:]:
+        if (cand.criterion > best_full.criterion + 1e-12) or (
+            abs(cand.criterion - best_full.criterion) <= 1e-12
+            and float(cand.params["lambda"])
+            > float(best_full.params["lambda"]) + 1e-12
+        ):
+            best_full = cand
+    assert batched_full.params == best_full.params
+    np.testing.assert_allclose(
+        batched_full.select_scores,
+        best_full.select_scores,
+        atol=1e-12,
+        rtol=1e-12,
+    )
+
+
+def test_fit_ema_max_streaming_chunk_loader_matches_train_seqs() -> None:
+    tr_s, tr_y, _, _, sel_s, sel_y, te_s, _ = _make_synthetic_dataset(
+        seed=47,
+        n_layers=4,
+        d_model=8,
+        n_train_pairs=10,
+        n_sel_pairs=6,
+        n_test_pairs=6,
+        n_renderings=2,
+        min_len=4,
+        max_len=14,
+    )
+    lambdas = (1e-3, 1e-2, 1e-1)
+    chunk_size = 12
+    epochs = 6
+    n_chunks = (tr_s.n_items + chunk_size - 1) // chunk_size
+    std = fit_layer_standardizer(tr_s, np.arange(0, tr_s.n_items, 2))
+    ref = fit_ema_max(
+        tr_s,
+        tr_y,
+        sel_s,
+        sel_y,
+        n_train_renderings=2,
+        n_sel_conditions=2,
+        reports=[(te_s, 2)],
+        lambdas=lambdas,
+        epochs=epochs,
+        chunk_size=chunk_size,
+    )
+
+    loader_calls = 0
+
+    def raw_chunk_loader(
+        start: int, end: int
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        nonlocal loader_calls
+        loader_calls += 1
+        n_chunk = end - start
+        lengths = tr_s.offsets[start + 1 : end + 1] - tr_s.offsets[start:end]
+        t_max = int(lengths.max())
+        x_np = np.zeros(
+            (n_chunk, t_max, tr_s.n_layers * tr_s.d_model), dtype=np.float32
+        )
+        m_np = np.zeros((n_chunk, t_max), dtype=bool)
+        tok_a = int(tr_s.offsets[start])
+        tok_b = int(tr_s.offsets[end])
+        for layer_i in range(tr_s.n_layers):
+            c0 = layer_i * tr_s.d_model
+            c1 = c0 + tr_s.d_model
+            layer_slice = tr_s.data[layer_i, tok_a:tok_b, :]
+            for i in range(n_chunk):
+                a = int(tr_s.offsets[start + i]) - tok_a
+                b = int(tr_s.offsets[start + i + 1]) - tok_a
+                x_np[i, : b - a, c0:c1] = layer_slice[a:b]
+                if layer_i == 0:
+                    m_np[i, : b - a] = True
+        return (
+            torch.as_tensor(x_np, dtype=torch.float32),
+            torch.as_tensor(m_np, dtype=torch.bool),
+            torch.as_tensor(lengths, dtype=torch.int64),
+        )
+
+    streamed = fit_ema_max(
+        None,
+        tr_y,
+        sel_s,
+        sel_y,
+        n_train_renderings=2,
+        n_sel_conditions=2,
+        reports=[(te_s, 2)],
+        lambdas=lambdas,
+        epochs=epochs,
+        chunk_size=chunk_size,
+        standardizer=std,
+        train_chunk_loader=raw_chunk_loader,
+    )
+
+    assert loader_calls == n_chunks * epochs
+    assert streamed.params == ref.params
+    assert streamed.criterion == pytest.approx(ref.criterion, abs=1e-12)
+    np.testing.assert_allclose(
+        streamed.select_scores, ref.select_scores, atol=1e-12, rtol=1e-12
+    )
+    np.testing.assert_allclose(
+        streamed.report_scores[0], ref.report_scores[0], atol=1e-12, rtol=1e-12
+    )
+    assert streamed.layer_weights is not None
+    assert ref.layer_weights is not None
+    np.testing.assert_allclose(
+        streamed.layer_weights, ref.layer_weights, atol=1e-12, rtol=1e-12
+    )
+
+    with pytest.raises(ValueError, match=r"train_seqs|train_chunk_loader"):
+        fit_ema_max(
+            None,
+            tr_y,
+            sel_s,
+            sel_y,
+            n_train_renderings=2,
+            n_sel_conditions=2,
+        )
+
+
+def test_anchor_comparators_single_token_with_precomputed_std() -> None:
+    tr_s, tr_y, tr_p, tr_t, sel_s, sel_y, te_s, _ = _make_synthetic_dataset(
+        seed=53,
+        n_layers=6,
+        d_model=10,
+        n_train_pairs=12,
+        n_sel_pairs=8,
+        n_test_pairs=8,
+        n_renderings=2,
+        min_len=4,
+        max_len=12,
+    )
+    std = fit_layer_standardizer(tr_s, np.arange(0, tr_s.n_items, 2))
+    last_only = TokenSequences.from_single_token(tr_s.last_tokens_f32())
+
+    from tomography.reading import multireadout as mr
+    from tomography.reading.invariance import pair_matrix
+
+    folds = mr.cluster_pair_folds(pair_matrix(tr_p), tr_t, n_folds=3, seed=11)
+    fold_stds = [fit_layer_standardizer(tr_s, fit_t * 2) for fit_t, _ in folds]
+
+    pairs_to_check = [
+        (
+            fit_l2_lr(
+                tr_s,
+                tr_y,
+                sel_s,
+                sel_y,
+                n_train_renderings=2,
+                n_sel_conditions=2,
+                reports=[(te_s, 2)],
+                lambdas=(1e-2, 1e-1),
+            ),
+            fit_l2_lr(
+                last_only,
+                tr_y,
+                sel_s,
+                sel_y,
+                n_train_renderings=2,
+                n_sel_conditions=2,
+                reports=[(te_s, 2)],
+                lambdas=(1e-2, 1e-1),
+                standardizer=std,
+            ),
+        ),
+        (
+            fit_diff_mean(
+                tr_s,
+                tr_y,
+                sel_s,
+                sel_y,
+                n_train_renderings=2,
+                n_sel_conditions=2,
+                reports=[(te_s, 2)],
+            ),
+            fit_diff_mean(
+                last_only,
+                tr_y,
+                sel_s,
+                sel_y,
+                n_train_renderings=2,
+                n_sel_conditions=2,
+                reports=[(te_s, 2)],
+                standardizer=std,
+            ),
+        ),
+        (
+            fit_layer_mix(
+                tr_s,
+                tr_y,
+                sel_s,
+                sel_y,
+                n_train_renderings=2,
+                n_sel_conditions=2,
+                reports=[(te_s, 2)],
+                lambdas=(1e-2, 1e-1),
+            ),
+            fit_layer_mix(
+                last_only,
+                tr_y,
+                sel_s,
+                sel_y,
+                n_train_renderings=2,
+                n_sel_conditions=2,
+                reports=[(te_s, 2)],
+                lambdas=(1e-2, 1e-1),
+                standardizer=std,
+            ),
+        ),
+        (
+            fit_hallutracer(
+                tr_s,
+                tr_y,
+                sel_s,
+                sel_y,
+                n_train_renderings=2,
+                n_sel_conditions=2,
+                reports=[(te_s, 2)],
+                lambdas=(1e-2, 1e-1),
+            ),
+            fit_hallutracer(
+                last_only,
+                tr_y,
+                sel_s,
+                sel_y,
+                n_train_renderings=2,
+                n_sel_conditions=2,
+                reports=[(te_s, 2)],
+                lambdas=(1e-2, 1e-1),
+                standardizer=std,
+            ),
+        ),
+        (
+            fit_logistic_stack(
+                tr_s,
+                tr_y,
+                tr_p,
+                tr_t,
+                sel_s,
+                sel_y,
+                n_train_renderings=2,
+                n_sel_conditions=2,
+                reports=[(te_s, 2)],
+                lambdas=(1e-2, 1e-1),
+                n_folds=3,
+                fold_seed=11,
+            ),
+            fit_logistic_stack(
+                last_only,
+                tr_y,
+                tr_p,
+                tr_t,
+                sel_s,
+                sel_y,
+                n_train_renderings=2,
+                n_sel_conditions=2,
+                reports=[(te_s, 2)],
+                lambdas=(1e-2, 1e-1),
+                n_folds=3,
+                fold_seed=11,
+                standardizer=std,
+                fold_standardizers=fold_stds,
+            ),
+        ),
+        (
+            fit_care(
+                tr_s,
+                tr_y,
+                sel_s,
+                sel_y,
+                n_train_renderings=2,
+                n_sel_conditions=2,
+                reports=[(te_s, 2)],
+                lambdas=(1e-2,),
+                vrex_betas=(1.0,),
+                epochs=5,
+                seed=7,
+            ),
+            fit_care(
+                last_only,
+                tr_y,
+                sel_s,
+                sel_y,
+                n_train_renderings=2,
+                n_sel_conditions=2,
+                reports=[(te_s, 2)],
+                lambdas=(1e-2,),
+                vrex_betas=(1.0,),
+                epochs=5,
+                seed=7,
+                standardizer=std,
+            ),
+        ),
+    ]
+
+    for ref, got in pairs_to_check:
+        assert got.params == ref.params, ref.name
+        assert got.criterion == pytest.approx(ref.criterion, abs=1e-12), (
+            ref.name
+        )
+        np.testing.assert_allclose(
+            got.select_scores, ref.select_scores, atol=1e-12, rtol=1e-12
+        )
+        np.testing.assert_allclose(
+            got.report_scores[0], ref.report_scores[0], atol=1e-12, rtol=1e-12
+        )
+        np.testing.assert_allclose(
+            got.score_sequences(te_s),
+            ref.score_sequences(te_s),
+            atol=1e-12,
+            rtol=1e-12,
+        )
+
+
+def test_single_layer_poolers_layer_offset_shards_match_monolithic() -> None:
+    tr_s, tr_y, _, _, sel_s, sel_y, te_s, _ = _make_synthetic_dataset(
+        seed=59,
+        n_layers=6,
+        d_model=8,
+        n_train_pairs=10,
+        n_sel_pairs=6,
+        n_test_pairs=6,
+        n_renderings=2,
+        min_len=4,
+        max_len=14,
+    )
+    shards = ((0, 2), (2, 4), (4, 6))
+    std_full = fit_layer_standardizer(tr_s, np.arange(0, tr_s.n_items, 2))
+
+    builders = [
+        (
+            "attention_probe",
+            lambda sq, lo, sd: fit_attention_probe(
+                sq,
+                tr_y,
+                sel_s,
+                sel_y,
+                n_train_renderings=2,
+                n_sel_conditions=2,
+                reports=[(te_s, 2)],
+                lambdas=(1e-2, 1e-1),
+                epochs=5,
+                seed=7,
+                layer_offset=lo,
+                standardizer=sd,
+            ),
+        ),
+        (
+            "multimax",
+            lambda sq, lo, sd: fit_multimax(
+                sq,
+                tr_y,
+                sel_s,
+                sel_y,
+                n_train_renderings=2,
+                n_sel_conditions=2,
+                reports=[(te_s, 2)],
+                mlp_width=12,
+                n_heads=3,
+                lambdas=(1e-2, 1e-1),
+                epochs=5,
+                seed=7,
+                layer_offset=lo,
+                standardizer=sd,
+            ),
+        ),
+        (
+            "rolling_mean_attention",
+            lambda sq, lo, sd: fit_rolling_mean_attention(
+                sq,
+                tr_y,
+                sel_s,
+                sel_y,
+                n_train_renderings=2,
+                n_sel_conditions=2,
+                reports=[(te_s, 2)],
+                mlp_width=12,
+                n_heads=3,
+                lambdas=(1e-2, 1e-1),
+                epochs=5,
+                seed=7,
+                layer_offset=lo,
+                standardizer=sd,
+            ),
+        ),
+        (
+            "goodfire_rolling_max",
+            lambda sq, lo, sd: fit_goodfire_rolling_max(
+                sq,
+                tr_y,
+                sel_s,
+                sel_y,
+                n_train_renderings=2,
+                n_sel_conditions=2,
+                reports=[(te_s, 2)],
+                lambdas=(1e-2, 1e-1),
+                layer_offset=lo,
+                standardizer=sd,
+            ),
+        ),
+        (
+            "goodfire_cov_span",
+            lambda sq, lo, sd: fit_goodfire_cov_span(
+                sq,
+                tr_y,
+                sel_s,
+                sel_y,
+                n_train_renderings=2,
+                n_sel_conditions=2,
+                reports=[(te_s, 2)],
+                rank=4,
+                lambdas=(1e-2, 1e-1),
+                epochs=5,
+                seed=7,
+                layer_offset=lo,
+                standardizer=sd,
+            ),
+        ),
+    ]
+
+    for name, fn_build in builders:
+        ref = fn_build(tr_s, 0, None)
+        shard_fits = []
+        for l0, l1 in shards:
+            shard_sq = TokenSequences(
+                data=tr_s.data[l0:l1], offsets=tr_s.offsets
+            )
+            shard_std = sota_comparators.LayerStandardizer(
+                mean=std_full.mean[l0:l1], rms=std_full.rms[l0:l1]
+            )
+            shard_fits.append(fn_build(shard_sq, l0, shard_std))
+        merged = sota_comparators.merge_single_layer_fits(shard_fits)
+
+        assert merged.params == ref.params, name
+        assert merged.criterion == pytest.approx(ref.criterion, abs=1e-12), name
+        np.testing.assert_allclose(
+            merged.select_scores, ref.select_scores, atol=1e-12, rtol=1e-12
+        )
+        np.testing.assert_allclose(
+            merged.report_scores[0],
+            ref.report_scores[0],
+            atol=1e-12,
+            rtol=1e-12,
+        )
+        np.testing.assert_allclose(
+            merged.score_sequences(te_s),
+            ref.score_sequences(te_s),
+            atol=1e-12,
+            rtol=1e-12,
+        )
+
+
+def test_fit_far_efc_train_layer_ids_subset_matches_monolithic() -> None:
+    tr_s, tr_y, _, _, sel_s, sel_y, te_s, _ = _make_synthetic_dataset(
+        seed=61,
+        n_layers=10,
+        d_model=8,
+        n_train_pairs=10,
+        n_sel_pairs=6,
+        n_test_pairs=6,
+        n_renderings=2,
+        min_len=4,
+        max_len=14,
+    )
+    efc_layers = sota_comparators._efc_layer_indices(10)
+    assert len(efc_layers) == 6
+
+    ref = fit_far_efc(
+        tr_s,
+        tr_y,
+        sel_s,
+        sel_y,
+        n_train_renderings=2,
+        n_sel_conditions=2,
+        reports=[(te_s, 2)],
+        d_proj=8,
+        n_factors=8,
+        lambdas=(1e-2, 1e-1),
+        epochs=5,
+        seed=13,
+    )
+    tr_sub = TokenSequences(
+        data=tr_s.data[list(efc_layers)], offsets=tr_s.offsets
+    )
+    got = fit_far_efc(
+        tr_sub,
+        tr_y,
+        sel_s,
+        sel_y,
+        n_train_renderings=2,
+        n_sel_conditions=2,
+        reports=[(te_s, 2)],
+        d_proj=8,
+        n_factors=8,
+        lambdas=(1e-2, 1e-1),
+        epochs=5,
+        seed=13,
+        train_layer_ids=efc_layers,
+    )
+
+    assert got.params == ref.params
+    assert got.params["layers"] == list(efc_layers)
+    assert got.criterion == pytest.approx(ref.criterion, abs=1e-12)
+    np.testing.assert_allclose(
+        got.select_scores, ref.select_scores, atol=1e-12, rtol=1e-12
+    )
+    np.testing.assert_allclose(
+        got.report_scores[0], ref.report_scores[0], atol=1e-12, rtol=1e-12
+    )
+    np.testing.assert_allclose(
+        got.score_sequences(te_s),
+        ref.score_sequences(te_s),
+        atol=1e-12,
+        rtol=1e-12,
+    )
