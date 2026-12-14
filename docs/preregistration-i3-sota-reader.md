@@ -673,6 +673,53 @@ Deviations: none at the time of writing.
   fallback `ftol=0.0`, with a 32-seed regression test and independent code
   review approval.
 
+### 2026-12-14 - Pre-Stage-A disk, telemetry, and sharded augmented-suite hardening
+
+- **Results seen at time of entry:** zero GPU or empirical reader results. Only
+  CPU unit/integration tests and zero-GPU float32 activation disk-sizing
+  measurements (at `main` @ `12369e2e`) have been run.
+- **Why:** Zero-GPU float32 disk sizing across all 8 Stage A-D checkpoints
+  showed that Phase 2 augmented training memmaps on `sentiment` reach
+  `210.29 / 226.42 GB` on `qwen3-0.6b-base` / `qwen3-0.6b` (and up to
+  `675.92 / 727.79 GB` on `qwen3-4b`), exceeding Colab's ~185 GB free scratch
+  SSD while preserving exact float32 activations without downcasting. The
+  deferred pre-Stage-A engineering items listed above were implemented before
+  the L4 pilot so pilot and Stage A-D run the same audited runner.
+- **Commits on `feat/i3-pre-stage-a-hardening` (base `main` @ `12369e2e`):**
+  - `1f13a1d3`: free-disk preflight (`DISK_RESERVE_BYTES`,
+    `_available_cache_bytes`, `_check_disk_space`), explicit `regime2`-last
+    regime-order check, and `RunDir.update_meta` + `fit_device` metadata
+    logging.
+  - `34e112f0`: `DMLTOrthLayerAccumulator` for exact layer-sharded `DMLT-Orth`
+    fits (`_fit_part_a_layers`, `_finalize_part_a_stack`,
+    `_assemble_dmlt_orth_fit`).
+  - `69daece1`: single-pass multi-lambda batching and streaming
+    `train_chunk_loader` in `fit_ema_max`, precomputed `standardizer` /
+    `fold_standardizers` on anchor-token comparators, `layer_offset` +
+    `merge_single_layer_fits` on single-layer poolers, and `train_layer_ids` on
+    `fit_far_efc`.
+  - `479f7502`: Phase 1 text-major selection cache deduplication
+    (`sel_packed_regime2.dat`), adaptive monolithic vs layer-sharded Phase 2
+    `AUG_READERS` (`_fit_aug_suite_sharded`, `_make_ema_stream_loader` via
+    `loaded.decoder` with per-chunk cached token encodings and a 2 GiB sizing
+    cushion above the `ENOSPC` reserve; float32 activations preserved without
+    downcasting), and 8-layer 15-reader sharded-vs-monolithic parity tests.
+  - `c9d1287a`: fail-fast `MAX_AUG_CACHE_BYTES` and `AUG_READERS` validation at
+    `_fit_stage` entry, pre-shard 6-layer EFC `_check_disk_space` check,
+    `checks[task]["aug_cache_modes"]` per-draw telemetry, sharded docstring
+    clarifications, and validation error-path / `fixed_basis` unit tests.
+- **Pre-merge verification (zero GPU results seen):**
+  - Full CPU `pytest -q -n 4 --dist loadfile` at `479f7502`: `9,939 passed, 2
+    skipped` (`0` failures).
+  - Focused CPU `pytest` at `c9d1287a` (`test_experiments_base.py`,
+    `test_reading_dmlt_orth.py`, `test_reading_sota_comparators.py`,
+    `test_experiments_i3_sota_reader.py`): `158 passed, 1 skipped` (Windows
+    umask skip only; `0` failures).
+  - Clean under `ruff check .`, `ruff format --check .` (424 files),
+    `codespell src tests README.md pyproject.toml`, and `mypy src` (199 files).
+  - Fresh-context independent code review at `479f7502` and diff re-check of
+    `479f7502..c9d1287a` both approved for merge with zero blocking findings.
+
 ## 10. Compute plan and GPU approval gate
 
 - All GPU runs execute on Colab using the Google AI Ultra account compute
