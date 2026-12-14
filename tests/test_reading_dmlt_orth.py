@@ -726,3 +726,295 @@ def test_trajectory_stats_rolling_max_is_item_independent() -> None:
     # Every item achieves rolling_max on the identical shared prefix.
     assert np.all(singles == singles[0])
     np.testing.assert_array_equal(batched, singles)
+
+
+def test_fit_l2_logistic_weights_layer_chunk_parity() -> None:
+    rng = np.random.default_rng(307)
+    n_layers, n_samples, d_model = 5, 32, 10
+    x = rng.standard_normal((n_layers, n_samples, d_model))
+    labels = np.array([i % 2 for i in range(n_samples)], dtype=np.int64)
+    x[:, labels == 1, 0] += 0.8
+    x[:, labels == 0, 0] -= 0.8
+
+    w_full, b_full = fit_l2_logistic_weights(
+        x, labels, LAMBDAS, per_layer=False, layer_chunk=n_layers
+    )
+    w_one, b_one = fit_l2_logistic_weights(
+        x, labels, LAMBDAS, per_layer=False, layer_chunk=1
+    )
+    w_two, b_two = fit_l2_logistic_weights(
+        x, labels, LAMBDAS, per_layer=False, layer_chunk=2
+    )
+    np.testing.assert_allclose(w_one, w_full, atol=1e-12, rtol=1e-12)
+    np.testing.assert_allclose(b_one, b_full, atol=1e-12, rtol=1e-12)
+    np.testing.assert_allclose(w_two, w_full, atol=1e-12, rtol=1e-12)
+    np.testing.assert_allclose(b_two, b_full, atol=1e-12, rtol=1e-12)
+
+    per_lams = np.array([1e-4, 1e-3, 1e-2, 1e-1, 1.0], dtype=np.float64)
+    wp_full, bp_full = fit_l2_logistic_weights(
+        x, labels, per_lams, per_layer=True, layer_chunk=n_layers
+    )
+    wp_one, bp_one = fit_l2_logistic_weights(
+        x, labels, per_lams, per_layer=True, layer_chunk=1
+    )
+    wp_two, bp_two = fit_l2_logistic_weights(
+        x, labels, per_lams, per_layer=True, layer_chunk=2
+    )
+    np.testing.assert_allclose(wp_one, wp_full, atol=1e-12, rtol=1e-12)
+    np.testing.assert_allclose(bp_one, bp_full, atol=1e-12, rtol=1e-12)
+    np.testing.assert_allclose(wp_two, wp_full, atol=1e-12, rtol=1e-12)
+    np.testing.assert_allclose(bp_two, bp_full, atol=1e-12, rtol=1e-12)
+
+    with pytest.raises(ValueError, match="layer_chunk"):
+        fit_l2_logistic_weights(x, labels, LAMBDAS, layer_chunk=0)
+
+
+def test_fit_dmlt_orth_layer_chunk_parity() -> None:
+    rng = np.random.default_rng(401)
+    n_layers, d_model, n_wordings = 4, 12, 3
+    n_train_pairs, n_sel_pairs, n_test_pairs = 12, 8, 8
+
+    def synth_item(
+        label: int, decoy_sign: float, length: int, decoy_idx: int | None
+    ) -> np.ndarray:
+        arr = 0.25 * rng.standard_normal((n_layers, length, d_model))
+        sign = 1.0 if label == 1 else -1.0
+        arr[:, :, 0] += 0.9 * sign
+        arr[:, :, 1 : 1 + n_wordings] += 0.5 * sign
+        if decoy_idx is not None:
+            arr[:, -1, 1 + decoy_idx] += 5.0 * decoy_sign
+            arr[:, :, 1 + decoy_idx] += 2.0 * decoy_sign
+        return arr.astype(np.float32)
+
+    train_items: list[np.ndarray] = []
+    train_labels: list[int] = []
+    train_pairs: list[int] = []
+    train_texts: list[str] = []
+    for p in range(n_train_pairs):
+        for label in (1, 0):
+            length = int(rng.integers(3, 14))
+            train_items.append(synth_item(label, 0.0, length, None))
+            d_sign = float(rng.choice([-1.0, 1.0]))
+            train_items.append(
+                synth_item(label, d_sign, length, p % n_wordings)
+            )
+            train_labels.append(label)
+            train_pairs.append(p)
+            train_texts.append(f"lc-tr-{p}-{label}")
+    train_seqs = TokenSequences.from_lists(train_items)
+
+    sel_items: list[np.ndarray] = []
+    sel_labels: list[int] = []
+    for p in range(n_sel_pairs):
+        for label in (1, 0):
+            length = int(rng.integers(3, 14))
+            sel_items.append(synth_item(label, 0.0, length, None))
+            d_sign = float(rng.choice([-1.0, 1.0]))
+            sel_items.append(synth_item(label, d_sign, length, p % n_wordings))
+            sel_labels.append(label)
+    sel_seqs = TokenSequences.from_lists(sel_items)
+
+    test_items: list[np.ndarray] = []
+    for p in range(n_test_pairs):
+        for label in (1, 0):
+            length = int(rng.integers(3, 14))
+            test_items.append(synth_item(label, 0.0, length, None))
+            against_sign = -1.0 if label == 1 else 1.0
+            test_items.append(
+                synth_item(label, against_sign, length, p % n_wordings)
+            )
+    test_seqs = TokenSequences.from_lists(test_items)
+
+    pool_high = np.empty((n_layers, 16, n_wordings, d_model))
+    pool_low = np.empty_like(pool_high)
+    for i in range(16):
+        base = 0.25 * rng.standard_normal((n_layers, d_model))
+        base[:, 0] += 0.9 * rng.choice([-1.0, 1.0])
+        for w_idx in range(n_wordings):
+            shift = np.zeros((n_layers, d_model))
+            shift[:, 1 + w_idx] = 4.0
+            pool_high[:, i, w_idx, :] = base + shift
+            pool_low[:, i, w_idx, :] = base - shift
+
+    fit_one = fit_dmlt_orth(
+        train_seqs,
+        np.array(train_labels, dtype=np.int64),
+        np.array(train_pairs, dtype=np.int64),
+        train_texts,
+        sel_seqs,
+        np.array(sel_labels, dtype=np.int64),
+        n_train_renderings=2,
+        n_sel_conditions=2,
+        pool_high=pool_high,
+        pool_low=pool_low,
+        reports=[(test_seqs, 2)],
+        fold_seed=19,
+        layer_chunk=1,
+    )
+    fit_full = fit_dmlt_orth(
+        train_seqs,
+        np.array(train_labels, dtype=np.int64),
+        np.array(train_pairs, dtype=np.int64),
+        train_texts,
+        sel_seqs,
+        np.array(sel_labels, dtype=np.int64),
+        n_train_renderings=2,
+        n_sel_conditions=2,
+        pool_high=pool_high,
+        pool_low=pool_low,
+        reports=[(test_seqs, 2)],
+        fold_seed=19,
+        layer_chunk=n_layers,
+    )
+
+    assert fit_one.selected_rank == fit_full.selected_rank
+    assert fit_one.rank_diagnostics == fit_full.rank_diagnostics
+    np.testing.assert_allclose(
+        fit_one.layer_weights, fit_full.layer_weights, atol=1e-12, rtol=1e-12
+    )
+    np.testing.assert_allclose(
+        fit_one.layer_biases, fit_full.layer_biases, atol=1e-12, rtol=1e-12
+    )
+    np.testing.assert_allclose(
+        fit_one.stacker.oof_mean,
+        fit_full.stacker.oof_mean,
+        atol=1e-12,
+        rtol=1e-12,
+    )
+    np.testing.assert_allclose(
+        fit_one.stacker.oof_std,
+        fit_full.stacker.oof_std,
+        atol=1e-12,
+        rtol=1e-12,
+    )
+    np.testing.assert_allclose(
+        fit_one.stacker.weights,
+        fit_full.stacker.weights,
+        atol=1e-12,
+        rtol=1e-12,
+    )
+    np.testing.assert_allclose(
+        fit_one.select_scores, fit_full.select_scores, atol=1e-12, rtol=1e-12
+    )
+    np.testing.assert_allclose(
+        fit_one.report_scores[0],
+        fit_full.report_scores[0],
+        atol=1e-12,
+        rtol=1e-12,
+    )
+
+    # Also verify exact parity when the winning basis has positive rank.
+    basis3 = build_paired_subspace(
+        pool_high, pool_low, np.ones(n_layers), max_rank=3
+    )
+    fit_b_one = fit_dmlt_orth(
+        train_seqs,
+        np.array(train_labels, dtype=np.int64),
+        np.array(train_pairs, dtype=np.int64),
+        train_texts,
+        sel_seqs,
+        np.array(sel_labels, dtype=np.int64),
+        n_train_renderings=2,
+        n_sel_conditions=2,
+        fixed_basis=basis3,
+        reports=[(test_seqs, 2)],
+        fold_seed=19,
+        layer_chunk=1,
+    )
+    fit_b_full = fit_dmlt_orth(
+        train_seqs,
+        np.array(train_labels, dtype=np.int64),
+        np.array(train_pairs, dtype=np.int64),
+        train_texts,
+        sel_seqs,
+        np.array(sel_labels, dtype=np.int64),
+        n_train_renderings=2,
+        n_sel_conditions=2,
+        fixed_basis=basis3,
+        reports=[(test_seqs, 2)],
+        fold_seed=19,
+        layer_chunk=n_layers,
+    )
+    assert fit_b_one.selected_rank == 3
+    np.testing.assert_allclose(
+        fit_b_one.layer_weights,
+        fit_b_full.layer_weights,
+        atol=1e-12,
+        rtol=1e-12,
+    )
+    np.testing.assert_allclose(
+        fit_b_one.stacker.weights,
+        fit_b_full.stacker.weights,
+        atol=1e-12,
+        rtol=1e-12,
+    )
+    np.testing.assert_allclose(
+        fit_b_one.select_scores,
+        fit_b_full.select_scores,
+        atol=1e-12,
+        rtol=1e-12,
+    )
+    np.testing.assert_allclose(
+        fit_b_one.report_scores[0],
+        fit_b_full.report_scores[0],
+        atol=1e-12,
+        rtol=1e-12,
+    )
+
+    with pytest.raises(ValueError, match="layer_chunk"):
+        fit_dmlt_orth(
+            train_seqs,
+            np.array(train_labels, dtype=np.int64),
+            np.array(train_pairs, dtype=np.int64),
+            train_texts,
+            sel_seqs,
+            np.array(sel_labels, dtype=np.int64),
+            n_train_renderings=2,
+            n_sel_conditions=2,
+            candidate_ranks=(0,),
+            layer_chunk=0,
+        )
+
+
+def test_steering_directions_reprojects_out_basis_drift() -> None:
+    rng = np.random.default_rng(409)
+    n_layers, d_model = 3, 10
+    q_list = []
+    for _ in range(n_layers):
+        q, _ = np.linalg.qr(rng.standard_normal((d_model, 3)))
+        q_list.append(q)
+    basis = dmlt_orth.OrthogonalBasis(tuple(q_list))
+    std = dmlt_orth.LayerStandardizer(
+        mean=np.zeros((n_layers, d_model), dtype=np.float64),
+        rms=np.array([1.5, 2.0, 0.8], dtype=np.float64),
+    )
+    raw_w = rng.standard_normal((n_layers, d_model))
+    # Remove Q_l then add 1e-6 perturbation along Q_l (simulating CUDA drift).
+    for layer, q in enumerate(basis.bases):
+        raw_w[layer] = raw_w[layer] - q @ (q.T @ raw_w[layer]) + 1e-6 * q[:, 0]
+    stub_stacker = dmlt_orth.ShrunkStackFit(
+        weights=np.zeros(4 * n_layers, dtype=np.float64),
+        bias=0.0,
+        lam=1.0,
+        prior=dmlt_orth.shrunk_stack_prior(n_layers),
+        oof_mean=np.zeros(4 * n_layers, dtype=np.float64),
+        oof_std=np.ones(4 * n_layers, dtype=np.float64),
+    )
+    fit = dmlt_orth.DMLTOrthFit(
+        standardizer=std,
+        basis=basis,
+        selected_rank=3,
+        rank_diagnostics={},
+        layer_weights=raw_w,
+        layer_biases=np.zeros(n_layers, dtype=np.float64),
+        layer_lambdas=np.ones(n_layers, dtype=np.float64),
+        layer_criteria=np.full(n_layers, 0.9, dtype=np.float64),
+        stacker=stub_stacker,
+        criterion=0.9,
+        select_scores=np.zeros((2, 1), dtype=np.float64),
+        report_scores=[],
+    )
+    steering = fit.steering_directions()
+    for layer, q in enumerate(basis.bases):
+        leak = float(np.max(np.abs(q.T @ steering[layer])))
+        assert leak < 1e-12

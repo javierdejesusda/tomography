@@ -48,6 +48,7 @@ RMS_FLOOR = 1e-6
 SVD_TOL = 1e-10
 N_FOLDS = 5
 SCORE_CHUNK_ITEMS = 256
+LOGISTIC_CHUNK_BYTES = 256 * 1024 * 1024
 STAT_NAMES: tuple[str, ...] = ("last", "mean", "rolling_max", "spread")
 
 
@@ -205,6 +206,16 @@ class TokenSequences:
         last_idx = self.offsets[1:] - 1
         out = np.empty(
             (self.n_layers, self.n_items, self.d_model), dtype=np.float64
+        )
+        for layer in range(self.n_layers):
+            out[layer] = self.data[layer, last_idx, :]
+        return out
+
+    def last_tokens_f32(self) -> Float32Array:
+        """Returns the last token of each sequence in lossless float32."""
+        last_idx = self.offsets[1:] - 1
+        out = np.empty(
+            (self.n_layers, self.n_items, self.d_model), dtype=np.float32
         )
         for layer in range(self.n_layers):
             out[layer] = self.data[layer, last_idx, :]
@@ -668,6 +679,177 @@ def select_guarded_rank(
     return 0
 
 
+def _resolve_layer_chunk(
+    n_layers: int,
+    n_rows: int,
+    width: int,
+    elem_bytes: int,
+    layer_chunk: int | None,
+) -> int:
+    """Chooses layer batch size bounded by `LOGISTIC_CHUNK_BYTES`."""
+    if layer_chunk is not None:
+        if layer_chunk < 1:
+            raise ValueError(f"layer_chunk must be >= 1, got {layer_chunk}")
+        return min(n_layers, layer_chunk)
+    bytes_per_layer = max(1, n_rows * width * elem_bytes)
+    return min(n_layers, max(1, LOGISTIC_CHUNK_BYTES // bytes_per_layer))
+
+
+def _fit_l2_logistic_chunk(
+    x_chunk: np.ndarray,
+    y_t: torch.Tensor,
+    y_sign: torch.Tensor,
+    alpha_chunk: Float64Array,
+    *,
+    per_layer: bool,
+    dev: torch.device,
+    use_f64: bool,
+    max_iter: int,
+    scaled_tol: float,
+) -> tuple[Float64Array, Float64Array]:
+    """Solves batched L2 logistic regression for one contiguous layer chunk."""
+    c_layers, n_train, width = x_chunk.shape
+    mat_dtype = torch.float64 if use_f64 else torch.float32
+    x_t = torch.as_tensor(x_chunk, dtype=mat_dtype, device=dev)
+    x_tr = x_t.transpose(1, 2).contiguous()
+    n_models = 1 if per_layer else int(alpha_chunk.size)
+    if per_layer:
+        alpha_t = torch.as_tensor(
+            alpha_chunk, dtype=torch.float64, device=dev
+        ).view(c_layers, 1, 1)
+    else:
+        alpha_t = torch.as_tensor(
+            alpha_chunk, dtype=torch.float64, device=dev
+        ).view(1, 1, n_models)
+
+    w = torch.zeros(
+        (c_layers, width, n_models), dtype=torch.float64, device=dev
+    )
+    bias = torch.zeros((c_layers, 1, n_models), dtype=torch.float64, device=dev)
+
+    def matmul_x(vec: torch.Tensor) -> torch.Tensor:
+        if use_f64:
+            return torch.bmm(x_t, vec)
+        return torch.bmm(x_t, vec.to(torch.float32)).to(torch.float64)
+
+    def matmul_xt(vec: torch.Tensor) -> torch.Tensor:
+        if use_f64:
+            return torch.bmm(x_tr, vec)
+        return torch.bmm(x_tr, vec.to(torch.float32)).to(torch.float64)
+
+    def loss_from_z(z_val: torch.Tensor, w_val: torch.Tensor) -> torch.Tensor:
+        data_loss = fn.softplus(-y_sign * z_val).sum(dim=1)
+        reg_loss = 0.5 * alpha_t.squeeze(1) * (w_val * w_val).sum(dim=1)
+        return data_loss + reg_loss
+
+    z = torch.zeros(
+        (c_layers, n_train, n_models), dtype=torch.float64, device=dev
+    )
+    cur_loss = loss_from_z(z, w)
+    active = torch.ones((c_layers, n_models), dtype=torch.bool, device=dev)
+
+    for _ in range(max_iter):
+        prob = torch.sigmoid(z)
+        diff = prob - y_t
+        gw = matmul_xt(diff) + alpha_t * w
+        gb = diff.sum(dim=1, keepdim=True)
+        gnorm_inf = torch.maximum(gw.abs().amax(dim=1), gb.abs().squeeze(1))
+        active = active & (gnorm_inf > scaled_tol)
+        if not active.any():
+            break
+
+        hes_w = torch.clamp(prob * (1.0 - prob), min=1e-12)
+        dw = torch.zeros_like(w)
+        db = torch.zeros_like(bias)
+        rw = -gw
+        rb = -gb
+        pw = rw.clone()
+        pb = rb.clone()
+        rs_old = (rw * rw).sum(dim=1) + (rb * rb).sum(dim=1)
+        g_l2 = torch.sqrt(rs_old)
+        eta = torch.minimum(torch.full_like(g_l2, 0.1), g_l2)
+        cg_tol_sq = (eta * g_l2) ** 2
+        cg_live = active.clone()
+
+        for _cg in range(40):
+            if not cg_live.any():
+                break
+            u = matmul_x(pw) + pb
+            q = hes_w * u
+            hpw = matmul_xt(q) + alpha_t * pw
+            hpb = q.sum(dim=1, keepdim=True)
+            denom = (pw * hpw).sum(dim=1) + (pb * hpb).sum(dim=1)
+            safe_denom = torch.where(
+                denom > 1e-30, denom, torch.ones_like(denom)
+            )
+            step_cg = torch.where(
+                cg_live & (denom > 1e-30),
+                rs_old / safe_denom,
+                torch.zeros_like(rs_old),
+            )
+            step_3 = step_cg.unsqueeze(1)
+            dw = dw + step_3 * pw
+            db = db + step_3 * pb
+            rw = rw - step_3 * hpw
+            rb = rb - step_3 * hpb
+            rs_new = (rw * rw).sum(dim=1) + (rb * rb).sum(dim=1)
+            cg_live = cg_live & (rs_new > cg_tol_sq) & (denom > 1e-30)
+            safe_rs = torch.where(
+                rs_old > 1e-30, rs_old, torch.ones_like(rs_old)
+            )
+            beta = torch.where(
+                cg_live & (rs_old > 1e-30),
+                rs_new / safe_rs,
+                torch.zeros_like(rs_old),
+            ).unsqueeze(1)
+            pw = rw + beta * pw
+            pb = rb + beta * pb
+            rs_old = rs_new
+
+        dir_deriv = (gw * dw).sum(dim=1) + (gb * db).sum(dim=1)
+        bad_dir = active & (dir_deriv >= 0.0)
+        if bad_dir.any():
+            mask3 = bad_dir.unsqueeze(1)
+            dw = torch.where(mask3, -gw, dw)
+            db = torch.where(mask3, -gb, db)
+            dir_deriv = (gw * dw).sum(dim=1) + (gb * db).sum(dim=1)
+
+        dz = matmul_x(dw) + db
+        step = torch.where(
+            active, torch.ones_like(cur_loss), torch.zeros_like(cur_loss)
+        )
+        accepted = ~active
+        for _ls in range(25):
+            if accepted.all():
+                break
+            step3 = step.unsqueeze(1)
+            cand_w = w + step3 * dw
+            cand_z = z + step3 * dz
+            cand_loss = loss_from_z(cand_z, cand_w)
+            ok = cand_loss <= cur_loss + 1e-4 * step * dir_deriv
+            newly_ok = (~accepted) & ok
+            if newly_ok.any():
+                m3 = newly_ok.unsqueeze(1)
+                w = torch.where(m3, cand_w, w)
+                bias = torch.where(m3, bias + step3 * db, bias)
+                z = torch.where(m3, cand_z, z)
+                cur_loss = torch.where(newly_ok, cand_loss, cur_loss)
+                accepted = accepted | newly_ok
+            step = torch.where(accepted, step, step * 0.5)
+
+    w_np = w.permute(0, 2, 1).cpu().numpy()
+    b_np = bias.squeeze(1).cpu().numpy()
+    if per_layer:
+        return (
+            np.asarray(w_np[:, 0, :], dtype=np.float64),
+            np.asarray(b_np[:, 0], dtype=np.float64),
+        )
+    return (
+        np.asarray(w_np, dtype=np.float64),
+        np.asarray(b_np, dtype=np.float64),
+    )
+
+
 def fit_l2_logistic_weights(
     x: FloatArray,
     labels: IntArray,
@@ -677,6 +859,7 @@ def fit_l2_logistic_weights(
     device: str = "cpu",
     max_iter: int = 50,
     tol: float = 1e-8,
+    layer_chunk: int | None = None,
 ) -> tuple[Float64Array, Float64Array]:
     """Fits batched L2 logistic regression and returns exact `(w, b)`.
 
@@ -693,6 +876,8 @@ def fit_l2_logistic_weights(
         device: Torch device (`"cpu"`, `"cuda"`, or `"auto"`).
         max_iter: Maximum outer Newton iterations.
         tol: Infinity-norm tolerance on the mean-loss gradient.
+        layer_chunk: Optional maximum layers solved simultaneously on `device`.
+            When None, adapts to keep each chunk within `LOGISTIC_CHUNK_BYTES`.
 
     Returns:
         Tuple `(weights, biases)` in float64 with shapes `(L, G, d)` and
@@ -700,7 +885,8 @@ def fit_l2_logistic_weights(
         `per_layer=True`.
 
     Raises:
-        ValueError: If input dimensions, labels, or penalties are invalid.
+        ValueError: If input dimensions, labels, penalties, or `layer_chunk`
+            are invalid.
     """
     x_np = np.asarray(x)
     if x_np.ndim != 3:
@@ -725,160 +911,45 @@ def fit_l2_logistic_weights(
         else device
     )
     use_f64 = dev.type == "cpu"
-    mat_dtype = torch.float64 if use_f64 else torch.float32
+    eff_chunk = _resolve_layer_chunk(
+        k_layers, n_train, width, 8 if use_f64 else 4, layer_chunk
+    )
+    # Scale penalty by n_train so summed data loss matches mean-loss lam.
+    alpha_arr = lam_arr * float(n_train)
+    scaled_tol = tol * float(n_train)
+    n_models = 1 if per_layer else int(lam_arr.size)
+    if per_layer:
+        w_out = np.empty((k_layers, width), dtype=np.float64)
+        b_out = np.empty(k_layers, dtype=np.float64)
+    else:
+        w_out = np.empty((k_layers, n_models, width), dtype=np.float64)
+        b_out = np.empty((k_layers, n_models), dtype=np.float64)
+
     prev_tf32 = torch.backends.cuda.matmul.allow_tf32
     if dev.type == "cuda":
         torch.backends.cuda.matmul.allow_tf32 = False
     try:
-        x_t = torch.as_tensor(x_np, dtype=mat_dtype, device=dev)
-        x_tr = x_t.transpose(1, 2).contiguous()
         y_t = torch.as_tensor(y_np, dtype=torch.float64, device=dev).view(
             1, n_train, 1
         )
         y_sign = 2.0 * y_t - 1.0
-        n_models = 1 if per_layer else int(lam_arr.size)
-        # Scale penalty by n_train so summed data loss matches mean-loss lam.
-        alpha_arr = lam_arr * float(n_train)
-        if per_layer:
-            alpha_t = torch.as_tensor(
-                alpha_arr, dtype=torch.float64, device=dev
-            ).view(k_layers, 1, 1)
-        else:
-            alpha_t = torch.as_tensor(
-                alpha_arr, dtype=torch.float64, device=dev
-            ).view(1, 1, n_models)
-
-        w = torch.zeros(
-            (k_layers, width, n_models), dtype=torch.float64, device=dev
-        )
-        bias = torch.zeros(
-            (k_layers, 1, n_models), dtype=torch.float64, device=dev
-        )
-
-        def matmul_x(vec: torch.Tensor) -> torch.Tensor:
-            if use_f64:
-                return torch.bmm(x_t, vec)
-            return torch.bmm(x_t, vec.to(torch.float32)).to(torch.float64)
-
-        def matmul_xt(vec: torch.Tensor) -> torch.Tensor:
-            if use_f64:
-                return torch.bmm(x_tr, vec)
-            return torch.bmm(x_tr, vec.to(torch.float32)).to(torch.float64)
-
-        def loss_from_z(
-            z_val: torch.Tensor, w_val: torch.Tensor
-        ) -> torch.Tensor:
-            data_loss = fn.softplus(-y_sign * z_val).sum(dim=1)
-            reg_loss = 0.5 * alpha_t.squeeze(1) * (w_val * w_val).sum(dim=1)
-            return data_loss + reg_loss
-
-        z = torch.zeros(
-            (k_layers, n_train, n_models), dtype=torch.float64, device=dev
-        )
-        cur_loss = loss_from_z(z, w)
-        active = torch.ones((k_layers, n_models), dtype=torch.bool, device=dev)
-        scaled_tol = tol * float(n_train)
-
-        for _ in range(max_iter):
-            prob = torch.sigmoid(z)
-            diff = prob - y_t
-            gw = matmul_xt(diff) + alpha_t * w
-            gb = diff.sum(dim=1, keepdim=True)
-            gnorm_inf = torch.maximum(gw.abs().amax(dim=1), gb.abs().squeeze(1))
-            active = active & (gnorm_inf > scaled_tol)
-            if not active.any():
-                break
-
-            hes_w = torch.clamp(prob * (1.0 - prob), min=1e-12)
-            dw = torch.zeros_like(w)
-            db = torch.zeros_like(bias)
-            rw = -gw
-            rb = -gb
-            pw = rw.clone()
-            pb = rb.clone()
-            rs_old = (rw * rw).sum(dim=1) + (rb * rb).sum(dim=1)
-            g_l2 = torch.sqrt(rs_old)
-            eta = torch.minimum(torch.full_like(g_l2, 0.1), g_l2)
-            cg_tol_sq = (eta * g_l2) ** 2
-            cg_live = active.clone()
-
-            for _cg in range(40):
-                if not cg_live.any():
-                    break
-                u = matmul_x(pw) + pb
-                q = hes_w * u
-                hpw = matmul_xt(q) + alpha_t * pw
-                hpb = q.sum(dim=1, keepdim=True)
-                denom = (pw * hpw).sum(dim=1) + (pb * hpb).sum(dim=1)
-                safe_denom = torch.where(
-                    denom > 1e-30, denom, torch.ones_like(denom)
-                )
-                step_cg = torch.where(
-                    cg_live & (denom > 1e-30),
-                    rs_old / safe_denom,
-                    torch.zeros_like(rs_old),
-                )
-                step_3 = step_cg.unsqueeze(1)
-                dw = dw + step_3 * pw
-                db = db + step_3 * pb
-                rw = rw - step_3 * hpw
-                rb = rb - step_3 * hpb
-                rs_new = (rw * rw).sum(dim=1) + (rb * rb).sum(dim=1)
-                cg_live = cg_live & (rs_new > cg_tol_sq) & (denom > 1e-30)
-                safe_rs = torch.where(
-                    rs_old > 1e-30, rs_old, torch.ones_like(rs_old)
-                )
-                beta = torch.where(
-                    cg_live & (rs_old > 1e-30),
-                    rs_new / safe_rs,
-                    torch.zeros_like(rs_old),
-                ).unsqueeze(1)
-                pw = rw + beta * pw
-                pb = rb + beta * pb
-                rs_old = rs_new
-
-            dir_deriv = (gw * dw).sum(dim=1) + (gb * db).sum(dim=1)
-            bad_dir = active & (dir_deriv >= 0.0)
-            if bad_dir.any():
-                mask3 = bad_dir.unsqueeze(1)
-                dw = torch.where(mask3, -gw, dw)
-                db = torch.where(mask3, -gb, db)
-                dir_deriv = (gw * dw).sum(dim=1) + (gb * db).sum(dim=1)
-
-            dz = matmul_x(dw) + db
-            step = torch.where(
-                active, torch.ones_like(cur_loss), torch.zeros_like(cur_loss)
+        for c_start in range(0, k_layers, eff_chunk):
+            c_end = min(c_start + eff_chunk, k_layers)
+            alpha_chunk = alpha_arr[c_start:c_end] if per_layer else alpha_arr
+            w_c, b_c = _fit_l2_logistic_chunk(
+                x_np[c_start:c_end],
+                y_t,
+                y_sign,
+                alpha_chunk,
+                per_layer=per_layer,
+                dev=dev,
+                use_f64=use_f64,
+                max_iter=max_iter,
+                scaled_tol=scaled_tol,
             )
-            accepted = ~active
-            for _ls in range(25):
-                if accepted.all():
-                    break
-                step3 = step.unsqueeze(1)
-                cand_w = w + step3 * dw
-                cand_z = z + step3 * dz
-                cand_loss = loss_from_z(cand_z, cand_w)
-                ok = cand_loss <= cur_loss + 1e-4 * step * dir_deriv
-                newly_ok = (~accepted) & ok
-                if newly_ok.any():
-                    m3 = newly_ok.unsqueeze(1)
-                    w = torch.where(m3, cand_w, w)
-                    bias = torch.where(m3, bias + step3 * db, bias)
-                    z = torch.where(m3, cand_z, z)
-                    cur_loss = torch.where(newly_ok, cand_loss, cur_loss)
-                    accepted = accepted | newly_ok
-                step = torch.where(accepted, step, step * 0.5)
-
-        w_np = w.permute(0, 2, 1).cpu().numpy()
-        b_np = bias.squeeze(1).cpu().numpy()
-        if per_layer:
-            return (
-                np.asarray(w_np[:, 0, :], dtype=np.float64),
-                np.asarray(b_np[:, 0], dtype=np.float64),
-            )
-        return (
-            np.asarray(w_np, dtype=np.float64),
-            np.asarray(b_np, dtype=np.float64),
-        )
+            w_out[c_start:c_end] = w_c
+            b_out[c_start:c_end] = b_c
+        return w_out, b_out
     finally:
         if dev.type == "cuda":
             torch.backends.cuda.matmul.allow_tf32 = prev_tf32
@@ -1222,15 +1293,17 @@ class DMLTOrthFit:
         )
 
     def steering_directions(self) -> Float64Array:
-        """Returns residual-stream steering vectors `w_raw_l = w_l / rms_l`.
+        """Returns residual-stream steering vectors projected onto `Q_l^perp`.
 
         Returns:
             Array of shape `(L, d)` satisfying `Q_l^T w_raw_l == 0`.
         """
-        return np.asarray(
-            self.layer_weights / self.standardizer.rms[:, None],
-            dtype=np.float64,
-        )
+        w_raw = np.empty_like(self.layer_weights, dtype=np.float64)
+        for layer, q in enumerate(self.basis.bases):
+            w_l = self.layer_weights[layer]
+            w_perp = w_l - q @ (q.T @ w_l) if q.shape[1] > 0 else w_l
+            w_raw[layer] = w_perp / self.standardizer.rms[layer]
+        return w_raw
 
 
 def _fold_linear_weights(
@@ -1363,12 +1436,59 @@ def _rendering_row_indices(text_idx: IntArray, n_renderings: int) -> IntArray:
     return (text_idx[:, None] * n_renderings + offsets[None, :]).ravel()
 
 
+def _build_layer_chunk_design(
+    train_last: Float32Array,
+    train_mean: Float64Array | None,
+    standardizer: LayerStandardizer,
+    basis: OrthogonalBasis,
+    c_start: int,
+    c_end: int,
+    row_indices: IntArray | None = None,
+    *,
+    include_mean: bool = True,
+) -> Float64Array:
+    """Standardizes and projects `[z_last; z_mean]` for one layer chunk."""
+    k_c = c_end - c_start
+    d_model = int(train_last.shape[2])
+    n_sub = (
+        int(train_last.shape[1])
+        if row_indices is None
+        else int(row_indices.size)
+    )
+    use_mean = include_mean and train_mean is not None
+    x_chunk = np.empty(
+        (k_c, n_sub * (2 if use_mean else 1), d_model), dtype=np.float64
+    )
+    for pos, layer in enumerate(range(c_start, c_end)):
+        mu = standardizer.mean[layer]
+        rms = standardizer.rms[layer]
+        q = basis.bases[layer]
+        dst = x_chunk[pos, :n_sub, :]
+        if row_indices is None:
+            dst[:] = train_last[layer]
+        else:
+            dst[:] = train_last[layer, row_indices, :]
+        dst -= mu
+        dst /= rms
+        if q.shape[1] > 0:
+            dst -= (dst @ q) @ q.T
+        if use_mean and train_mean is not None:
+            dst_m = x_chunk[pos, n_sub:, :]
+            if row_indices is None:
+                dst_m[:] = train_mean[layer]
+            else:
+                np.take(train_mean[layer], row_indices, axis=0, out=dst_m)
+            dst_m -= mu
+            dst_m /= rms
+            if q.shape[1] > 0:
+                dst_m -= (dst_m @ q) @ q.T
+    return x_chunk
+
+
 def _fit_part_a_for_basis(
     train_seqs: TokenSequences,
-    train_last: Float64Array,
+    train_last: Float32Array,
     train_mean: Float64Array | None,
-    train_std_last: Float64Array,
-    train_std_mean: Float64Array | None,
     labels: IntArray,
     n_train_renderings: int,
     folds: Sequence[tuple[IntArray, IntArray]],
@@ -1383,6 +1503,7 @@ def _fit_part_a_for_basis(
     stack_lambdas: Sequence[float],
     window: int,
     chunk_items: int,
+    layer_chunk: int | None,
     device: str,
 ) -> tuple[
     Float64Array,
@@ -1395,6 +1516,7 @@ def _fit_part_a_for_basis(
 ]:
     """Fits Part A (per-layer trajectory + OOF + ShrunkStack) for one basis."""
     n_layers = train_seqs.n_layers
+    d_model = train_seqs.d_model
     n_texts = int(labels.size)
     n_train_items = n_texts * n_train_renderings
     n_sel_texts = int(select_labels.size)
@@ -1402,18 +1524,38 @@ def _fit_part_a_for_basis(
     lam_arr = np.asarray(lambdas, dtype=np.float64)
     n_lam = int(lam_arr.size)
 
-    z_last = basis.project_array(train_std_last)
-    if train_std_mean is None:
-        x_train = z_last
-        y_train = row_labels
-    else:
-        z_mean = basis.project_array(train_std_mean)
-        x_train = np.concatenate([z_last, z_mean], axis=1)
-        y_train = np.concatenate([row_labels, row_labels])
-
-    grid_w, grid_b = fit_l2_logistic_weights(
-        x_train, y_train, lam_arr, per_layer=False, device=device
+    y_train = (
+        row_labels
+        if train_mean is None
+        else np.concatenate([row_labels, row_labels])
     )
+    eff_full_chunk = _resolve_layer_chunk(
+        n_layers, int(y_train.size), d_model, 8, layer_chunk
+    )
+    grid_w = np.empty((n_layers, n_lam, d_model), dtype=np.float64)
+    grid_b = np.empty((n_layers, n_lam), dtype=np.float64)
+    for c_start in range(0, n_layers, eff_full_chunk):
+        c_end = min(c_start + eff_full_chunk, n_layers)
+        x_chunk = _build_layer_chunk_design(
+            train_last,
+            train_mean,
+            standardizer,
+            basis,
+            c_start,
+            c_end,
+            include_mean=train_mean is not None,
+        )
+        w_c, b_c = fit_l2_logistic_weights(
+            x_chunk,
+            y_train,
+            lam_arr,
+            per_layer=False,
+            device=device,
+            layer_chunk=eff_full_chunk,
+        )
+        grid_w[c_start:c_end] = w_c
+        grid_b[c_start:c_end] = b_c
+        del x_chunk
 
     # Select each layer's L2 penalty on the selection block using the
     # prior-weighted signed trajectory average (reduces to last when T=1).
@@ -1463,21 +1605,42 @@ def _fit_part_a_for_basis(
     for (fit_texts, held_texts), fold_std in zip(folds, fold_stds, strict=True):
         fit_rows = _rendering_row_indices(fit_texts, n_train_renderings)
         held_rows = _rendering_row_indices(held_texts, n_train_renderings)
-        z_last_f = basis.project_array(
-            fold_std.transform_array(train_last[:, fit_rows, :])
+        use_fold_mean = train_mean is not None and not bool(
+            np.all(train_lengths[fit_rows] == 1)
         )
-        if train_mean is None or bool(np.all(train_lengths[fit_rows] == 1)):
-            x_f = z_last_f
-            y_f = row_labels[fit_rows]
-        else:
-            z_mean_f = basis.project_array(
-                fold_std.transform_array(train_mean[:, fit_rows, :])
+        y_f = (
+            np.concatenate([row_labels[fit_rows], row_labels[fit_rows]])
+            if use_fold_mean
+            else row_labels[fit_rows]
+        )
+        eff_fold_chunk = _resolve_layer_chunk(
+            n_layers, int(y_f.size), d_model, 8, layer_chunk
+        )
+        w_f = np.empty((n_layers, d_model), dtype=np.float64)
+        b_f = np.empty(n_layers, dtype=np.float64)
+        for c_start in range(0, n_layers, eff_fold_chunk):
+            c_end = min(c_start + eff_fold_chunk, n_layers)
+            x_f_chunk = _build_layer_chunk_design(
+                train_last,
+                train_mean,
+                fold_std,
+                basis,
+                c_start,
+                c_end,
+                row_indices=fit_rows,
+                include_mean=use_fold_mean,
             )
-            x_f = np.concatenate([z_last_f, z_mean_f], axis=1)
-            y_f = np.concatenate([row_labels[fit_rows], row_labels[fit_rows]])
-        w_f, b_f = fit_l2_logistic_weights(
-            x_f, y_f, chosen_lambdas, per_layer=True, device=device
-        )
+            w_fc, b_fc = fit_l2_logistic_weights(
+                x_f_chunk,
+                y_f,
+                chosen_lambdas[c_start:c_end],
+                per_layer=True,
+                device=device,
+                layer_chunk=eff_fold_chunk,
+            )
+            w_f[c_start:c_end] = w_fc
+            b_f[c_start:c_end] = b_fc
+            del x_f_chunk
         oof_raw[held_rows] = _trajectory_features_chunked(
             train_seqs,
             fold_std,
@@ -1556,6 +1719,7 @@ def fit_dmlt_orth(
     fold_seed: int = 0,
     clean_guard_tol: float = CLEAN_GUARD_TOL,
     chunk_items: int = SCORE_CHUNK_ITEMS,
+    layer_chunk: int | None = None,
     device: str = "cpu",
 ) -> DMLTOrthFit:
     """Fits `DMLT-Orth` (or an explicit ablation) end-to-end (section 5.2).
@@ -1585,14 +1749,20 @@ def fit_dmlt_orth(
         fold_seed: Seed passed to `cluster_pair_folds`.
         clean_guard_tol: Clean selection non-inferiority margin (default 0.005).
         chunk_items: Items processed per streaming chunk.
+        layer_chunk: Optional maximum layers standardized and fitted together.
+            When None, adapts to keep chunk buffers within
+            `LOGISTIC_CHUNK_BYTES`.
         device: Torch device for layer logistic fits.
 
     Returns:
         Fitted `DMLTOrthFit`.
 
     Raises:
-        ValueError: If sequence counts, shapes, or pool arguments are invalid.
+        ValueError: If sequence counts, shapes, `layer_chunk`, or pool
+            arguments are invalid.
     """
+    if layer_chunk is not None and layer_chunk < 1:
+        raise ValueError(f"layer_chunk must be >= 1, got {layer_chunk}")
     n_texts = int(labels.size)
     if (
         n_train_renderings < 1
@@ -1621,15 +1791,11 @@ def fit_dmlt_orth(
     standardizer = fit_layer_standardizer(
         train_seqs, clean_indices, chunk_items=chunk_items
     )
-    train_last = train_seqs.last_tokens()
+    train_last = train_seqs.last_tokens_f32()
     train_mean = (
         None
         if bool(np.all(train_seqs.lengths == 1))
         else train_seqs.mean_tokens(chunk_items=chunk_items)
-    )
-    train_std_last = standardizer.transform_array(train_last)
-    train_std_mean = (
-        None if train_mean is None else standardizer.transform_array(train_mean)
     )
     folds = mr.cluster_pair_folds(
         pair_matrix(pairs), texts, n_folds=n_folds, seed=fold_seed
@@ -1687,8 +1853,6 @@ def fit_dmlt_orth(
             train_seqs,
             train_last,
             train_mean,
-            train_std_last,
-            train_std_mean,
             labels,
             n_train_renderings,
             folds,
@@ -1702,6 +1866,7 @@ def fit_dmlt_orth(
             stack_lambdas=stack_lambdas,
             window=window,
             chunk_items=chunk_items,
+            layer_chunk=layer_chunk,
             device=device,
         )
         sel_scores_k = fit_k[6]
