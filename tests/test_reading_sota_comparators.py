@@ -389,3 +389,344 @@ def test_tfidf_control_and_calibration_metrics() -> None:
     with pytest.raises(ValueError, match="target_rate"):
         calibrate_false_positive_threshold(clean_neg, target_rate=0.0)
     assert hasattr(sota_comparators, "COMPARATOR_NAMES")
+
+
+def test_comparator_score_sequences_and_texts_match_reports() -> None:
+    tr_s, tr_y, tr_p, tr_t, sel_s, sel_y, te_s, _ = _make_synthetic_dataset(
+        seed=13,
+        n_layers=6,
+        d_model=10,
+        n_train_pairs=12,
+        n_sel_pairs=8,
+        n_test_pairs=8,
+        n_renderings=2,
+        min_len=4,
+        max_len=14,
+    )
+    pool_high = np.zeros((6, 8, 2, 10))
+    pool_low = np.zeros_like(pool_high)
+    pool_high[:, :, 0, 1] = 3.0
+    pool_low[:, :, 0, 1] = -3.0
+    basis = build_paired_subspace(pool_high, pool_low, np.ones(6), max_rank=2)
+
+    builders = [
+        lambda reps: fit_l2_lr(
+            tr_s,
+            tr_y,
+            sel_s,
+            sel_y,
+            n_train_renderings=2,
+            n_sel_conditions=2,
+            basis=basis,
+            reports=reps,
+            lambdas=(1e-2,),
+        ),
+        lambda reps: fit_diff_mean(
+            tr_s,
+            tr_y,
+            sel_s,
+            sel_y,
+            n_train_renderings=2,
+            n_sel_conditions=2,
+            reports=reps,
+        ),
+        lambda reps: fit_layer_mix(
+            tr_s,
+            tr_y,
+            sel_s,
+            sel_y,
+            n_train_renderings=2,
+            n_sel_conditions=2,
+            basis=basis,
+            reports=reps,
+            lambdas=(1e-2,),
+        ),
+        lambda reps: fit_hallutracer(
+            tr_s,
+            tr_y,
+            sel_s,
+            sel_y,
+            n_train_renderings=2,
+            n_sel_conditions=2,
+            basis=basis,
+            reports=reps,
+            lambdas=(1e-2,),
+        ),
+        lambda reps: fit_logistic_stack(
+            tr_s,
+            tr_y,
+            tr_p,
+            tr_t,
+            sel_s,
+            sel_y,
+            n_train_renderings=2,
+            n_sel_conditions=2,
+            reports=reps,
+            lambdas=(1e-2,),
+            n_folds=3,
+            fold_seed=0,
+        ),
+        lambda reps: fit_attention_probe(
+            tr_s,
+            tr_y,
+            sel_s,
+            sel_y,
+            n_train_renderings=2,
+            n_sel_conditions=2,
+            reports=reps,
+            lambdas=(1e-2,),
+            epochs=5,
+            seed=0,
+        ),
+        lambda reps: fit_multimax(
+            tr_s,
+            tr_y,
+            sel_s,
+            sel_y,
+            n_train_renderings=2,
+            n_sel_conditions=2,
+            reports=reps,
+            mlp_width=16,
+            n_heads=3,
+            lambdas=(1e-2,),
+            epochs=5,
+            seed=0,
+        ),
+        lambda reps: fit_rolling_mean_attention(
+            tr_s,
+            tr_y,
+            sel_s,
+            sel_y,
+            n_train_renderings=2,
+            n_sel_conditions=2,
+            reports=reps,
+            mlp_width=16,
+            n_heads=3,
+            lambdas=(1e-2,),
+            epochs=5,
+            seed=0,
+        ),
+        lambda reps: fit_ema_max(
+            tr_s,
+            tr_y,
+            sel_s,
+            sel_y,
+            n_train_renderings=2,
+            n_sel_conditions=2,
+            reports=reps,
+            lambdas=(1e-2,),
+            epochs=5,
+            seed=0,
+        ),
+        lambda reps: fit_goodfire_rolling_max(
+            tr_s,
+            tr_y,
+            sel_s,
+            sel_y,
+            n_train_renderings=2,
+            n_sel_conditions=2,
+            reports=reps,
+            lambdas=(1e-2,),
+        ),
+        lambda reps: fit_goodfire_cov_span(
+            tr_s,
+            tr_y,
+            sel_s,
+            sel_y,
+            n_train_renderings=2,
+            n_sel_conditions=2,
+            reports=reps,
+            rank=4,
+            lambdas=(1e-2,),
+            epochs=5,
+            seed=0,
+        ),
+        lambda reps: fit_far_efc(
+            tr_s,
+            tr_y,
+            sel_s,
+            sel_y,
+            n_train_renderings=2,
+            n_sel_conditions=2,
+            reports=reps,
+            d_proj=8,
+            n_factors=8,
+            lambdas=(1e-2,),
+            epochs=5,
+            seed=0,
+        ),
+        lambda reps: fit_care(
+            tr_s,
+            tr_y,
+            sel_s,
+            sel_y,
+            n_train_renderings=2,
+            n_sel_conditions=2,
+            reports=reps,
+            lambdas=(1e-2,),
+            vrex_betas=(1.0,),
+            epochs=5,
+            seed=0,
+        ),
+    ]
+
+    for build in builders:
+        direct = build([(te_s, 2)])
+        lazy = build(())
+        assert lazy.report_scores == []
+        scored = lazy.score_sequences(te_s).reshape(-1, 2)
+        assert np.allclose(scored, direct.report_scores[0], atol=1e-6), (
+            direct.name
+        )
+        with pytest.raises(ValueError, match="raw texts"):
+            lazy.score_texts(["sample text"])
+
+    # Text comparator (TF-IDF) supports score_texts and rejects sequences.
+    train_texts = [f"positive joyful review {i}" for i in range(10)] + [
+        f"negative dull review {i}" for i in range(10)
+    ]
+    train_y = np.array([1] * 10 + [0] * 10, dtype=np.int64)
+    sel_texts = [f"positive joyful sel {i}" for i in range(4)] + [
+        f"negative dull sel {i}" for i in range(4)
+    ]
+    sel_y_txt = np.array([1] * 4 + [0] * 4, dtype=np.int64)
+    test_texts = [f"positive joyful test {i}" for i in range(4)] + [
+        f"negative dull test {i}" for i in range(4)
+    ]
+
+    tf_direct = fit_tfidf_control(
+        train_texts,
+        train_y,
+        sel_texts,
+        sel_y_txt,
+        n_sel_conditions=1,
+        reports=[(test_texts, 1)],
+    )
+    tf_lazy = fit_tfidf_control(
+        train_texts,
+        train_y,
+        sel_texts,
+        sel_y_txt,
+        n_sel_conditions=1,
+        reports=(),
+    )
+    assert np.allclose(
+        tf_lazy.score_texts(test_texts).reshape(-1, 1),
+        tf_direct.report_scores[0],
+        atol=1e-12,
+    )
+    with pytest.raises(ValueError, match="token sequences"):
+        tf_lazy.score_sequences(te_s)
+
+
+def test_neural_comparators_chunked_grad_accumulation_matches_full_batch() -> (
+    None
+):
+    tr_s, tr_y, _, _, sel_s, sel_y, te_s, _ = _make_synthetic_dataset(
+        seed=29,
+        n_layers=6,
+        d_model=10,
+        n_train_pairs=10,
+        n_sel_pairs=6,
+        n_test_pairs=6,
+        n_renderings=1,
+        min_len=4,
+        max_len=14,
+    )
+
+    neural_builders = [
+        lambda chunk_sz: fit_attention_probe(
+            tr_s,
+            tr_y,
+            sel_s,
+            sel_y,
+            n_sel_conditions=2,
+            reports=[(te_s, 2)],
+            lambdas=(1e-2,),
+            epochs=10,
+            seed=7,
+            chunk_size=chunk_sz,
+        ),
+        lambda chunk_sz: fit_multimax(
+            tr_s,
+            tr_y,
+            sel_s,
+            sel_y,
+            n_sel_conditions=2,
+            reports=[(te_s, 2)],
+            mlp_width=16,
+            n_heads=3,
+            lambdas=(1e-2,),
+            epochs=10,
+            seed=7,
+            chunk_size=chunk_sz,
+        ),
+        lambda chunk_sz: fit_rolling_mean_attention(
+            tr_s,
+            tr_y,
+            sel_s,
+            sel_y,
+            n_sel_conditions=2,
+            reports=[(te_s, 2)],
+            mlp_width=16,
+            n_heads=3,
+            lambdas=(1e-2,),
+            epochs=10,
+            seed=7,
+            chunk_size=chunk_sz,
+        ),
+        lambda chunk_sz: fit_ema_max(
+            tr_s,
+            tr_y,
+            sel_s,
+            sel_y,
+            n_sel_conditions=2,
+            reports=[(te_s, 2)],
+            lambdas=(1e-2,),
+            epochs=10,
+            seed=7,
+            chunk_size=chunk_sz,
+        ),
+        lambda chunk_sz: fit_goodfire_cov_span(
+            tr_s,
+            tr_y,
+            sel_s,
+            sel_y,
+            n_sel_conditions=2,
+            reports=[(te_s, 2)],
+            rank=4,
+            lambdas=(1e-2,),
+            epochs=10,
+            seed=7,
+            chunk_size=chunk_sz,
+        ),
+        lambda chunk_sz: fit_far_efc(
+            tr_s,
+            tr_y,
+            sel_s,
+            sel_y,
+            n_sel_conditions=2,
+            reports=[(te_s, 2)],
+            d_proj=8,
+            n_factors=8,
+            lambdas=(1e-2,),
+            epochs=10,
+            seed=7,
+            chunk_size=chunk_sz,
+        ),
+    ]
+
+    for build in neural_builders:
+        fit_small = build(3)
+        fit_full = build(1000)
+        assert np.allclose(
+            fit_small.select_scores, fit_full.select_scores, atol=1e-4
+        ), fit_full.name
+        assert np.allclose(
+            fit_small.report_scores[0], fit_full.report_scores[0], atol=1e-4
+        ), fit_full.name
+        assert np.allclose(
+            fit_small.score_sequences(te_s).reshape(-1, 2),
+            fit_full.report_scores[0],
+            atol=1e-4,
+        ), fit_full.name

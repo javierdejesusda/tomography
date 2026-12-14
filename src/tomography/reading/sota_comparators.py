@@ -31,10 +31,12 @@ import torch.nn.functional as fn
 from tomography.reading import multireadout as mr
 from tomography.reading.dmlt_orth import LAMBDAS
 from tomography.reading.dmlt_orth import N_FOLDS
+from tomography.reading.dmlt_orth import SCORE_CHUNK_ITEMS
 from tomography.reading.dmlt_orth import SLACK
 from tomography.reading.dmlt_orth import Float64Array
 from tomography.reading.dmlt_orth import FloatArray
 from tomography.reading.dmlt_orth import IntArray
+from tomography.reading.dmlt_orth import LayerStandardizer
 from tomography.reading.dmlt_orth import OrthogonalBasis
 from tomography.reading.dmlt_orth import TokenSequences
 from tomography.reading.dmlt_orth import fit_l2_logistic_weights
@@ -77,6 +79,9 @@ EFC_PROJ_DIM = 64
 EFC_SHRINKAGE = 0.1
 EFC_FACTORS = 64
 LAYERMIX_WIDTH = 5
+SINGLE_LAYER_CHUNK = 256
+EFC_CHUNK = 64
+EMA_CHUNK = 32
 
 
 @dataclass(frozen=True, eq=False)
@@ -91,6 +96,8 @@ class ComparatorFit:
         params: Selected hyperparameters and diagnostics.
         layer_weights: Optional linear directions in raw residual-stream units
             for steering/erasure diagnostics, shape `(L, d)` or `(1, d)`.
+        predict_fn: Optional lightweight CPU-backed sequence scorer.
+        predict_text_fn: Optional raw-text scorer (for `tfidf`).
     """
 
     name: str
@@ -99,6 +106,44 @@ class ComparatorFit:
     report_scores: list[Float64Array]
     params: Mapping[str, Any]
     layer_weights: Float64Array | None = None
+    predict_fn: Callable[[TokenSequences], Float64Array] | None = None
+    predict_text_fn: Callable[[Sequence[str]], Float64Array] | None = None
+
+    def score_sequences(self, seqs: TokenSequences) -> Float64Array:
+        """Scores raw token sequences using the fitted comparator.
+
+        Args:
+            seqs: Raw token sequences.
+
+        Returns:
+            Float64 score array of shape `(seqs.n_items,)`.
+
+        Raises:
+            ValueError: If this comparator does not score token sequences.
+        """
+        if self.predict_fn is None:
+            raise ValueError(
+                f"comparator {self.name!r} does not score token sequences"
+            )
+        return np.asarray(self.predict_fn(seqs), dtype=np.float64)
+
+    def score_texts(self, texts: Sequence[str]) -> Float64Array:
+        """Scores raw strings using the fitted text comparator.
+
+        Args:
+            texts: Raw input strings.
+
+        Returns:
+            Float64 score array of shape `(len(texts),)`.
+
+        Raises:
+            ValueError: If this comparator does not score raw texts.
+        """
+        if self.predict_text_fn is None:
+            raise ValueError(
+                f"comparator {self.name!r} does not score raw texts"
+            )
+        return np.asarray(self.predict_text_fn(texts), dtype=np.float64)
 
 
 def _resolve_device(device: str) -> torch.device:
@@ -141,84 +186,139 @@ def _check_seq_inputs(
     return y_tr, y_sel
 
 
-def _standardize_and_project(
-    train_seqs: TokenSequences,
-    select_seqs: TokenSequences,
-    reports: Sequence[tuple[TokenSequences, int]],
-    n_train_renderings: int,
-    basis: OrthogonalBasis | None = None,
-) -> tuple[
-    Float64Array,
-    TokenSequences,
-    TokenSequences,
-    list[TokenSequences],
-]:
+def _fit_clean_standardizer(
+    train_seqs: TokenSequences, n_train_renderings: int
+) -> LayerStandardizer:
     clean_idx = np.arange(
         0, train_seqs.n_items, n_train_renderings, dtype=np.int64
     )
-    std = fit_layer_standardizer(train_seqs, clean_idx)
-    tr_s = std.transform(train_seqs)
-    sel_s = std.transform(select_seqs)
-    rep_s = [std.transform(r) for r, _ in reports]
+    return fit_layer_standardizer(train_seqs, clean_idx)
+
+
+def _standardize_last_tokens(
+    train_seqs: TokenSequences,
+    select_seqs: TokenSequences,
+    n_train_renderings: int,
+    basis: OrthogonalBasis | None = None,
+) -> tuple[LayerStandardizer, Float64Array, Float64Array, Float64Array]:
+    """Fits clean standardizer and returns standardized last tokens only."""
+    std = _fit_clean_standardizer(train_seqs, n_train_renderings)
+    raw_tr_last = train_seqs.last_tokens()
+    tr_last = std.transform_array(raw_tr_last)
+    sel_last = std.transform_array(select_seqs.last_tokens())
     if basis is not None:
-        tr_s = basis.project_sequences(tr_s)
-        sel_s = basis.project_sequences(sel_s)
-        rep_s = [basis.project_sequences(r) for r in rep_s]
-    return std.rms, tr_s, sel_s, rep_s
+        tr_last = basis.project_array(tr_last)
+        sel_last = basis.project_array(sel_last)
+    return std, raw_tr_last, tr_last, sel_last
 
 
-def _pad_single_layer(
-    seqs: TokenSequences, layer: int, device: torch.device
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Pads one layer of `TokenSequences` into `(n, T_max, d)` and bool mask."""
-    n_items = seqs.n_items
-    d_model = seqs.d_model
-    lengths = seqs.lengths
-    t_max = int(lengths.max())
-    x_np = np.zeros((n_items, t_max, d_model), dtype=np.float32)
-    mask_np = np.zeros((n_items, t_max), dtype=bool)
-    layer_data = seqs.data[layer]
-    for i in range(n_items):
-        a = int(seqs.offsets[i])
-        b = int(seqs.offsets[i + 1])
-        span = b - a
-        x_np[i, :span, :] = layer_data[a:b]
-        mask_np[i, :span] = True
-    return (
-        torch.as_tensor(x_np, dtype=torch.float32, device=device),
-        torch.as_tensor(mask_np, dtype=torch.bool, device=device),
-        torch.as_tensor(lengths, dtype=torch.int64, device=device),
-    )
+def _fold_single_layer(
+    std: LayerStandardizer,
+    basis: OrthogonalBasis | None,
+    layer: int,
+    weight: Float64Array,
+    bias: float,
+) -> tuple[Float64Array, float]:
+    """Folds standardizer and optional `Q_l^perp` into raw `(w_raw, b_raw)`."""
+    w_l = np.asarray(weight, dtype=np.float64)
+    if basis is not None and basis.bases[layer].shape[1] > 0:
+        q = basis.bases[layer]
+        w_l = w_l - q @ (q.T @ w_l)
+    w_raw = np.asarray(w_l / std.rms[layer], dtype=np.float64)
+    b_raw = float(bias - float(std.mean[layer] @ w_raw))
+    return w_raw, b_raw
 
 
-def _pad_selected_layers(
+def _pad_single_layer_chunk(
     seqs: TokenSequences,
-    layer_indices: Sequence[int],
+    layer: int,
+    start: int,
+    end: int,
+    mean_t: torch.Tensor,
+    inv_rms_t: torch.Tensor,
     device: torch.device,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Concatenates selected layers per token into `(n, T_max, k * d)`."""
-    n_items = seqs.n_items
+    """Pads items `[start:end]` of one layer and standardizes on `device`."""
+    n_chunk = end - start
+    lengths = seqs.offsets[start + 1 : end + 1] - seqs.offsets[start:end]
+    t_max = int(lengths.max())
+    d_model = seqs.d_model
+    x_np = np.zeros((n_chunk, t_max, d_model), dtype=np.float32)
+    mask_np = np.zeros((n_chunk, t_max), dtype=bool)
+    tok_a = int(seqs.offsets[start])
+    tok_b = int(seqs.offsets[end])
+    layer_slice = seqs.data[layer, tok_a:tok_b, :]
+    for i in range(n_chunk):
+        a = int(seqs.offsets[start + i]) - tok_a
+        b = int(seqs.offsets[start + i + 1]) - tok_a
+        span = b - a
+        x_np[i, :span, :] = layer_slice[a:b]
+        mask_np[i, :span] = True
+    x_t = torch.as_tensor(x_np, dtype=torch.float32, device=device)
+    m_t = torch.as_tensor(mask_np, dtype=torch.bool, device=device)
+    l_t = torch.as_tensor(lengths, dtype=torch.int64, device=device)
+    x_t.sub_(mean_t).mul_(inv_rms_t)
+    x_t.masked_fill_(~m_t.unsqueeze(-1), 0.0)
+    return x_t, m_t, l_t
+
+
+def _pad_selected_layers_chunk(
+    seqs: TokenSequences,
+    layer_indices: Sequence[int],
+    start: int,
+    end: int,
+    mean_cat: torch.Tensor,
+    inv_rms_cat: torch.Tensor,
+    device: torch.device,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Pads `[start:end]` across `layer_indices` and standardizes on device."""
+    n_chunk = end - start
     d_model = seqs.d_model
     k_sel = len(layer_indices)
-    lengths = seqs.lengths
+    lengths = seqs.offsets[start + 1 : end + 1] - seqs.offsets[start:end]
     t_max = int(lengths.max())
-    x_np = np.zeros((n_items, t_max, k_sel * d_model), dtype=np.float32)
-    mask_np = np.zeros((n_items, t_max), dtype=bool)
+    x_np = np.zeros((n_chunk, t_max, k_sel * d_model), dtype=np.float32)
+    mask_np = np.zeros((n_chunk, t_max), dtype=bool)
+    tok_a = int(seqs.offsets[start])
+    tok_b = int(seqs.offsets[end])
     for j, layer in enumerate(layer_indices):
-        layer_data = seqs.data[layer]
+        layer_slice = seqs.data[layer, tok_a:tok_b, :]
         c0 = j * d_model
         c1 = c0 + d_model
-        for i in range(n_items):
-            a = int(seqs.offsets[i])
-            b = int(seqs.offsets[i + 1])
+        for i in range(n_chunk):
+            a = int(seqs.offsets[start + i]) - tok_a
+            b = int(seqs.offsets[start + i + 1]) - tok_a
             span = b - a
-            x_np[i, :span, c0:c1] = layer_data[a:b]
+            x_np[i, :span, c0:c1] = layer_slice[a:b]
             if j == 0:
                 mask_np[i, :span] = True
+    x_t = torch.as_tensor(x_np, dtype=torch.float32, device=device)
+    m_t = torch.as_tensor(mask_np, dtype=torch.bool, device=device)
+    l_t = torch.as_tensor(lengths, dtype=torch.int64, device=device)
+    x_t.sub_(mean_cat).mul_(inv_rms_cat)
+    x_t.masked_fill_(~m_t.unsqueeze(-1), 0.0)
+    return x_t, m_t, l_t
+
+
+def _selected_std_vectors(
+    std: LayerStandardizer,
+    layer_indices: Sequence[int],
+    d_model: int,
+    device: torch.device,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    mean_np = np.concatenate(
+        [std.mean[layer] for layer in layer_indices]
+    ).astype(np.float32)
+    inv_rms_np = np.repeat(
+        np.array(
+            [1.0 / float(std.rms[layer]) for layer in layer_indices],
+            dtype=np.float32,
+        ),
+        d_model,
+    )
     return (
-        torch.as_tensor(x_np, dtype=torch.float32, device=device),
-        torch.as_tensor(mask_np, dtype=torch.bool, device=device),
-        torch.as_tensor(lengths, dtype=torch.int64, device=device),
+        torch.as_tensor(mean_np, dtype=torch.float32, device=device),
+        torch.as_tensor(inv_rms_np, dtype=torch.float32, device=device),
     )
 
 
@@ -228,7 +328,6 @@ def _fit_per_layer_anchor_lr(
     sel_last: Float64Array,
     select_labels: IntArray,
     n_sel_conditions: int,
-    rep_lasts: Sequence[Float64Array],
     lambdas: Sequence[float],
     device: str,
 ) -> tuple[
@@ -238,7 +337,6 @@ def _fit_per_layer_anchor_lr(
     Float64Array,
     Float64Array,
     Float64Array,
-    list[Float64Array],
 ]:
     """Fits anchor-token L2 LR across all layers and picks `lam_l` per layer."""
     n_layers = tr_last.shape[0]
@@ -259,10 +357,6 @@ def _fit_per_layer_anchor_lr(
     crit_best = crit[idx, best_j]
     tr_scores = np.einsum("lnd,ld->ln", tr_last, w_best) + b_best[:, None]
     sel_scores = sel_grid[idx, best_j]
-    rep_scores = [
-        np.einsum("lnd,ld->ln", rep, w_best) + b_best[:, None]
-        for rep in rep_lasts
-    ]
     return (
         w_best,
         b_best,
@@ -270,7 +364,6 @@ def _fit_per_layer_anchor_lr(
         crit_best,
         tr_scores,
         sel_scores,
-        rep_scores,
     )
 
 
@@ -313,28 +406,33 @@ def fit_l2_lr(
         n_sel_conditions,
         reports,
     )
-    rms, tr_s, sel_s, rep_s = _standardize_and_project(
-        train_seqs, select_seqs, reports, n_train_renderings, basis
+    std, _, tr_last, sel_last = _standardize_last_tokens(
+        train_seqs, select_seqs, n_train_renderings, basis
     )
     row_y = np.repeat(y_tr, n_train_renderings)
-    w_best, _, lam_best, crit_best, _, sel_scores, rep_scores = (
+    w_best, b_best, lam_best, crit_best, _, sel_scores = (
         _fit_per_layer_anchor_lr(
-            tr_s.last_tokens(),
+            tr_last,
             row_y,
-            sel_s.last_tokens(),
+            sel_last,
             y_sel,
             n_sel_conditions,
-            [r.last_tokens() for r in rep_s],
             lambdas,
             device,
         )
     )
     layer = pick_layer(crit_best, lam_best)
-    rep_out = [
-        rep_scores[i][layer].reshape(-1, n_c)
-        for i, (_, n_c) in enumerate(reports)
-    ]
-    raw_w = (w_best[layer] / rms[layer])[None, :]
+    w_raw, b_raw = _fold_single_layer(
+        std, basis, layer, w_best[layer], float(b_best[layer])
+    )
+
+    def predict(seqs: TokenSequences) -> Float64Array:
+        last_idx = seqs.offsets[1:] - 1
+        h = np.asarray(seqs.data[layer, last_idx, :], dtype=np.float64)
+        return np.asarray(h @ w_raw + b_raw, dtype=np.float64)
+
+    rep_out = [predict(r_seq).reshape(-1, n_c) for r_seq, n_c in reports]
+    raw_w = (w_best[layer] / std.rms[layer])[None, :]
     return ComparatorFit(
         name="l2_lr",
         criterion=float(crit_best[layer]),
@@ -342,6 +440,7 @@ def fit_l2_lr(
         report_scores=rep_out,
         params={"layer": int(layer), "lambda": float(lam_best[layer])},
         layer_weights=np.asarray(raw_w, dtype=np.float64),
+        predict_fn=predict,
     )
 
 
@@ -378,12 +477,10 @@ def fit_diff_mean(
         n_sel_conditions,
         reports,
     )
-    rms, tr_s, sel_s, rep_s = _standardize_and_project(
-        train_seqs, select_seqs, reports, n_train_renderings
+    std, _, tr_last, sel_last = _standardize_last_tokens(
+        train_seqs, select_seqs, n_train_renderings
     )
     row_y = np.repeat(y_tr, n_train_renderings)
-    tr_last = tr_s.last_tokens()
-    sel_last = sel_s.last_tokens()
     directions = tr_last[:, row_y == 1, :].mean(axis=1) - tr_last[
         :, row_y == 0, :
     ].mean(axis=1)
@@ -392,11 +489,15 @@ def fit_diff_mean(
     )
     crit = worst_condition_auroc(sel_scores, y_sel)
     layer = pick_layer(crit, np.ones(train_seqs.n_layers, dtype=np.float64))
-    rep_out = [
-        (r.last_tokens()[layer] @ directions[layer]).reshape(-1, n_c)
-        for r, (_, n_c) in zip(rep_s, reports, strict=True)
-    ]
-    raw_w = (directions[layer] / rms[layer])[None, :]
+    w_raw, b_raw = _fold_single_layer(std, None, layer, directions[layer], 0.0)
+
+    def predict(seqs: TokenSequences) -> Float64Array:
+        last_idx = seqs.offsets[1:] - 1
+        h = np.asarray(seqs.data[layer, last_idx, :], dtype=np.float64)
+        return np.asarray(h @ w_raw + b_raw, dtype=np.float64)
+
+    rep_out = [predict(r_seq).reshape(-1, n_c) for r_seq, n_c in reports]
+    raw_w = (directions[layer] / std.rms[layer])[None, :]
     return ComparatorFit(
         name="diff_mean",
         criterion=float(crit[layer]),
@@ -404,20 +505,51 @@ def fit_diff_mean(
         report_scores=rep_out,
         params={"layer": int(layer)},
         layer_weights=np.asarray(raw_w, dtype=np.float64),
+        predict_fn=predict,
     )
 
 
-def _standardize_layer_logits(
+def _layer_logit_stats(
     tr_scores: Float64Array,
-    sel_scores: Float64Array,
-    rep_scores: Sequence[Float64Array],
-) -> tuple[Float64Array, list[Float64Array]]:
+) -> tuple[Float64Array, Float64Array]:
     means = tr_scores.mean(axis=1)
     stds = tr_scores.std(axis=1)
     scales = np.where(stds > 1e-8, stds, 1.0)
-    sel_std = (sel_scores - means[:, None, None]) / scales[:, None, None]
-    rep_std = [(rep - means[:, None]) / scales[:, None] for rep in rep_scores]
-    return np.asarray(sel_std, dtype=np.float64), rep_std
+    return (
+        np.asarray(means, dtype=np.float64),
+        np.asarray(scales, dtype=np.float64),
+    )
+
+
+def _make_window_predictor(
+    std: LayerStandardizer,
+    basis: OrthogonalBasis | None,
+    layer_ids: tuple[int, ...],
+    w_best: Float64Array,
+    b_best: Float64Array,
+    logit_means: Float64Array,
+    logit_scales: Float64Array,
+) -> Callable[[TokenSequences], Float64Array]:
+    w_eff = np.empty((len(layer_ids), w_best.shape[1]), dtype=np.float64)
+    b_eff = np.empty(len(layer_ids), dtype=np.float64)
+    for pos, layer in enumerate(layer_ids):
+        w_raw, b_raw = _fold_single_layer(
+            std, basis, layer, w_best[layer], float(b_best[layer])
+        )
+        scale = float(logit_scales[layer])
+        w_eff[pos] = w_raw / scale
+        b_eff[pos] = (b_raw - float(logit_means[layer])) / scale
+    inv_count = 1.0 / float(len(layer_ids))
+
+    def predict(seqs: TokenSequences) -> Float64Array:
+        last_idx = seqs.offsets[1:] - 1
+        acc = np.zeros(seqs.n_items, dtype=np.float64)
+        for pos, layer in enumerate(layer_ids):
+            h = np.asarray(seqs.data[layer, last_idx, :], dtype=np.float64)
+            acc += h @ w_eff[pos] + b_eff[pos]
+        return np.asarray(acc * inv_count, dtype=np.float64)
+
+    return predict
 
 
 def fit_layer_mix(
@@ -461,18 +593,17 @@ def fit_layer_mix(
         n_sel_conditions,
         reports,
     )
-    rms, tr_s, sel_s, rep_s = _standardize_and_project(
-        train_seqs, select_seqs, reports, n_train_renderings, basis
+    std, _, tr_last, sel_last = _standardize_last_tokens(
+        train_seqs, select_seqs, n_train_renderings, basis
     )
     row_y = np.repeat(y_tr, n_train_renderings)
-    w_best, _, lam_best, crit_best, tr_scores, sel_scores, rep_scores = (
+    w_best, b_best, lam_best, crit_best, tr_scores, sel_scores = (
         _fit_per_layer_anchor_lr(
-            tr_s.last_tokens(),
+            tr_last,
             row_y,
-            sel_s.last_tokens(),
+            sel_last,
             y_sel,
             n_sel_conditions,
-            [r.last_tokens() for r in rep_s],
             lambdas,
             device,
         )
@@ -483,15 +614,15 @@ def fit_layer_mix(
         range(n_layers - k_win + 1),
         key=lambda st: (float(crit_best[st : st + k_win].mean()), -st),
     )
-    sel_std, rep_std = _standardize_layer_logits(
-        tr_scores, sel_scores, rep_scores
-    )
+    means, scales = _layer_logit_stats(tr_scores)
+    sel_std = (sel_scores - means[:, None, None]) / scales[:, None, None]
     win = slice(best_start, best_start + k_win)
     sel_mix = sel_std[win].mean(axis=0)
-    rep_out = [
-        rep_std[i][win].mean(axis=0).reshape(-1, n_c)
-        for i, (_, n_c) in enumerate(reports)
-    ]
+    win_layers = tuple(range(best_start, best_start + k_win))
+    predict = _make_window_predictor(
+        std, basis, win_layers, w_best, b_best, means, scales
+    )
+    rep_out = [predict(r_seq).reshape(-1, n_c) for r_seq, n_c in reports]
     crit_val = float(worst_condition_auroc(sel_mix[None], y_sel)[0])
     return ComparatorFit(
         name="layer_mix",
@@ -503,7 +634,8 @@ def fit_layer_mix(
             "window_size": int(k_win),
             "layer_lambdas": [float(v) for v in lam_best],
         },
-        layer_weights=np.asarray(w_best / rms[:, None], dtype=np.float64),
+        layer_weights=np.asarray(w_best / std.rms[:, None], dtype=np.float64),
+        predict_fn=predict,
     )
 
 
@@ -546,30 +678,29 @@ def fit_hallutracer(
         n_sel_conditions,
         reports,
     )
-    rms, tr_s, sel_s, rep_s = _standardize_and_project(
-        train_seqs, select_seqs, reports, n_train_renderings, basis
+    std, _, tr_last, sel_last = _standardize_last_tokens(
+        train_seqs, select_seqs, n_train_renderings, basis
     )
     row_y = np.repeat(y_tr, n_train_renderings)
-    w_best, _, lam_best, _, tr_scores, sel_scores, rep_scores = (
+    w_best, b_best, lam_best, _, tr_scores, sel_scores = (
         _fit_per_layer_anchor_lr(
-            tr_s.last_tokens(),
+            tr_last,
             row_y,
-            sel_s.last_tokens(),
+            sel_last,
             y_sel,
             n_sel_conditions,
-            [r.last_tokens() for r in rep_s],
             lambdas,
             device,
         )
     )
-    sel_std, rep_std = _standardize_layer_logits(
-        tr_scores, sel_scores, rep_scores
-    )
+    means, scales = _layer_logit_stats(tr_scores)
+    sel_std = (sel_scores - means[:, None, None]) / scales[:, None, None]
     sel_avg = sel_std.mean(axis=0)
-    rep_out = [
-        rep_std[i].mean(axis=0).reshape(-1, n_c)
-        for i, (_, n_c) in enumerate(reports)
-    ]
+    all_layers = tuple(range(train_seqs.n_layers))
+    predict = _make_window_predictor(
+        std, basis, all_layers, w_best, b_best, means, scales
+    )
+    rep_out = [predict(r_seq).reshape(-1, n_c) for r_seq, n_c in reports]
     crit_val = float(worst_condition_auroc(sel_avg[None], y_sel)[0])
     return ComparatorFit(
         name="hallutracer",
@@ -577,7 +708,8 @@ def fit_hallutracer(
         select_scores=np.asarray(sel_avg, dtype=np.float64),
         report_scores=rep_out,
         params={"layer_lambdas": [float(v) for v in lam_best]},
-        layer_weights=np.asarray(w_best / rms[:, None], dtype=np.float64),
+        layer_weights=np.asarray(w_best / std.rms[:, None], dtype=np.float64),
+        predict_fn=predict,
     )
 
 
@@ -626,17 +758,16 @@ def fit_logistic_stack(
         n_sel_conditions,
         reports,
     )
-    rms, tr_s, sel_s, rep_s = _standardize_and_project(
-        train_seqs, select_seqs, reports, n_train_renderings
+    std, raw_tr_last, tr_last, sel_last = _standardize_last_tokens(
+        train_seqs, select_seqs, n_train_renderings
     )
     row_y = np.repeat(y_tr, n_train_renderings)
-    w_best, _, lam_best, _, _, sel_layer, rep_layer = _fit_per_layer_anchor_lr(
-        tr_s.last_tokens(),
+    w_best, b_best, lam_best, _, _, sel_layer = _fit_per_layer_anchor_lr(
+        tr_last,
         row_y,
-        sel_s.last_tokens(),
+        sel_last,
         y_sel,
         n_sel_conditions,
-        [r.last_tokens() for r in rep_s],
         lambdas,
         device,
     )
@@ -652,22 +783,20 @@ def fit_logistic_stack(
         held_r = (
             held_t[:, None] * n_train_renderings + offsets[None, :]
         ).ravel()
-        fold_tr_raw = train_seqs.slice_items(fit_r)
-        fold_he_raw = train_seqs.slice_items(held_r)
-        clean_local = np.arange(
-            0, fit_r.size, n_train_renderings, dtype=np.int64
-        )
-        f_std = fit_layer_standardizer(fold_tr_raw, clean_local)
-        f_tr = f_std.transform(fold_tr_raw).last_tokens()
-        f_he = f_std.transform(fold_he_raw).last_tokens()
+        f_std = fit_layer_standardizer(train_seqs, fit_t * n_train_renderings)
+        f_tr = f_std.transform_array(raw_tr_last[:, fit_r, :])
+        f_he = f_std.transform_array(raw_tr_last[:, held_r, :])
         fw, fb = fit_l2_logistic_weights(
             f_tr, row_y[fit_r], lam_best, per_layer=True, device=device
         )
         oof[held_r] = (np.einsum("lnd,ld->ln", f_he, fw) + fb[:, None]).T
 
+    oof_mean = np.asarray(oof.mean(axis=0), dtype=np.float64)
+    oof_dev = np.asarray(oof.std(axis=0), dtype=np.float64)
+    oof_scale = np.asarray(np.where(oof_dev > 1e-8, oof_dev, 1.0), np.float64)
+    oof_s = (oof - oof_mean) / oof_scale
     sel_flat = np.moveaxis(sel_layer, 0, -1).reshape(-1, n_layers)
-    rep_flats = [rep.T for rep in rep_layer]
-    oof_s, sel_std, reps_std = mr.standardize_oof(oof, sel_flat, rep_flats)
+    sel_std = (sel_flat - oof_mean) / oof_scale
     lam_arr = np.asarray(lambdas, dtype=np.float64)
     sw, sb = fit_l2_logistic_weights(
         oof_s[None], row_y, lam_arr, per_layer=False, device="cpu"
@@ -677,10 +806,27 @@ def fit_logistic_stack(
     )
     crit = worst_condition_auroc(sel_grid, y_sel)
     best_s = int(pick_grid(crit[None], lam_arr)[0])
-    rep_out = [
-        (r_std @ sw[0, best_s] + sb[0, best_s]).reshape(-1, n_c)
-        for r_std, (_, n_c) in zip(reps_std, reports, strict=True)
-    ]
+    w_stack = np.asarray(sw[0, best_s], dtype=np.float64)
+    b_stack = float(sb[0, best_s])
+    w_raw_all = np.asarray(w_best / std.rms[:, None], dtype=np.float64)
+    b_raw_all = np.asarray(
+        b_best - np.einsum("ld,ld->l", std.mean, w_raw_all), dtype=np.float64
+    )
+
+    def predict(seqs: TokenSequences) -> Float64Array:
+        last_idx = seqs.offsets[1:] - 1
+        layer_scores = np.empty((seqs.n_items, n_layers), dtype=np.float64)
+        for layer_i in range(n_layers):
+            h = np.asarray(seqs.data[layer_i, last_idx, :], dtype=np.float64)
+            layer_scores[:, layer_i] = (
+                h @ w_raw_all[layer_i] + b_raw_all[layer_i]
+            )
+        return np.asarray(
+            ((layer_scores - oof_mean) / oof_scale) @ w_stack + b_stack,
+            dtype=np.float64,
+        )
+
+    rep_out = [predict(r_seq).reshape(-1, n_c) for r_seq, n_c in reports]
     return ComparatorFit(
         name="logistic_stack",
         criterion=float(crit[best_s]),
@@ -690,38 +836,134 @@ def fit_logistic_stack(
             "stack_lambda": float(lam_arr[best_s]),
             "layer_lambdas": [float(v) for v in lam_best],
         },
-        layer_weights=np.asarray(w_best / rms[:, None], dtype=np.float64),
+        layer_weights=w_raw_all,
+        predict_fn=predict,
     )
 
 
-def _train_torch_probe(
-    forward_fn: Callable[[], torch.Tensor],
+def _train_torch_probe_chunked(
+    n_items: int,
+    chunk_size: int,
+    chunk_loader: Callable[
+        [int, int], tuple[torch.Tensor, torch.Tensor, torch.Tensor]
+    ],
+    forward_chunk: Callable[
+        [torch.Tensor, torch.Tensor, torch.Tensor], torch.Tensor
+    ],
     params: Sequence[torch.Tensor],
     y_train: torch.Tensor,
     lam: float,
     *,
     epochs: int,
     lr: float,
-    seed: int,
     l2_params: Sequence[torch.Tensor],
+    cached_single: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = (
+        None
+    ),
 ) -> None:
-    """Runs deterministic full-batch AdamW + cosine schedule for a probe."""
-    del seed
+    """Runs exact full-batch Adam + cosine schedule via chunked grad accum."""
+    if chunk_size < 1:
+        raise ValueError(f"chunk_size must be >= 1, got {chunk_size}")
     opt = torch.optim.Adam(params, lr=lr)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(
         opt, T_max=max(1, epochs)
     )
+    inv_n = 1.0 / float(n_items)
+    y_f64 = y_train.to(torch.float64)
+    single_batch = cached_single
+    if single_batch is None and n_items <= chunk_size:
+        single_batch = chunk_loader(0, n_items)
     for _ in range(epochs):
         opt.zero_grad(set_to_none=True)
-        logits = forward_fn()
-        loss = fn.binary_cross_entropy_with_logits(logits, y_train)
-        if lam > 0.0 and l2_params:
-            reg = sum((p * p).sum() for p in l2_params)
-            loss = loss + 0.5 * lam * reg
-        loss.backward()  # type: ignore[no-untyped-call]
+        if single_batch is not None:
+            logits = forward_chunk(*single_batch)
+            loss = (
+                fn.binary_cross_entropy_with_logits(
+                    logits.to(torch.float64), y_f64, reduction="sum"
+                )
+                * inv_n
+            )
+            loss.backward()  # type: ignore[no-untyped-call]
+            if lam > 0.0 and l2_params:
+                reg = torch.zeros(
+                    (), dtype=torch.float64, device=l2_params[0].device
+                )
+                for p in l2_params:
+                    reg = reg + (p.to(torch.float64) ** 2).sum()
+                (0.5 * lam * reg).backward()  # type: ignore[no-untyped-call]
+        else:
+            grad_acc = [
+                torch.zeros_like(p, dtype=torch.float64) for p in params
+            ]
+            for start in range(0, n_items, chunk_size):
+                end = min(start + chunk_size, n_items)
+                opt.zero_grad(set_to_none=True)
+                x_c, m_c, l_c = chunk_loader(start, end)
+                logits = forward_chunk(x_c, m_c, l_c)
+                loss = fn.binary_cross_entropy_with_logits(
+                    logits.to(torch.float64), y_f64[start:end], reduction="sum"
+                )
+                loss.backward()  # type: ignore[no-untyped-call]
+                for acc, p in zip(grad_acc, params, strict=True):
+                    if p.grad is not None:
+                        acc.add_(p.grad.to(torch.float64))
+            opt.zero_grad(set_to_none=True)
+            if lam > 0.0 and l2_params:
+                reg = torch.zeros(
+                    (), dtype=torch.float64, device=l2_params[0].device
+                )
+                for p in l2_params:
+                    reg = reg + (p.to(torch.float64) ** 2).sum()
+                (0.5 * lam * reg).backward()  # type: ignore[no-untyped-call]
+            for acc, p in zip(grad_acc, params, strict=True):
+                total = acc * inv_n
+                if p.grad is not None:
+                    total = total + p.grad.to(torch.float64)
+                p.grad = total.to(p.dtype)
         torch.nn.utils.clip_grad_norm_(params, max_norm=5.0)
         opt.step()
         sched.step()
+
+
+def _score_torch_probe_chunked(
+    seqs: TokenSequences,
+    chunk_size: int,
+    chunk_loader: Callable[
+        [TokenSequences, int, int],
+        tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+    ],
+    forward_chunk: Callable[
+        [torch.Tensor, torch.Tensor, torch.Tensor], torch.Tensor
+    ],
+    cached_single: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = (
+        None
+    ),
+) -> Float64Array:
+    """Scores `seqs` chunk-by-chunk under `torch.inference_mode()`."""
+    if chunk_size < 1:
+        raise ValueError(f"chunk_size must be >= 1, got {chunk_size}")
+    out = np.empty(seqs.n_items, dtype=np.float64)
+    with torch.inference_mode():
+        if cached_single is not None:
+            out[:] = (
+                forward_chunk(*cached_single)
+                .detach()
+                .cpu()
+                .numpy()
+                .astype(np.float64)
+            )
+            return out
+        for start in range(0, seqs.n_items, chunk_size):
+            end = min(start + chunk_size, seqs.n_items)
+            x_c, m_c, l_c = chunk_loader(seqs, start, end)
+            out[start:end] = (
+                forward_chunk(x_c, m_c, l_c)
+                .detach()
+                .cpu()
+                .numpy()
+                .astype(np.float64)
+            )
+    return out
 
 
 def fit_attention_probe(
@@ -737,6 +979,7 @@ def fit_attention_probe(
     epochs: int = 60,
     lr: float = 5e-2,
     seed: int = 0,
+    chunk_size: int = SINGLE_LAYER_CHUNK,
     device: str = "cpu",
 ) -> ComparatorFit:
     """Fits single-layer softmax `Attention Probe` (McKenzie et al. 2025).
@@ -753,11 +996,13 @@ def fit_attention_probe(
         epochs: Optimization steps per fit.
         lr: Initial Adam learning rate.
         seed: Deterministic initialization seed.
+        chunk_size: Items per gradient-accumulation and inference chunk.
         device: Torch device.
 
     Returns:
         Fitted `ComparatorFit` named `"attention_probe"`.
     """
+    del seed
     y_tr, y_sel = _check_seq_inputs(
         train_seqs,
         labels,
@@ -767,75 +1012,114 @@ def fit_attention_probe(
         n_sel_conditions,
         reports,
     )
-    _, tr_s, sel_s, rep_s = _standardize_and_project(
-        train_seqs, select_seqs, reports, n_train_renderings
-    )
+    if chunk_size < 1:
+        raise ValueError(f"chunk_size must be >= 1, got {chunk_size}")
+    std = _fit_clean_standardizer(train_seqs, n_train_renderings)
     dev = _resolve_device(device)
     row_y = np.repeat(y_tr, n_train_renderings)
     y_t = torch.as_tensor(row_y, dtype=torch.float32, device=dev)
     lam_arr = np.asarray(lambdas, dtype=np.float64)
-    n_layers = tr_s.n_layers
-    d_model = tr_s.d_model
+    n_layers = train_seqs.n_layers
+    d_model = train_seqs.d_model
 
     # Mean-token L2 LR provides a non-zero initial value head so queries get
     # immediate non-zero gradients instead of stalling at the zero saddle.
+    tr_mean_std = std.transform_array(train_seqs.mean_tokens())
     init_w, init_b = fit_l2_logistic_weights(
-        tr_s.mean_tokens(), row_y, (1e-2,), per_layer=False, device=device
+        tr_mean_std, row_y, (1e-2,), per_layer=False, device=device
     )
+
+    def score_batch(
+        x: torch.Tensor,
+        mask: torch.Tensor,
+        lengths: torch.Tensor,
+        q_vec: torch.Tensor,
+        v_vec: torch.Tensor,
+        b_val: torch.Tensor,
+    ) -> torch.Tensor:
+        del lengths
+        x64 = x.to(torch.float64)
+        q_logits = torch.einsum("btd,d->bt", x64, q_vec).masked_fill(
+            ~mask, float("-inf")
+        )
+        attn = torch.softmax(q_logits, dim=-1)
+        vals = torch.einsum("btd,d->bt", x64, v_vec)
+        return (attn * vals).sum(dim=-1) + b_val
 
     best_crit = -np.inf
     best_lam = -np.inf
     best_layer = 0
     best_sel = np.zeros((y_sel.size, n_sel_conditions), dtype=np.float64)
-    best_state: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
+    best_state_cpu: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = (
+        None
+    )
 
     for layer in range(n_layers):
-        x_tr, m_tr, _ = _pad_single_layer(tr_s, layer, dev)
-        x_sel, m_sel, _ = _pad_single_layer(sel_s, layer, dev)
+        mean_t = torch.as_tensor(
+            std.mean[layer], dtype=torch.float32, device=dev
+        )
+        inv_rms_t = torch.tensor(
+            1.0 / float(std.rms[layer]), dtype=torch.float32, device=dev
+        )
 
-        def score_batch(
-            x: torch.Tensor,
-            mask: torch.Tensor,
-            q_vec: torch.Tensor,
-            v_vec: torch.Tensor,
-            b_val: torch.Tensor,
-        ) -> torch.Tensor:
-            q_logits = torch.einsum("btd,d->bt", x, q_vec).masked_fill(
-                ~mask, float("-inf")
+        def load_chunk(
+            seqs: TokenSequences,
+            start: int,
+            end: int,
+            lyr: int = layer,
+            m_t: torch.Tensor = mean_t,
+            ir_t: torch.Tensor = inv_rms_t,
+        ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+            return _pad_single_layer_chunk(
+                seqs, lyr, start, end, m_t, ir_t, dev
             )
-            attn = torch.softmax(q_logits, dim=-1)
-            vals = torch.einsum("btd,d->bt", x, v_vec) + b_val
-            return (attn * vals).sum(dim=-1)
+
+        tr_cached = (
+            load_chunk(train_seqs, 0, train_seqs.n_items)
+            if train_seqs.n_items <= chunk_size
+            else None
+        )
+        sel_cached = (
+            load_chunk(select_seqs, 0, select_seqs.n_items)
+            if select_seqs.n_items <= chunk_size
+            else None
+        )
+
+        load_train = partial(load_chunk, train_seqs)
 
         for lam in lam_arr:
-            q = torch.zeros(d_model, dtype=torch.float32, device=dev)
+            q = torch.zeros(d_model, dtype=torch.float64, device=dev)
             v = torch.as_tensor(
-                init_w[layer, 0], dtype=torch.float32, device=dev
+                init_w[layer, 0], dtype=torch.float64, device=dev
             ).clone()
             b = torch.tensor(
-                float(init_b[layer, 0]), dtype=torch.float32, device=dev
+                float(init_b[layer, 0]), dtype=torch.float64, device=dev
             )
             q.requires_grad_(True)
             v.requires_grad_(True)
             b.requires_grad_(True)
-            _train_torch_probe(
-                partial(score_batch, x_tr, m_tr, q, v, b),
+            fwd_cur = partial(score_batch, q_vec=q, v_vec=v, b_val=b)
+
+            _train_torch_probe_chunked(
+                train_seqs.n_items,
+                chunk_size,
+                load_train,
+                fwd_cur,
                 (q, v, b),
                 y_t,
                 float(lam),
                 epochs=epochs,
                 lr=lr,
-                seed=seed + layer * 31,
                 l2_params=(q, v),
+                cached_single=tr_cached,
             )
-            with torch.inference_mode():
-                s_sel = (
-                    score_batch(x_sel, m_sel, q, v, b)
-                    .cpu()
-                    .numpy()
-                    .astype(np.float64)
-                    .reshape(y_sel.size, n_sel_conditions)
-                )
+            s_sel = _score_torch_probe_chunked(
+                select_seqs,
+                chunk_size,
+                load_chunk,
+                fwd_cur,
+                cached_single=sel_cached,
+            ).reshape(y_sel.size, n_sel_conditions)
             crit = float(worst_condition_auroc(s_sel[None], y_sel)[0])
             if (crit > best_crit + SLACK) or (
                 abs(crit - best_crit) <= SLACK and (lam > best_lam + SLACK)
@@ -844,32 +1128,40 @@ def fit_attention_probe(
                 best_lam = float(lam)
                 best_layer = layer
                 best_sel = s_sel
-                best_state = (
-                    q.detach().clone(),
-                    v.detach().clone(),
-                    b.detach().clone(),
+                best_state_cpu = (
+                    q.detach().cpu().clone(),
+                    v.detach().cpu().clone(),
+                    b.detach().cpu().clone(),
                 )
 
-    assert best_state is not None
-    q_win, v_win, b_win = best_state
-    rep_out: list[Float64Array] = []
-    with torch.inference_mode():
-        for r_seq, (_, n_c) in zip(rep_s, reports, strict=True):
-            x_r, m_r, _ = _pad_single_layer(r_seq, best_layer, dev)
-            q_logits = torch.einsum("btd,d->bt", x_r, q_win).masked_fill(
-                ~m_r, float("-inf")
-            )
-            attn = torch.softmax(q_logits, dim=-1)
-            vals = torch.einsum("btd,d->bt", x_r, v_win) + b_win
-            scores = (attn * vals).sum(dim=-1).cpu().numpy().astype(np.float64)
-            rep_out.append(scores.reshape(-1, n_c))
+    assert best_state_cpu is not None
+    q_cpu, v_cpu, b_cpu = best_state_cpu
+    win_mean_cpu = np.asarray(std.mean[best_layer], dtype=np.float32).copy()
+    win_inv_rms = float(1.0 / float(std.rms[best_layer]))
 
+    def predict(seqs: TokenSequences) -> Float64Array:
+        m_dev = torch.as_tensor(win_mean_cpu, dtype=torch.float32, device=dev)
+        ir_dev = torch.tensor(win_inv_rms, dtype=torch.float32, device=dev)
+        q_d = q_cpu.to(dev)
+        v_d = v_cpu.to(dev)
+        b_d = b_cpu.to(dev)
+        return _score_torch_probe_chunked(
+            seqs,
+            chunk_size,
+            lambda sq, a, b_end: _pad_single_layer_chunk(
+                sq, best_layer, a, b_end, m_dev, ir_dev, dev
+            ),
+            lambda x, m, ln: score_batch(x, m, ln, q_d, v_d, b_d),
+        )
+
+    rep_out = [predict(r_seq).reshape(-1, n_c) for r_seq, n_c in reports]
     return ComparatorFit(
         name="attention_probe",
         criterion=best_crit,
         select_scores=best_sel,
         report_scores=rep_out,
         params={"layer": int(best_layer), "lambda": best_lam},
+        predict_fn=predict,
     )
 
 
@@ -888,6 +1180,7 @@ def fit_multimax(
     epochs: int = 50,
     lr: float = 1e-2,
     seed: int = 0,
+    chunk_size: int = SINGLE_LAYER_CHUNK,
     device: str = "cpu",
 ) -> ComparatorFit:
     """Fits `MultiMax` (Kramar et al. 2026, Eq. 9): MLP + H heads hard max sum.
@@ -906,6 +1199,7 @@ def fit_multimax(
         epochs: Optimization steps.
         lr: Initial Adam learning rate.
         seed: Deterministic initialization seed.
+        chunk_size: Items per gradient-accumulation and inference chunk.
         device: Torch device.
 
     Returns:
@@ -920,24 +1214,26 @@ def fit_multimax(
         n_sel_conditions,
         reports,
     )
-    _, tr_s, sel_s, rep_s = _standardize_and_project(
-        train_seqs, select_seqs, reports, n_train_renderings
-    )
+    if chunk_size < 1:
+        raise ValueError(f"chunk_size must be >= 1, got {chunk_size}")
+    std = _fit_clean_standardizer(train_seqs, n_train_renderings)
     dev = _resolve_device(device)
     row_y = np.repeat(y_tr, n_train_renderings)
     y_t = torch.as_tensor(row_y, dtype=torch.float32, device=dev)
     lam_arr = np.asarray(lambdas, dtype=np.float64)
-    n_layers = tr_s.n_layers
-    d_model = tr_s.d_model
+    n_layers = train_seqs.n_layers
+    d_model = train_seqs.d_model
 
     def forward(
         x: torch.Tensor,
         mask: torch.Tensor,
+        lengths: torch.Tensor,
         w1: torch.Tensor,
         b1: torch.Tensor,
         vh: torch.Tensor,
         b_out: torch.Tensor,
     ) -> torch.Tensor:
+        del lengths
         hidden = fn.relu(torch.matmul(x, w1) + b1)
         head_vals = torch.matmul(hidden, vh).masked_fill(
             ~mask.unsqueeze(-1), float("-inf")
@@ -948,11 +1244,41 @@ def fit_multimax(
     best_lam = -np.inf
     best_layer = 0
     best_sel = np.zeros((y_sel.size, n_sel_conditions), dtype=np.float64)
-    best_state: tuple[torch.Tensor, ...] | None = None
+    best_state_cpu: tuple[torch.Tensor, ...] | None = None
 
     for layer in range(n_layers):
-        x_tr, m_tr, _ = _pad_single_layer(tr_s, layer, dev)
-        x_sel, m_sel, _ = _pad_single_layer(sel_s, layer, dev)
+        mean_t = torch.as_tensor(
+            std.mean[layer], dtype=torch.float32, device=dev
+        )
+        inv_rms_t = torch.tensor(
+            1.0 / float(std.rms[layer]), dtype=torch.float32, device=dev
+        )
+
+        def load_chunk(
+            seqs: TokenSequences,
+            start: int,
+            end: int,
+            lyr: int = layer,
+            m_t: torch.Tensor = mean_t,
+            ir_t: torch.Tensor = inv_rms_t,
+        ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+            return _pad_single_layer_chunk(
+                seqs, lyr, start, end, m_t, ir_t, dev
+            )
+
+        tr_cached = (
+            load_chunk(train_seqs, 0, train_seqs.n_items)
+            if train_seqs.n_items <= chunk_size
+            else None
+        )
+        sel_cached = (
+            load_chunk(select_seqs, 0, select_seqs.n_items)
+            if select_seqs.n_items <= chunk_size
+            else None
+        )
+
+        load_train = partial(load_chunk, train_seqs)
+
         for lam in lam_arr:
             gen = torch.Generator(device=dev)
             gen.manual_seed(seed + layer * 97 + 13)
@@ -966,24 +1292,28 @@ def fit_multimax(
                 * ((1.0 / max(mlp_width * n_heads, 1)) ** 0.5)
             ).requires_grad_(True)
             b_out = torch.zeros((), device=dev, requires_grad=True)
-            _train_torch_probe(
-                partial(forward, x_tr, m_tr, w1, b1, vh, b_out),
+            fwd_cur = partial(forward, w1=w1, b1=b1, vh=vh, b_out=b_out)
+
+            _train_torch_probe_chunked(
+                train_seqs.n_items,
+                chunk_size,
+                load_train,
+                fwd_cur,
                 (w1, b1, vh, b_out),
                 y_t,
                 float(lam),
                 epochs=epochs,
                 lr=lr,
-                seed=seed,
                 l2_params=(w1, vh),
+                cached_single=tr_cached,
             )
-            with torch.inference_mode():
-                s_sel = (
-                    forward(x_sel, m_sel, w1, b1, vh, b_out)
-                    .cpu()
-                    .numpy()
-                    .astype(np.float64)
-                    .reshape(y_sel.size, n_sel_conditions)
-                )
+            s_sel = _score_torch_probe_chunked(
+                select_seqs,
+                chunk_size,
+                load_chunk,
+                fwd_cur,
+                cached_single=sel_cached,
+            ).reshape(y_sel.size, n_sel_conditions)
             crit = float(worst_condition_auroc(s_sel[None], y_sel)[0])
             if (crit > best_crit + SLACK) or (
                 abs(crit - best_crit) <= SLACK and (lam > best_lam + SLACK)
@@ -992,24 +1322,34 @@ def fit_multimax(
                 best_lam = float(lam)
                 best_layer = layer
                 best_sel = s_sel
-                best_state = tuple(
-                    p.detach().clone() for p in (w1, b1, vh, b_out)
+                best_state_cpu = tuple(
+                    p.detach().cpu().clone() for p in (w1, b1, vh, b_out)
                 )
 
-    assert best_state is not None
-    w1_w, b1_w, vh_w, bout_w = best_state
-    rep_out: list[Float64Array] = []
-    with torch.inference_mode():
-        for r_seq, (_, n_c) in zip(rep_s, reports, strict=True):
-            x_r, m_r, _ = _pad_single_layer(r_seq, best_layer, dev)
-            scores = (
-                forward(x_r, m_r, w1_w, b1_w, vh_w, bout_w)
-                .cpu()
-                .numpy()
-                .astype(np.float64)
-            )
-            rep_out.append(scores.reshape(-1, n_c))
+    assert best_state_cpu is not None
+    w1_c, b1_c, vh_c, bout_c = best_state_cpu
+    win_mean_cpu = np.asarray(std.mean[best_layer], dtype=np.float32).copy()
+    win_inv_rms = float(1.0 / float(std.rms[best_layer]))
 
+    def predict(seqs: TokenSequences) -> Float64Array:
+        m_dev = torch.as_tensor(win_mean_cpu, dtype=torch.float32, device=dev)
+        ir_dev = torch.tensor(win_inv_rms, dtype=torch.float32, device=dev)
+        w1_d, b1_d, vh_d, bout_d = (
+            w1_c.to(dev),
+            b1_c.to(dev),
+            vh_c.to(dev),
+            bout_c.to(dev),
+        )
+        return _score_torch_probe_chunked(
+            seqs,
+            chunk_size,
+            lambda sq, a, b_end: _pad_single_layer_chunk(
+                sq, best_layer, a, b_end, m_dev, ir_dev, dev
+            ),
+            lambda x, m, ln: forward(x, m, ln, w1_d, b1_d, vh_d, bout_d),
+        )
+
+    rep_out = [predict(r_seq).reshape(-1, n_c) for r_seq, n_c in reports]
     return ComparatorFit(
         name="multimax",
         criterion=best_crit,
@@ -1021,6 +1361,7 @@ def fit_multimax(
             "mlp_width": int(mlp_width),
             "n_heads": int(n_heads),
         },
+        predict_fn=predict,
     )
 
 
@@ -1040,6 +1381,7 @@ def fit_rolling_mean_attention(
     epochs: int = 50,
     lr: float = 1e-2,
     seed: int = 0,
+    chunk_size: int = SINGLE_LAYER_CHUNK,
     device: str = "cpu",
 ) -> ComparatorFit:
     """Fits `Max-of-Rolling-Means Attention` (Kramar et al. 2026, Eq. 10).
@@ -1059,6 +1401,7 @@ def fit_rolling_mean_attention(
         epochs: Optimization steps.
         lr: Initial Adam learning rate.
         seed: Deterministic seed.
+        chunk_size: Items per gradient-accumulation and inference chunk.
         device: Torch device.
 
     Returns:
@@ -1073,15 +1416,15 @@ def fit_rolling_mean_attention(
         n_sel_conditions,
         reports,
     )
-    _, tr_s, sel_s, rep_s = _standardize_and_project(
-        train_seqs, select_seqs, reports, n_train_renderings
-    )
+    if chunk_size < 1:
+        raise ValueError(f"chunk_size must be >= 1, got {chunk_size}")
+    std = _fit_clean_standardizer(train_seqs, n_train_renderings)
     dev = _resolve_device(device)
     row_y = np.repeat(y_tr, n_train_renderings)
     y_t = torch.as_tensor(row_y, dtype=torch.float32, device=dev)
     lam_arr = np.asarray(lambdas, dtype=np.float64)
-    n_layers = tr_s.n_layers
-    d_model = tr_s.d_model
+    n_layers = train_seqs.n_layers
+    d_model = train_seqs.d_model
 
     def forward(
         x: torch.Tensor,
@@ -1123,11 +1466,41 @@ def fit_rolling_mean_attention(
     best_lam = -np.inf
     best_layer = 0
     best_sel = np.zeros((y_sel.size, n_sel_conditions), dtype=np.float64)
-    best_state: tuple[torch.Tensor, ...] | None = None
+    best_state_cpu: tuple[torch.Tensor, ...] | None = None
 
     for layer in range(n_layers):
-        x_tr, m_tr, l_tr = _pad_single_layer(tr_s, layer, dev)
-        x_sel, m_sel, l_sel = _pad_single_layer(sel_s, layer, dev)
+        mean_t = torch.as_tensor(
+            std.mean[layer], dtype=torch.float32, device=dev
+        )
+        inv_rms_t = torch.tensor(
+            1.0 / float(std.rms[layer]), dtype=torch.float32, device=dev
+        )
+
+        def load_chunk(
+            seqs: TokenSequences,
+            start: int,
+            end: int,
+            lyr: int = layer,
+            m_t: torch.Tensor = mean_t,
+            ir_t: torch.Tensor = inv_rms_t,
+        ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+            return _pad_single_layer_chunk(
+                seqs, lyr, start, end, m_t, ir_t, dev
+            )
+
+        tr_cached = (
+            load_chunk(train_seqs, 0, train_seqs.n_items)
+            if train_seqs.n_items <= chunk_size
+            else None
+        )
+        sel_cached = (
+            load_chunk(select_seqs, 0, select_seqs.n_items)
+            if select_seqs.n_items <= chunk_size
+            else None
+        )
+
+        load_train = partial(load_chunk, train_seqs)
+
         for lam in lam_arr:
             gen = torch.Generator(device=dev)
             gen.manual_seed(seed + layer * 101 + 17)
@@ -1145,24 +1518,28 @@ def fit_rolling_mean_attention(
                 * ((1.0 / max(mlp_width * n_heads, 1)) ** 0.5)
             ).requires_grad_(True)
             b_out = torch.zeros((), device=dev, requires_grad=True)
-            _train_torch_probe(
-                partial(forward, x_tr, m_tr, l_tr, w1, b1, qh, vh, b_out),
+            fwd_cur = partial(forward, w1=w1, b1=b1, qh=qh, vh=vh, b_out=b_out)
+
+            _train_torch_probe_chunked(
+                train_seqs.n_items,
+                chunk_size,
+                load_train,
+                fwd_cur,
                 (w1, b1, qh, vh, b_out),
                 y_t,
                 float(lam),
                 epochs=epochs,
                 lr=lr,
-                seed=seed,
                 l2_params=(w1, qh, vh),
+                cached_single=tr_cached,
             )
-            with torch.inference_mode():
-                s_sel = (
-                    forward(x_sel, m_sel, l_sel, w1, b1, qh, vh, b_out)
-                    .cpu()
-                    .numpy()
-                    .astype(np.float64)
-                    .reshape(y_sel.size, n_sel_conditions)
-                )
+            s_sel = _score_torch_probe_chunked(
+                select_seqs,
+                chunk_size,
+                load_chunk,
+                fwd_cur,
+                cached_single=sel_cached,
+            ).reshape(y_sel.size, n_sel_conditions)
             crit = float(worst_condition_auroc(s_sel[None], y_sel)[0])
             if (crit > best_crit + SLACK) or (
                 abs(crit - best_crit) <= SLACK and (lam > best_lam + SLACK)
@@ -1171,24 +1548,35 @@ def fit_rolling_mean_attention(
                 best_lam = float(lam)
                 best_layer = layer
                 best_sel = s_sel
-                best_state = tuple(
-                    p.detach().clone() for p in (w1, b1, qh, vh, b_out)
+                best_state_cpu = tuple(
+                    p.detach().cpu().clone() for p in (w1, b1, qh, vh, b_out)
                 )
 
-    assert best_state is not None
-    w1_w, b1_w, qh_w, vh_w, bout_w = best_state
-    rep_out: list[Float64Array] = []
-    with torch.inference_mode():
-        for r_seq, (_, n_c) in zip(rep_s, reports, strict=True):
-            x_r, m_r, l_r = _pad_single_layer(r_seq, best_layer, dev)
-            scores = (
-                forward(x_r, m_r, l_r, w1_w, b1_w, qh_w, vh_w, bout_w)
-                .cpu()
-                .numpy()
-                .astype(np.float64)
-            )
-            rep_out.append(scores.reshape(-1, n_c))
+    assert best_state_cpu is not None
+    w1_c, b1_c, qh_c, vh_c, bout_c = best_state_cpu
+    win_mean_cpu = np.asarray(std.mean[best_layer], dtype=np.float32).copy()
+    win_inv_rms = float(1.0 / float(std.rms[best_layer]))
 
+    def predict(seqs: TokenSequences) -> Float64Array:
+        m_dev = torch.as_tensor(win_mean_cpu, dtype=torch.float32, device=dev)
+        ir_dev = torch.tensor(win_inv_rms, dtype=torch.float32, device=dev)
+        w1_d, b1_d, qh_d, vh_d, bout_d = (
+            w1_c.to(dev),
+            b1_c.to(dev),
+            qh_c.to(dev),
+            vh_c.to(dev),
+            bout_c.to(dev),
+        )
+        return _score_torch_probe_chunked(
+            seqs,
+            chunk_size,
+            lambda sq, a, b_end: _pad_single_layer_chunk(
+                sq, best_layer, a, b_end, m_dev, ir_dev, dev
+            ),
+            lambda x, m, ln: forward(x, m, ln, w1_d, b1_d, qh_d, vh_d, bout_d),
+        )
+
+    rep_out = [predict(r_seq).reshape(-1, n_c) for r_seq, n_c in reports]
     return ComparatorFit(
         name="rolling_mean_attention",
         criterion=best_crit,
@@ -1201,6 +1589,7 @@ def fit_rolling_mean_attention(
             "n_heads": int(n_heads),
             "window": int(window),
         },
+        predict_fn=predict,
     )
 
 
@@ -1260,6 +1649,7 @@ def fit_ema_max(
     epochs: int = 50,
     lr: float = 2e-2,
     seed: int = 0,
+    chunk_size: int = EMA_CHUNK,
     device: str = "cpu",
 ) -> ComparatorFit:
     """Fits `EMA-Max` (Cunningham et al. 2026): linear streaming probe.
@@ -1281,11 +1671,13 @@ def fit_ema_max(
         epochs: Optimization steps.
         lr: Initial Adam learning rate.
         seed: Deterministic seed.
+        chunk_size: Items per gradient-accumulation chunk (default 32).
         device: Torch device.
 
     Returns:
         Fitted `ComparatorFit` named `"ema_max"`.
     """
+    del seed
     y_tr, y_sel = _check_seq_inputs(
         train_seqs,
         labels,
@@ -1295,44 +1687,73 @@ def fit_ema_max(
         n_sel_conditions,
         reports,
     )
-    rms, tr_s, sel_s, rep_s = _standardize_and_project(
-        train_seqs, select_seqs, reports, n_train_renderings
-    )
+    if chunk_size < 1:
+        raise ValueError(f"chunk_size must be >= 1, got {chunk_size}")
+    std = _fit_clean_standardizer(train_seqs, n_train_renderings)
     dev = _resolve_device(device)
     row_y = np.repeat(y_tr, n_train_renderings)
     y_t = torch.as_tensor(row_y, dtype=torch.float32, device=dev)
-    all_layers = tuple(range(tr_s.n_layers))
-    x_tr, m_tr, l_tr = _pad_selected_layers(tr_s, all_layers, dev)
-    width = tr_s.n_layers * tr_s.d_model
+    n_layers = train_seqs.n_layers
+    d_model = train_seqs.d_model
+    all_layers = tuple(range(n_layers))
+    mean_cat, inv_rms_cat = _selected_std_vectors(std, all_layers, d_model, dev)
+    width = n_layers * d_model
     lam_arr = np.asarray(lambdas, dtype=np.float64)
 
-    def train_forward(w: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
-        tok = torch.matmul(x_tr, w) + b  # (B, T)
-        full_mean = (tok * m_tr.to(tok.dtype)).sum(dim=-1) / l_tr.to(tok.dtype)
-        if x_tr.shape[1] < window:
-            return full_mean
+    def load_train_chunk(
+        start: int, end: int
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        return _pad_selected_layers_chunk(
+            train_seqs, all_layers, start, end, mean_cat, inv_rms_cat, dev
+        )
+
+    tr_cached = (
+        load_train_chunk(0, train_seqs.n_items)
+        if train_seqs.n_items <= chunk_size
+        else None
+    )
+
+    def train_forward(
+        x: torch.Tensor,
+        mask: torch.Tensor,
+        lengths: torch.Tensor,
+        w: torch.Tensor,
+        b: torch.Tensor,
+    ) -> torch.Tensor:
+        tok = torch.matmul(x, w)  # (B, T)
+        full_mean = (tok * mask.to(tok.dtype)).sum(dim=-1) / lengths.to(
+            tok.dtype
+        )
+        if x.shape[1] < window:
+            return full_mean + b
         win_means = tok.unfold(-1, window, 1).mean(dim=-1)  # (B, n_win)
-        win_valid = m_tr.unfold(-1, window, 1).all(dim=-1)
-        has_win = l_tr >= window
+        win_valid = mask.unfold(-1, window, 1).all(dim=-1)
+        has_win = lengths >= window
         safe_valid = win_valid.clone()
         safe_valid[~has_win, 0] = True
         weights = torch.softmax(
             win_means.masked_fill(~safe_valid, float("-inf")), dim=-1
         )
         long_score = (weights * win_means).sum(dim=-1)
-        return torch.where(has_win, long_score, full_mean)
+        return torch.where(has_win, long_score, full_mean) + b
 
-    def infer_ema(
-        seqs: TokenSequences, w_np: Float64Array, b_val: float
+    def infer_ema_folded(
+        seqs: TokenSequences, w_raw: Float64Array, b_raw: float
     ) -> Float64Array:
-        w_layers = w_np.reshape(seqs.n_layers, seqs.d_model)
-        tok = (
-            np.einsum(
-                "ltd,ld->t", np.asarray(seqs.data, dtype=np.float64), w_layers
-            )
-            + b_val
-        )
-        return ema_max_scores(tok, seqs.offsets, window=window)
+        out = np.empty(seqs.n_items, dtype=np.float64)
+        for pos_a in range(0, seqs.n_items, SCORE_CHUNK_ITEMS):
+            pos_b = min(pos_a + SCORE_CHUNK_ITEMS, seqs.n_items)
+            tok_a = int(seqs.offsets[pos_a])
+            tok_b = int(seqs.offsets[pos_b])
+            local_offs = seqs.offsets[pos_a : pos_b + 1] - tok_a
+            tok = np.full(tok_b - tok_a, b_raw, dtype=np.float64)
+            for layer_i in range(n_layers):
+                chunk64 = np.asarray(
+                    seqs.data[layer_i, tok_a:tok_b, :], dtype=np.float64
+                )
+                tok += chunk64 @ w_raw[layer_i]
+            out[pos_a:pos_b] = ema_max_scores(tok, local_offs, window=window)
+        return out
 
     best_crit = -np.inf
     best_lam = -np.inf
@@ -1344,19 +1765,28 @@ def fit_ema_max(
             width, dtype=torch.float32, device=dev, requires_grad=True
         )
         b = torch.zeros((), dtype=torch.float32, device=dev, requires_grad=True)
-        _train_torch_probe(
-            partial(train_forward, w, b),
+        fwd_cur = partial(train_forward, w=w, b=b)
+
+        _train_torch_probe_chunked(
+            train_seqs.n_items,
+            chunk_size,
+            load_train_chunk,
+            fwd_cur,
             (w, b),
             y_t,
             float(lam),
             epochs=epochs,
             lr=lr,
-            seed=seed,
             l2_params=(w,),
+            cached_single=tr_cached,
         )
         w_np = w.detach().cpu().numpy().astype(np.float64)
         b_val = float(b.detach().cpu().item())
-        s_sel = infer_ema(sel_s, w_np, b_val).reshape(
+        w_raw = np.asarray(
+            w_np.reshape(n_layers, d_model) / std.rms[:, None], dtype=np.float64
+        )
+        b_raw = float(b_val - float(np.sum(std.mean * w_raw)))
+        s_sel = infer_ema_folded(select_seqs, w_raw, b_raw).reshape(
             y_sel.size, n_sel_conditions
         )
         crit = float(worst_condition_auroc(s_sel[None], y_sel)[0])
@@ -1366,22 +1796,23 @@ def fit_ema_max(
             best_crit = crit
             best_lam = float(lam)
             best_sel = s_sel
-            best_wb = (w_np, b_val)
+            best_wb = (w_raw, b_raw)
 
     assert best_wb is not None
-    w_win, b_win = best_wb
-    rep_out = [
-        infer_ema(r_seq, w_win, b_win).reshape(-1, n_c)
-        for r_seq, (_, n_c) in zip(rep_s, reports, strict=True)
-    ]
-    raw_w = w_win.reshape(tr_s.n_layers, tr_s.d_model) / rms[:, None]
+    w_raw_win, b_raw_win = best_wb
+
+    def predict(seqs: TokenSequences) -> Float64Array:
+        return infer_ema_folded(seqs, w_raw_win, b_raw_win)
+
+    rep_out = [predict(r_seq).reshape(-1, n_c) for r_seq, n_c in reports]
     return ComparatorFit(
         name="ema_max",
         criterion=best_crit,
         select_scores=best_sel,
         report_scores=rep_out,
         params={"lambda": best_lam, "window": int(window)},
-        layer_weights=np.asarray(raw_w, dtype=np.float64),
+        layer_weights=w_raw_win,
+        predict_fn=predict,
     )
 
 
@@ -1424,45 +1855,66 @@ def fit_goodfire_rolling_max(
         n_sel_conditions,
         reports,
     )
-    rms, tr_s, sel_s, rep_s = _standardize_and_project(
-        train_seqs, select_seqs, reports, n_train_renderings
-    )
+    std = _fit_clean_standardizer(train_seqs, n_train_renderings)
     row_y = np.repeat(y_tr, n_train_renderings)
     lam_arr = np.asarray(lambdas, dtype=np.float64)
+    tr_mean_std = std.transform_array(train_seqs.mean_tokens())
     grid_w, grid_b = fit_l2_logistic_weights(
-        tr_s.mean_tokens(), row_y, lam_arr, per_layer=False, device=device
+        tr_mean_std, row_y, lam_arr, per_layer=False, device=device
     )
-    n_layers = tr_s.n_layers
-    sel_data64 = np.asarray(sel_s.data, dtype=np.float64)
-    sel_grid = np.empty(
-        (n_layers, lam_arr.size, y_sel.size, n_sel_conditions),
-        dtype=np.float64,
+    n_layers = train_seqs.n_layers
+    w_raw_grid = np.asarray(grid_w / std.rms[:, None, None], dtype=np.float64)
+    b_raw_grid = np.asarray(
+        grid_b - np.einsum("lgd,ld->lg", w_raw_grid, std.mean), dtype=np.float64
     )
-    for j in range(lam_arr.size):
-        tok = (
-            np.einsum("ltd,ld->lt", sel_data64, grid_w[:, j, :])
-            + grid_b[:, j][:, None]
-        )
-        # Column 2 of each layer's 4-stat block is exact rolling_max_W.
-        rmax = trajectory_stats(tok, sel_s.offsets, window=window)[:, 2::4]
-        sel_grid[:, j] = rmax.T.reshape(n_layers, y_sel.size, n_sel_conditions)
 
+    sel_flat = np.empty(
+        (n_layers, lam_arr.size, select_seqs.n_items), dtype=np.float64
+    )
+    for layer_i in range(n_layers):
+        w_l = w_raw_grid[layer_i]
+        b_l = b_raw_grid[layer_i]
+        for pos_a in range(0, select_seqs.n_items, SCORE_CHUNK_ITEMS):
+            pos_b = min(pos_a + SCORE_CHUNK_ITEMS, select_seqs.n_items)
+            tok_a = int(select_seqs.offsets[pos_a])
+            tok_b = int(select_seqs.offsets[pos_b])
+            local_offs = select_seqs.offsets[pos_a : pos_b + 1] - tok_a
+            chunk64 = np.asarray(
+                select_seqs.data[layer_i, tok_a:tok_b, :], dtype=np.float64
+            )
+            tok = (chunk64 @ w_l.T + b_l[None, :]).T
+            # Column 2 of each grid entry's 4-stat block is rolling_max_W.
+            rmax = trajectory_stats(tok, local_offs, window=window)[:, 2::4]
+            sel_flat[layer_i, :, pos_a:pos_b] = rmax.T
+
+    sel_grid = sel_flat.reshape(
+        n_layers, lam_arr.size, y_sel.size, n_sel_conditions
+    )
     crit = worst_condition_auroc(sel_grid, y_sel)
     best_j = pick_grid(crit, lam_arr)
     idx = np.arange(n_layers)
     layer = pick_layer(crit[idx, best_j], lam_arr[best_j])
     j_win = int(best_j[layer])
-    w_win = grid_w[layer, j_win]
-    b_win = float(grid_b[layer, j_win])
+    w_raw_win = w_raw_grid[layer, j_win].copy()
+    b_raw_win = float(b_raw_grid[layer, j_win])
 
-    rep_out: list[Float64Array] = []
-    for r_seq, (_, n_c) in zip(rep_s, reports, strict=True):
-        tok_r = (
-            np.asarray(r_seq.data[layer], dtype=np.float64) @ w_win + b_win
-        )[None, :]
-        rmax_r = trajectory_stats(tok_r, r_seq.offsets, window=window)[:, 2]
-        rep_out.append(rmax_r.reshape(-1, n_c))
+    def predict(seqs: TokenSequences) -> Float64Array:
+        out = np.empty(seqs.n_items, dtype=np.float64)
+        for pos_a in range(0, seqs.n_items, SCORE_CHUNK_ITEMS):
+            pos_b = min(pos_a + SCORE_CHUNK_ITEMS, seqs.n_items)
+            tok_a = int(seqs.offsets[pos_a])
+            tok_b = int(seqs.offsets[pos_b])
+            local_offs = seqs.offsets[pos_a : pos_b + 1] - tok_a
+            chunk64 = np.asarray(
+                seqs.data[layer, tok_a:tok_b, :], dtype=np.float64
+            )
+            tok_r = (chunk64 @ w_raw_win + b_raw_win)[None, :]
+            out[pos_a:pos_b] = trajectory_stats(
+                tok_r, local_offs, window=window
+            )[:, 2]
+        return out
 
+    rep_out = [predict(r_seq).reshape(-1, n_c) for r_seq, n_c in reports]
     return ComparatorFit(
         name="goodfire_rolling_max",
         criterion=float(crit[layer, j_win]),
@@ -1473,9 +1925,8 @@ def fit_goodfire_rolling_max(
             "lambda": float(lam_arr[j_win]),
             "window": int(window),
         },
-        layer_weights=np.asarray(
-            (w_win / rms[layer])[None, :], dtype=np.float64
-        ),
+        layer_weights=np.asarray(w_raw_win[None, :], dtype=np.float64),
+        predict_fn=predict,
     )
 
 
@@ -1495,6 +1946,7 @@ def fit_goodfire_cov_span(
     epochs: int = 50,
     lr: float = 1e-2,
     seed: int = 0,
+    chunk_size: int = SINGLE_LAYER_CHUNK,
     device: str = "cpu",
 ) -> ComparatorFit:
     """Fits `Goodfire Covariance-Span` (Dec 2026) on the best single layer.
@@ -1518,6 +1970,7 @@ def fit_goodfire_cov_span(
         epochs: Optimization steps.
         lr: Initial Adam learning rate.
         seed: Deterministic seed.
+        chunk_size: Items per gradient-accumulation and inference chunk.
         device: Torch device.
 
     Returns:
@@ -1532,15 +1985,15 @@ def fit_goodfire_cov_span(
         n_sel_conditions,
         reports,
     )
-    _, tr_s, sel_s, rep_s = _standardize_and_project(
-        train_seqs, select_seqs, reports, n_train_renderings
-    )
+    if chunk_size < 1:
+        raise ValueError(f"chunk_size must be >= 1, got {chunk_size}")
+    std = _fit_clean_standardizer(train_seqs, n_train_renderings)
     dev = _resolve_device(device)
     row_y = np.repeat(y_tr, n_train_renderings)
     y_t = torch.as_tensor(row_y, dtype=torch.float32, device=dev)
     lam_arr = np.asarray(lambdas, dtype=np.float64)
-    n_layers = tr_s.n_layers
-    d_model = tr_s.d_model
+    n_layers = train_seqs.n_layers
+    d_model = train_seqs.d_model
 
     def forward(
         x: torch.Tensor,
@@ -1574,11 +2027,41 @@ def fit_goodfire_cov_span(
     best_lam = -np.inf
     best_layer = 0
     best_sel = np.zeros((y_sel.size, n_sel_conditions), dtype=np.float64)
-    best_state: tuple[torch.Tensor, ...] | None = None
+    best_state_cpu: tuple[torch.Tensor, ...] | None = None
 
     for layer in range(n_layers):
-        x_tr, m_tr, l_tr = _pad_single_layer(tr_s, layer, dev)
-        x_sel, m_sel, l_sel = _pad_single_layer(sel_s, layer, dev)
+        mean_t = torch.as_tensor(
+            std.mean[layer], dtype=torch.float32, device=dev
+        )
+        inv_rms_t = torch.tensor(
+            1.0 / float(std.rms[layer]), dtype=torch.float32, device=dev
+        )
+
+        def load_chunk(
+            seqs: TokenSequences,
+            start: int,
+            end: int,
+            lyr: int = layer,
+            m_t: torch.Tensor = mean_t,
+            ir_t: torch.Tensor = inv_rms_t,
+        ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+            return _pad_single_layer_chunk(
+                seqs, lyr, start, end, m_t, ir_t, dev
+            )
+
+        tr_cached = (
+            load_chunk(train_seqs, 0, train_seqs.n_items)
+            if train_seqs.n_items <= chunk_size
+            else None
+        )
+        sel_cached = (
+            load_chunk(select_seqs, 0, select_seqs.n_items)
+            if select_seqs.n_items <= chunk_size
+            else None
+        )
+
+        load_train = partial(load_chunk, train_seqs)
+
         for lam in lam_arr:
             gen = torch.Generator(device=dev)
             gen.manual_seed(seed + layer * 131 + 23)
@@ -1605,24 +2088,38 @@ def fit_goodfire_cov_span(
             b1 = torch.zeros((), device=dev, requires_grad=True)
             b0 = torch.zeros((), device=dev, requires_grad=True)
             params_cur = (w_l, b_l, w_r, b_r, u1, u0, b1, b0)
-            _train_torch_probe(
-                partial(forward, x_tr, m_tr, l_tr, *params_cur),
+            fwd_cur = partial(
+                forward,
+                w_l=w_l,
+                b_l=b_l,
+                w_r=w_r,
+                b_r=b_r,
+                u1=u1,
+                u0=u0,
+                b1=b1,
+                b0=b0,
+            )
+
+            _train_torch_probe_chunked(
+                train_seqs.n_items,
+                chunk_size,
+                load_train,
+                fwd_cur,
                 params_cur,
                 y_t,
                 float(lam),
                 epochs=epochs,
                 lr=lr,
-                seed=seed,
                 l2_params=(w_l, w_r, u1, u0),
+                cached_single=tr_cached,
             )
-            with torch.inference_mode():
-                s_sel = (
-                    forward(x_sel, m_sel, l_sel, *params_cur)
-                    .cpu()
-                    .numpy()
-                    .astype(np.float64)
-                    .reshape(y_sel.size, n_sel_conditions)
-                )
+            s_sel = _score_torch_probe_chunked(
+                select_seqs,
+                chunk_size,
+                load_chunk,
+                fwd_cur,
+                cached_single=sel_cached,
+            ).reshape(y_sel.size, n_sel_conditions)
             crit = float(worst_condition_auroc(s_sel[None], y_sel)[0])
             if (crit > best_crit + SLACK) or (
                 abs(crit - best_crit) <= SLACK and (lam > best_lam + SLACK)
@@ -1631,21 +2128,42 @@ def fit_goodfire_cov_span(
                 best_lam = float(lam)
                 best_layer = layer
                 best_sel = s_sel
-                best_state = tuple(p.detach().clone() for p in params_cur)
+                best_state_cpu = tuple(
+                    p.detach().cpu().clone() for p in params_cur
+                )
 
-    assert best_state is not None
-    rep_out: list[Float64Array] = []
-    with torch.inference_mode():
-        for r_seq, (_, n_c) in zip(rep_s, reports, strict=True):
-            x_r, m_r, l_r = _pad_single_layer(r_seq, best_layer, dev)
-            scores = (
-                forward(x_r, m_r, l_r, *best_state)
-                .cpu()
-                .numpy()
-                .astype(np.float64)
-            )
-            rep_out.append(scores.reshape(-1, n_c))
+    assert best_state_cpu is not None
+    wl_c, bl_c, wr_c, br_c, u1_c, u0_c, b1_c, b0_c = best_state_cpu
+    win_mean_cpu = np.asarray(std.mean[best_layer], dtype=np.float32).copy()
+    win_inv_rms = float(1.0 / float(std.rms[best_layer]))
 
+    def predict(seqs: TokenSequences) -> Float64Array:
+        m_dev = torch.as_tensor(win_mean_cpu, dtype=torch.float32, device=dev)
+        ir_dev = torch.tensor(win_inv_rms, dtype=torch.float32, device=dev)
+        wl_d, bl_d, wr_d, br_d = (
+            wl_c.to(dev),
+            bl_c.to(dev),
+            wr_c.to(dev),
+            br_c.to(dev),
+        )
+        u1_d, u0_d, b1_d, b0_d = (
+            u1_c.to(dev),
+            u0_c.to(dev),
+            b1_c.to(dev),
+            b0_c.to(dev),
+        )
+        return _score_torch_probe_chunked(
+            seqs,
+            chunk_size,
+            lambda sq, a, b_end: _pad_single_layer_chunk(
+                sq, best_layer, a, b_end, m_dev, ir_dev, dev
+            ),
+            lambda x, m, ln: forward(
+                x, m, ln, wl_d, bl_d, wr_d, br_d, u1_d, u0_d, b1_d, b0_d
+            ),
+        )
+
+    rep_out = [predict(r_seq).reshape(-1, n_c) for r_seq, n_c in reports]
     return ComparatorFit(
         name="goodfire_cov_span",
         criterion=best_crit,
@@ -1658,6 +2176,7 @@ def fit_goodfire_cov_span(
             "eps": float(eps),
             "power": float(power),
         },
+        predict_fn=predict,
     )
 
 
@@ -1731,6 +2250,7 @@ def fit_far_efc(
     epochs: int = 50,
     lr: float = 1e-2,
     seed: int = 0,
+    chunk_size: int = EFC_CHUNK,
     device: str = "cpu",
 ) -> ComparatorFit:
     """Fits `FAR.AI EFC` (Hollinsworth et al. 2026) across 6 mid-to-late layers.
@@ -1755,6 +2275,7 @@ def fit_far_efc(
         epochs: Optimization steps.
         lr: Initial Adam learning rate.
         seed: Deterministic seed.
+        chunk_size: Items per gradient-accumulation and inference chunk.
         device: Torch device.
 
     Returns:
@@ -1769,16 +2290,16 @@ def fit_far_efc(
         n_sel_conditions,
         reports,
     )
-    _, tr_s, sel_s, rep_s = _standardize_and_project(
-        train_seqs, select_seqs, reports, n_train_renderings
-    )
+    if chunk_size < 1:
+        raise ValueError(f"chunk_size must be >= 1, got {chunk_size}")
+    std = _fit_clean_standardizer(train_seqs, n_train_renderings)
     dev = _resolve_device(device)
     row_y = np.repeat(y_tr, n_train_renderings)
     y_t = torch.as_tensor(row_y, dtype=torch.float32, device=dev)
-    layer_ids = _efc_layer_indices(tr_s.n_layers, max_layers=EFC_LAYERS)
-    x_tr, m_tr, l_tr = _pad_selected_layers(tr_s, layer_ids, dev)
-    x_sel, m_sel, l_sel = _pad_selected_layers(sel_s, layer_ids, dev)
-    in_dim = len(layer_ids) * tr_s.d_model
+    layer_ids = _efc_layer_indices(train_seqs.n_layers, max_layers=EFC_LAYERS)
+    d_model = train_seqs.d_model
+    mean_cat, inv_rms_cat = _selected_std_vectors(std, layer_ids, d_model, dev)
+    in_dim = len(layer_ids) * d_model
     lam_arr = np.asarray(lambdas, dtype=np.float64)
 
     eye_d = torch.eye(d_proj, dtype=torch.float32, device=dev)
@@ -1794,6 +2315,7 @@ def fit_far_efc(
         q_fac: torch.Tensor,
         c_fac: torch.Tensor,
         b_out: torch.Tensor,
+        eye_mat: torch.Tensor,
     ) -> torch.Tensor:
         m_f = mask.to(x.dtype).unsqueeze(-1)
         u = (torch.matmul(x, w_proj) + b_proj) * m_f
@@ -1804,16 +2326,34 @@ def fit_far_efc(
             torch.einsum("bti,btj->bij", centered, centered)
             * inv_len[:, None, None]
         )
-        cov = (1.0 - shrinkage) * cov_raw + shrinkage * eye_d.unsqueeze(0)
+        cov = (1.0 - shrinkage) * cov_raw + shrinkage * eye_mat.unsqueeze(0)
         m_sqrt = sym_matrix_sqrt(cov)
         lin_term = torch.matmul(mean_u, w_mean)
         bilin_term = torch.einsum("bij,jk,ik,k->b", m_sqrt, q_fac, p_fac, c_fac)
         return lin_term + bilin_term + b_out
 
+    def load_chunk(
+        seqs: TokenSequences, start: int, end: int
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        return _pad_selected_layers_chunk(
+            seqs, layer_ids, start, end, mean_cat, inv_rms_cat, dev
+        )
+
+    tr_cached = (
+        load_chunk(train_seqs, 0, train_seqs.n_items)
+        if train_seqs.n_items <= chunk_size
+        else None
+    )
+    sel_cached = (
+        load_chunk(select_seqs, 0, select_seqs.n_items)
+        if select_seqs.n_items <= chunk_size
+        else None
+    )
+
     best_crit = -np.inf
     best_lam = -np.inf
     best_sel = np.zeros((y_sel.size, n_sel_conditions), dtype=np.float64)
-    best_state: tuple[torch.Tensor, ...] | None = None
+    best_state_cpu: tuple[torch.Tensor, ...] | None = None
 
     for lam in lam_arr:
         gen = torch.Generator(device=dev)
@@ -1841,48 +2381,40 @@ def fit_far_efc(
             * (1.0 / max(n_factors, 1))
         ).requires_grad_(True)
         b_out = torch.zeros((), device=dev, requires_grad=True)
+        params_cur = (w_proj, b_proj, w_mean, p_fac, q_fac, c_fac, b_out)
 
-        _train_torch_probe(
-            partial(
-                forward,
-                x_tr,
-                m_tr,
-                l_tr,
-                w_proj,
-                b_proj,
-                w_mean,
-                p_fac,
-                q_fac,
-                c_fac,
-                b_out,
-            ),
-            (w_proj, b_proj, w_mean, p_fac, q_fac, c_fac, b_out),
+        fwd_cur = partial(
+            forward,
+            w_proj=w_proj,
+            b_proj=b_proj,
+            w_mean=w_mean,
+            p_fac=p_fac,
+            q_fac=q_fac,
+            c_fac=c_fac,
+            b_out=b_out,
+            eye_mat=eye_d,
+        )
+
+        _train_torch_probe_chunked(
+            train_seqs.n_items,
+            chunk_size,
+            partial(load_chunk, train_seqs),
+            fwd_cur,
+            params_cur,
             y_t,
             float(lam),
             epochs=epochs,
             lr=lr,
-            seed=seed,
             l2_params=(w_proj, w_mean, p_fac, q_fac, c_fac),
+            cached_single=tr_cached,
         )
-        with torch.inference_mode():
-            s_sel = (
-                forward(
-                    x_sel,
-                    m_sel,
-                    l_sel,
-                    w_proj,
-                    b_proj,
-                    w_mean,
-                    p_fac,
-                    q_fac,
-                    c_fac,
-                    b_out,
-                )
-                .cpu()
-                .numpy()
-                .astype(np.float64)
-                .reshape(y_sel.size, n_sel_conditions)
-            )
+        s_sel = _score_torch_probe_chunked(
+            select_seqs,
+            chunk_size,
+            load_chunk,
+            fwd_cur,
+            cached_single=sel_cached,
+        ).reshape(y_sel.size, n_sel_conditions)
         crit = float(worst_condition_auroc(s_sel[None], y_sel)[0])
         if (crit > best_crit + SLACK) or (
             abs(crit - best_crit) <= SLACK and (lam > best_lam + SLACK)
@@ -1890,25 +2422,36 @@ def fit_far_efc(
             best_crit = crit
             best_lam = float(lam)
             best_sel = s_sel
-            best_state = tuple(
-                p.detach().clone()
-                for p in (w_proj, b_proj, w_mean, p_fac, q_fac, c_fac, b_out)
-            )
+            best_state_cpu = tuple(p.detach().cpu().clone() for p in params_cur)
 
-    assert best_state is not None
-    wp_w, bp_w, wm_w, pf_w, qf_w, cf_w, bo_w = best_state
-    rep_out: list[Float64Array] = []
-    with torch.inference_mode():
-        for r_seq, (_, n_c) in zip(rep_s, reports, strict=True):
-            x_r, m_r, l_r = _pad_selected_layers(r_seq, layer_ids, dev)
-            scores = (
-                forward(x_r, m_r, l_r, wp_w, bp_w, wm_w, pf_w, qf_w, cf_w, bo_w)
-                .cpu()
-                .numpy()
-                .astype(np.float64)
-            )
-            rep_out.append(scores.reshape(-1, n_c))
+    assert best_state_cpu is not None
+    wp_c, bp_c, wm_c, pf_c, qf_c, cf_c, bo_c = best_state_cpu
+    mean_cat_cpu = mean_cat.detach().cpu().clone()
+    inv_rms_cat_cpu = inv_rms_cat.detach().cpu().clone()
 
+    def predict(seqs: TokenSequences) -> Float64Array:
+        m_dev = mean_cat_cpu.to(dev)
+        ir_dev = inv_rms_cat_cpu.to(dev)
+        eye_dev = torch.eye(d_proj, dtype=torch.float32, device=dev)
+        wp_d, bp_d, wm_d = wp_c.to(dev), bp_c.to(dev), wm_c.to(dev)
+        pf_d, qf_d, cf_d, bo_d = (
+            pf_c.to(dev),
+            qf_c.to(dev),
+            cf_c.to(dev),
+            bo_c.to(dev),
+        )
+        return _score_torch_probe_chunked(
+            seqs,
+            chunk_size,
+            lambda sq, a, b_end: _pad_selected_layers_chunk(
+                sq, layer_ids, a, b_end, m_dev, ir_dev, dev
+            ),
+            lambda x, m, ln: forward(
+                x, m, ln, wp_d, bp_d, wm_d, pf_d, qf_d, cf_d, bo_d, eye_dev
+            ),
+        )
+
+    rep_out = [predict(r_seq).reshape(-1, n_c) for r_seq, n_c in reports]
     return ComparatorFit(
         name="far_efc",
         criterion=best_crit,
@@ -1921,6 +2464,7 @@ def fit_far_efc(
             "shrinkage": float(shrinkage),
             "n_factors": int(n_factors),
         },
+        predict_fn=predict,
     )
 
 
@@ -1975,16 +2519,15 @@ def fit_care(
         n_sel_conditions,
         reports,
     )
-    rms, tr_s, sel_s, rep_s = _standardize_and_project(
-        train_seqs, select_seqs, reports, n_train_renderings
+    std, _, tr_last_all, sel_last = _standardize_last_tokens(
+        train_seqs, select_seqs, n_train_renderings
     )
     dev = _resolve_device(device)
-    n_layers = tr_s.n_layers
-    d_model = tr_s.d_model
+    n_layers = train_seqs.n_layers
+    d_model = train_seqs.d_model
     n_texts = int(y_tr.size)
     k_env = n_train_renderings
-    tr_last = tr_s.last_tokens().reshape(n_layers, n_texts, k_env, d_model)
-    sel_last = sel_s.last_tokens()
+    tr_last = tr_last_all.reshape(n_layers, n_texts, k_env, d_model)
     y_t = torch.as_tensor(y_tr, dtype=torch.float32, device=dev)
     lam_arr = np.asarray(lambdas, dtype=np.float64)
     beta_arr = np.asarray(vrex_betas, dtype=np.float64)
@@ -2096,10 +2639,14 @@ def fit_care(
 
     assert best_wb is not None
     w0_win, b0_win = best_wb
-    rep_out = [
-        (r_seq.last_tokens()[best_layer] @ w0_win + b0_win).reshape(-1, n_c)
-        for r_seq, (_, n_c) in zip(rep_s, reports, strict=True)
-    ]
+    w_raw, b_raw = _fold_single_layer(std, None, best_layer, w0_win, b0_win)
+
+    def predict(seqs: TokenSequences) -> Float64Array:
+        last_idx = seqs.offsets[1:] - 1
+        h = np.asarray(seqs.data[best_layer, last_idx, :], dtype=np.float64)
+        return np.asarray(h @ w_raw + b_raw, dtype=np.float64)
+
+    rep_out = [predict(r_seq).reshape(-1, n_c) for r_seq, n_c in reports]
     return ComparatorFit(
         name="care",
         criterion=best_crit,
@@ -2111,9 +2658,8 @@ def fit_care(
             "vrex_beta": best_beta,
             "max_orth_error": best_orth_err,
         },
-        layer_weights=np.asarray(
-            (w0_win / rms[best_layer])[None, :], dtype=np.float64
-        ),
+        layer_weights=np.asarray(w_raw[None, :], dtype=np.float64),
+        predict_fn=predict,
     )
 
 
@@ -2198,12 +2744,15 @@ def fit_tfidf_control(
     crit = worst_condition_auroc(sel_grid, y_sel)
     best_idx = int(pick_grid(crit[None], lam_arr)[0])
     win_model = models[best_idx]
-    rep_out = [
-        np.asarray(
-            win_model.decision_function(vectorizer.transform(rep_texts)),
+
+    def predict_text(texts: Sequence[str]) -> Float64Array:
+        return np.asarray(
+            win_model.decision_function(vectorizer.transform(texts)),
             dtype=np.float64,
-        ).reshape(-1, n_c)
-        for rep_texts, n_c in reports
+        )
+
+    rep_out = [
+        predict_text(rep_texts).reshape(-1, n_c) for rep_texts, n_c in reports
     ]
     return ComparatorFit(
         name="tfidf",
@@ -2211,6 +2760,7 @@ def fit_tfidf_control(
         select_scores=np.asarray(sel_grid[best_idx], dtype=np.float64),
         report_scores=rep_out,
         params=MappingProxyType({"lambda": float(lam_arr[best_idx])}),
+        predict_text_fn=predict_text,
     )
 
 
