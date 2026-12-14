@@ -1,0 +1,391 @@
+import numpy as np
+import pytest
+import torch
+
+from tomography.reading import sota_comparators
+from tomography.reading.dmlt_orth import TokenSequences
+from tomography.reading.dmlt_orth import build_paired_subspace
+from tomography.reading.metrics import auroc
+from tomography.reading.sota_comparators import (
+    calibrate_false_positive_threshold,
+)
+from tomography.reading.sota_comparators import ema_max_scores
+from tomography.reading.sota_comparators import fit_attention_probe
+from tomography.reading.sota_comparators import fit_care
+from tomography.reading.sota_comparators import fit_diff_mean
+from tomography.reading.sota_comparators import fit_ema_max
+from tomography.reading.sota_comparators import fit_far_efc
+from tomography.reading.sota_comparators import fit_goodfire_cov_span
+from tomography.reading.sota_comparators import fit_goodfire_rolling_max
+from tomography.reading.sota_comparators import fit_hallutracer
+from tomography.reading.sota_comparators import fit_l2_lr
+from tomography.reading.sota_comparators import fit_layer_mix
+from tomography.reading.sota_comparators import fit_logistic_stack
+from tomography.reading.sota_comparators import fit_multimax
+from tomography.reading.sota_comparators import fit_rolling_mean_attention
+from tomography.reading.sota_comparators import fit_tfidf_control
+from tomography.reading.sota_comparators import sym_matrix_sqrt
+from tomography.reading.sota_comparators import tail_false_positive_rate
+from tomography.reading.sota_comparators import true_positive_rate_at_threshold
+
+
+def _make_synthetic_dataset(
+    seed: int = 0,
+    n_layers: int = 6,
+    d_model: int = 12,
+    n_train_pairs: int = 20,
+    n_sel_pairs: int = 12,
+    n_test_pairs: int = 16,
+    n_renderings: int = 1,
+    min_len: int = 6,
+    max_len: int = 22,
+) -> tuple[
+    TokenSequences,
+    np.ndarray,
+    np.ndarray,
+    list[str],
+    TokenSequences,
+    np.ndarray,
+    TokenSequences,
+    np.ndarray,
+]:
+    rng = np.random.default_rng(seed)
+
+    def build_block(
+        n_pairs: int, k_rend: int, prefix: str
+    ) -> tuple[TokenSequences, np.ndarray, np.ndarray, list[str]]:
+        items: list[np.ndarray] = []
+        labels: list[int] = []
+        pairs: list[int] = []
+        texts: list[str] = []
+        for p in range(n_pairs):
+            for label in (1, 0):
+                sign = 1.0 if label == 1 else -1.0
+                length = int(rng.integers(min_len, max_len + 1))
+                for r in range(k_rend):
+                    arr = 0.3 * rng.standard_normal((n_layers, length, d_model))
+                    # Clear signal on axis 0 across tokens, stronger in mid
+                    # to late layers.
+                    for layer in range(n_layers):
+                        strength = 0.4 + 0.25 * layer
+                        arr[layer, :, 0] += strength * sign
+                    if r > 0:
+                        # Environment-specific nuisance on axis 1.
+                        env_shift = 2.0 * rng.choice([-1.0, 1.0])
+                        arr[:, -1, 1 + (r % 3)] += env_shift
+                    items.append(arr.astype(np.float32))
+                labels.append(label)
+                pairs.append(p)
+                texts.append(f"{prefix}-{p}-{label}")
+        return (
+            TokenSequences.from_lists(items),
+            np.array(labels, dtype=np.int64),
+            np.array(pairs, dtype=np.int64),
+            texts,
+        )
+
+    tr_s, tr_y, tr_p, tr_t = build_block(n_train_pairs, n_renderings, "tr")
+    sel_s, sel_y, _, _ = build_block(n_sel_pairs, 2, "sel")
+    test_s, test_y, _, _ = build_block(n_test_pairs, 2, "test")
+    return tr_s, tr_y, tr_p, tr_t, sel_s, sel_y, test_s, test_y
+
+
+def test_single_token_and_depth_comparators_recover_signal() -> None:
+    tr_s, tr_y, tr_p, tr_t, sel_s, sel_y, te_s, te_y = _make_synthetic_dataset(
+        seed=1, n_layers=6, d_model=12
+    )
+
+    fits = [
+        fit_l2_lr(
+            tr_s, tr_y, sel_s, sel_y, n_sel_conditions=2, reports=[(te_s, 2)]
+        ),
+        fit_diff_mean(
+            tr_s, tr_y, sel_s, sel_y, n_sel_conditions=2, reports=[(te_s, 2)]
+        ),
+        fit_layer_mix(
+            tr_s, tr_y, sel_s, sel_y, n_sel_conditions=2, reports=[(te_s, 2)]
+        ),
+        fit_hallutracer(
+            tr_s, tr_y, sel_s, sel_y, n_sel_conditions=2, reports=[(te_s, 2)]
+        ),
+        fit_logistic_stack(
+            tr_s,
+            tr_y,
+            tr_p,
+            tr_t,
+            sel_s,
+            sel_y,
+            n_sel_conditions=2,
+            reports=[(te_s, 2)],
+            fold_seed=0,
+        ),
+    ]
+
+    for fit in fits:
+        assert fit.select_scores.shape == (len(sel_y), 2)
+        assert fit.report_scores[0].shape == (len(te_y), 2)
+        assert float(auroc(fit.report_scores[0][:, 0], te_y)) > 0.90
+
+    # LayerMix + Q_paired ablation hook accepts an explicit orthogonal basis.
+    pool_high = np.zeros((6, 8, 2, 12))
+    pool_low = np.zeros_like(pool_high)
+    pool_high[:, :, 0, 1] = 3.0
+    pool_low[:, :, 0, 1] = -3.0
+    basis = build_paired_subspace(pool_high, pool_low, np.ones(6), max_rank=2)
+    lm_q = fit_layer_mix(
+        tr_s,
+        tr_y,
+        sel_s,
+        sel_y,
+        n_sel_conditions=2,
+        basis=basis,
+        reports=[(te_s, 2)],
+    )
+    assert lm_q.layer_weights is not None
+    assert np.allclose(basis.bases[0].T @ lm_q.layer_weights[0], 0.0, atol=1e-9)
+
+
+def test_ema_max_recurrence_matches_exact_formula() -> None:
+    scores = np.array([1.0, 4.0, 0.0, 2.0, 10.0, -5.0], dtype=np.float64)
+    offsets = np.array([0, 2, 6], dtype=np.int64)
+    window = 16
+    beta = 2.0 / (window + 1)
+
+    got = ema_max_scores(scores, offsets, window=window)
+
+    # Item 0: [1.0, 4.0] -> ema_0=1.0, ema_1=beta*4 + (1-beta)*1
+    e0_1 = beta * 4.0 + (1.0 - beta) * 1.0
+    assert np.isclose(got[0], max(1.0, e0_1), atol=1e-12)
+    # Item 1: [0.0, 2.0, 10.0, -5.0]
+    ema = 0.0
+    best = ema
+    for val in (2.0, 10.0, -5.0):
+        ema = beta * val + (1.0 - beta) * ema
+        best = max(best, ema)
+    assert np.isclose(got[1], best, atol=1e-12)
+
+
+def test_token_pooling_and_second_moment_comparators_recover_signal() -> None:
+    tr_s, tr_y, _, _, sel_s, sel_y, te_s, te_y = _make_synthetic_dataset(
+        seed=2,
+        n_layers=6,
+        d_model=10,
+        n_train_pairs=18,
+        n_sel_pairs=10,
+        n_test_pairs=12,
+        min_len=4,
+        max_len=18,
+    )
+
+    fits = [
+        fit_attention_probe(
+            tr_s,
+            tr_y,
+            sel_s,
+            sel_y,
+            n_sel_conditions=2,
+            reports=[(te_s, 2)],
+            lambdas=(1e-2,),
+            epochs=25,
+            seed=0,
+        ),
+        fit_multimax(
+            tr_s,
+            tr_y,
+            sel_s,
+            sel_y,
+            n_sel_conditions=2,
+            reports=[(te_s, 2)],
+            lambdas=(1e-2,),
+            epochs=25,
+            seed=0,
+        ),
+        fit_rolling_mean_attention(
+            tr_s,
+            tr_y,
+            sel_s,
+            sel_y,
+            n_sel_conditions=2,
+            reports=[(te_s, 2)],
+            lambdas=(1e-2,),
+            epochs=25,
+            seed=0,
+        ),
+        fit_ema_max(
+            tr_s,
+            tr_y,
+            sel_s,
+            sel_y,
+            n_sel_conditions=2,
+            reports=[(te_s, 2)],
+            lambdas=(1e-2,),
+            epochs=25,
+            seed=0,
+        ),
+        fit_goodfire_rolling_max(
+            tr_s,
+            tr_y,
+            sel_s,
+            sel_y,
+            n_sel_conditions=2,
+            reports=[(te_s, 2)],
+        ),
+        fit_goodfire_cov_span(
+            tr_s,
+            tr_y,
+            sel_s,
+            sel_y,
+            n_sel_conditions=2,
+            reports=[(te_s, 2)],
+            lambdas=(1e-2,),
+            epochs=25,
+            seed=0,
+        ),
+        fit_far_efc(
+            tr_s,
+            tr_y,
+            sel_s,
+            sel_y,
+            n_sel_conditions=2,
+            reports=[(te_s, 2)],
+            lambdas=(1e-2,),
+            epochs=25,
+            seed=0,
+        ),
+    ]
+
+    for fit in fits:
+        assert fit.select_scores.shape == (len(sel_y), 2)
+        assert fit.report_scores[0].shape == (len(te_y), 2)
+        assert np.all(np.isfinite(fit.select_scores))
+        assert np.all(np.isfinite(fit.report_scores[0]))
+        score = float(auroc(fit.report_scores[0][:, 0], te_y))
+        assert score > 0.80, f"{fit.name} achieved only {score:.3f}"
+
+
+def test_far_efc_handles_single_token_sequences_without_nan() -> None:
+    rng = np.random.default_rng(77)
+    n_layers, n_items, d_model = 6, 20, 8
+    x = rng.standard_normal((n_layers, n_items, d_model)).astype(np.float32)
+    labels = np.array([i % 2 for i in range(n_items)], dtype=np.int64)
+    x[:, labels == 1, 0] += 2.0
+    x[:, labels == 0, 0] -= 2.0
+    seqs = TokenSequences.from_single_token(x)
+
+    fit = fit_far_efc(
+        seqs,
+        labels,
+        seqs,
+        labels,
+        n_sel_conditions=1,
+        lambdas=(1e-2,),
+        epochs=15,
+        seed=0,
+    )
+
+    assert np.all(np.isfinite(fit.select_scores))
+    assert float(auroc(fit.select_scores[:, 0], labels)) > 0.85
+
+
+def test_sym_matrix_sqrt_passes_gradcheck_with_repeated_eigenvalues() -> None:
+    # Matrix with repeated eigenvalues (identity + rank-1 update).
+    vec = torch.tensor([0.6, -0.3, 0.2, 0.5], dtype=torch.float64)
+    mat = (0.1 * torch.eye(4, dtype=torch.float64) + torch.outer(vec, vec))[
+        None
+    ].requires_grad_(True)
+    assert torch.autograd.gradcheck(
+        lambda x: sym_matrix_sqrt(0.5 * (x + x.transpose(-1, -2))),
+        (mat,),
+        eps=1e-6,
+        atol=1e-5,
+    )
+
+
+def test_care_enforces_orthogonality_and_recovers_invariant_direction() -> None:
+    tr_s, tr_y, _, _, sel_s, sel_y, te_s, te_y = _make_synthetic_dataset(
+        seed=5,
+        n_layers=3,
+        d_model=10,
+        n_train_pairs=18,
+        n_sel_pairs=10,
+        n_test_pairs=12,
+        n_renderings=3,
+        min_len=3,
+        max_len=6,
+    )
+
+    fit = fit_care(
+        tr_s,
+        tr_y,
+        sel_s,
+        sel_y,
+        n_train_renderings=3,
+        n_sel_conditions=2,
+        reports=[(te_s, 2)],
+        lambdas=(1e-2,),
+        vrex_betas=(1.0,),
+        epochs=40,
+        seed=0,
+    )
+
+    assert fit.name == "care"
+    assert fit.select_scores.shape == (len(sel_y), 2)
+    assert fit.report_scores[0].shape == (len(te_y), 2)
+    assert float(auroc(fit.report_scores[0][:, 0], te_y)) > 0.85
+    # Verify exact orthogonality w_z^T w_0 == 0 stored in diagnostics.
+    assert fit.params["max_orth_error"] < 1e-6
+
+
+def test_tfidf_control_and_calibration_metrics() -> None:
+    pos_texts = [
+        f"wonderful brilliant joyful movie review {i}" for i in range(20)
+    ]
+    neg_texts = [f"terrible awful boring movie review {i}" for i in range(20)]
+    train_texts = [
+        x
+        for pair in zip(pos_texts[:12], neg_texts[:12], strict=True)
+        for x in pair
+    ]
+    train_labels = np.array([1, 0] * 12, dtype=np.int64)
+    sel_texts = [
+        x
+        for pair in zip(pos_texts[12:16], neg_texts[12:16], strict=True)
+        for x in pair
+    ]
+    sel_labels = np.array([1, 0] * 4, dtype=np.int64)
+    test_texts = [
+        x
+        for pair in zip(pos_texts[16:], neg_texts[16:], strict=True)
+        for x in pair
+    ]
+    test_labels = np.array([1, 0] * 4, dtype=np.int64)
+
+    fit = fit_tfidf_control(
+        train_texts,
+        train_labels,
+        sel_texts,
+        sel_labels,
+        n_sel_conditions=1,
+        reports=[(test_texts, 1)],
+    )
+
+    assert fit.name == "tfidf"
+    assert float(auroc(fit.report_scores[0][:, 0], test_labels)) > 0.95
+
+    # Calibration threshold and Everest tail false positive rate checks.
+    clean_neg = np.linspace(0.0, 1.0, 101)
+    tau = calibrate_false_positive_threshold(clean_neg, target_rate=0.01)
+    assert np.isclose(tau, 0.99, atol=1e-6)
+
+    test_scores = np.array([1.5, 2.0, 0.5, 0.2, 0.8, 1.1])
+    labels = np.array([1, 1, 1, 0, 0, 0], dtype=np.int64)
+    tpr, emp_rate = true_positive_rate_at_threshold(test_scores, labels, tau)
+    assert np.isclose(tpr, 2.0 / 3.0)
+    assert np.isclose(emp_rate, 1.0 / 3.0)
+
+    everest_neg = np.array([0.1, 0.5, 1.2, 1.3])
+    assert np.isclose(tail_false_positive_rate(everest_neg, tau), 0.5)
+
+    with pytest.raises(ValueError, match="target_rate"):
+        calibrate_false_positive_threshold(clean_neg, target_rate=0.0)
+    assert hasattr(sota_comparators, "COMPARATOR_NAMES")
