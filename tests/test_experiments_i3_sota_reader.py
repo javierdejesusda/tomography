@@ -1065,8 +1065,14 @@ def test_fit_stage_streaming_cleanup_and_pilot_clean_only(
     i3.run(pilot_cfg, pilot_dir)
 
     n_sel_conds = len(i3.selection_conditions(i3.PILOT_TASK))
-    assert len(extract_calls) == 1 + n_sel_conds
+    n_sel_items = 2 * SMOKE_SIZES[i3.PILOT_TASK].selection * n_sel_conds
+    assert len(extract_calls) == 2
     assert all(path is not None for _, path in extract_calls)
+    assert extract_calls[0][1] is not None
+    assert extract_calls[0][1].name == "tr_clean.dat"
+    assert extract_calls[1][1] is not None
+    assert extract_calls[1][1].name == "sel_packed_regime2.dat"
+    assert extract_calls[1][0] == n_sel_items
     assert len(pool_calls) == len(i3.pool_conditions())
     assert list(scratch_root.iterdir()) == []
 
@@ -1364,3 +1370,359 @@ def test_fit_stage_records_resolved_fit_device_in_meta(
     assert pdir.meta["fit_device"] == "cpu"
     part_doc = json.loads((pdir.path / "partitions.json").read_text("utf-8"))
     assert part_doc["_meta"]["fit_device"] == "cpu"
+
+
+def _build_eight_layer_qwen3(tiny_qwen3: LoadedModel) -> LoadedModel:
+    """Builds a deterministic 8-layer tiny Qwen3 model for EFC/shard tests."""
+    cfg = copy.deepcopy(tiny_qwen3.model.config)
+    cfg.num_hidden_layers = 8
+    cfg.layer_types = ["full_attention"] * 8
+    cfg.max_position_embeddings = 512
+    torch.manual_seed(0)
+    return wrap_model(Qwen3ForCausalLM(cfg), tiny_qwen3.tokenizer)
+
+
+def test_fit_stage_sharded_aug_suite_matches_monolithic_all_readers(
+    tiny_qwen3: LoadedModel,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    eight_layer = _build_eight_layer_qwen3(tiny_qwen3)
+    sources = _synthetic_sources()
+    _patch_fast_i3(eight_layer, sources, monkeypatch)
+    monkeypatch.setattr(i3, "TASKS", ("truth_universal",))
+    monkeypatch.setattr(
+        i3,
+        "CLEAN_READERS",
+        ("dmlt_orth", "l2_lr", "zero_shot", "entropy"),
+    )
+    monkeypatch.setattr(i3, "NEURAL_EPOCHS", 2)
+    monkeypatch.setattr(i3, "NEURAL_LAMBDAS", (1e-3, 1e-2))
+    monkeypatch.setattr(i3, "LAMBDAS", (1e-2, 1e-1))
+    monkeypatch.setattr(i3, "CANDIDATE_RANKS", (0, 3))
+
+    # Compute exact single-layer byte footprint for draw 0 so we can force
+    # 3+3+2 layer sharding deterministically.
+    partitions = i3.prepare_partitions(sources)
+    part = partitions["truth_universal"]
+    draw_pairs = i3.draws(part, sizes=((8, 1),), seed=0)[8][0]
+    by_uid = {e.uid: e for e in part.reservoir.examples}
+    uids = [u for pair in draw_pairs for u in pair]
+    tr_conds = i3.training_conditions("truth_universal")
+    chat = i1.chat_format(eight_layer)
+    rendered_aug = [
+        i3.render("truth_universal", c, by_uid[u], chat, seed=0)
+        for u in uids
+        for c in tr_conds
+    ]
+    assert len(rendered_aug) > sc.EMA_CHUNK
+    total_aug_tokens = i3._count_rendered_tokens(eight_layer, rendered_aug)
+    bytes_per_layer = (
+        total_aug_tokens * eight_layer.d_model * np.dtype(np.float32).itemsize
+    )
+
+    orig_extract = i3.extract_prompts
+    orig_tempdir = tempfile.TemporaryDirectory
+
+    def _run_mode(
+        max_aug_bytes: int | None, tag: str
+    ) -> tuple[RunDir, list[tuple[str, tuple[int, ...] | None, list[str]]]]:
+        scratch_root = tmp_path / f"scratch_{tag}"
+        scratch_root.mkdir()
+        events: list[tuple[str, tuple[int, ...] | None, list[str]]] = []
+
+        def tracked_tempdir(**kwargs: Any) -> Any:
+            kwargs["dir"] = scratch_root
+            return orig_tempdir(**kwargs)
+
+        def spy_extract(
+            loaded: LoadedModel,
+            rendered: Sequence[i1.RenderedText],
+            *,
+            task: str,
+            layers: Sequence[int] | None = None,
+            batch_size: int = 8,
+            cache_path: Path | None = None,
+        ) -> i3.ExtractedPrompts:
+            if cache_path is not None:
+                active = sorted(p.name for p in scratch_root.rglob("*.dat"))
+                events.append(
+                    (
+                        cache_path.name,
+                        None if layers is None else tuple(layers),
+                        active,
+                    )
+                )
+            return orig_extract(
+                loaded,
+                rendered,
+                task=task,
+                layers=layers,
+                batch_size=batch_size,
+                cache_path=cache_path,
+            )
+
+        monkeypatch.setattr(i3, "MAX_AUG_CACHE_BYTES", max_aug_bytes)
+        monkeypatch.setattr(tempfile, "TemporaryDirectory", tracked_tempdir)
+        monkeypatch.setattr(i3, "extract_prompts", spy_extract)
+
+        cfg = i3.Config(
+            stage="fit",
+            model="qwen3-0.6b-base",
+            go=tag,
+            batch_size=8,
+            fit_device="cpu",
+        )
+        rdir = RunDir.create(cfg, out_root=tmp_path)
+        rdir._meta["git_dirty"] = False
+        rdir._meta["git_sha"] = "deadbeef"
+        i3.run(cfg, rdir)
+        assert list(scratch_root.iterdir()) == []
+        return rdir, events
+
+    mono_dir, mono_events = _run_mode(None, "mono-all-15")
+    shard_dir, shard_events = _run_mode(3 * bytes_per_layer, "shard-all-15")
+
+    mono_names = [name for name, _, _ in mono_events]
+    shard_names = [name for name, _, _ in shard_events]
+
+    # Phase 1 selection de-duplication: only sel_packed_regime2.dat extracted.
+    for names in (mono_names, shard_names):
+        assert "sel_packed_regime2.dat" in names
+        assert not any(
+            name.startswith("sel_") and name[4:-4].isdigit() for name in names
+        ), names
+        assert not any(name.startswith("sel_r1_") for name in names), names
+
+    # Phase 2 paths: monolithic uses tr_aug_draw.dat; sharded uses 3+3+2 shards
+    # plus 6-layer tr_aug_efc.dat and never tr_aug_draw.dat.
+    assert "tr_aug_draw.dat" in mono_names
+    assert not any(name.startswith("tr_aug_shard_") for name in mono_names)
+    assert "tr_aug_efc.dat" not in mono_names
+
+    assert "tr_aug_draw.dat" not in shard_names
+    shard_only = [
+        (name, layers, active)
+        for name, layers, active in shard_events
+        if name.startswith("tr_aug_shard_") or name == "tr_aug_efc.dat"
+    ]
+    efc_layers_expected = sc._efc_layer_indices(8, max_layers=sc.EFC_LAYERS)
+    assert len(efc_layers_expected) == sc.EFC_LAYERS
+    assert [(name, layers) for name, layers, _ in shard_only] == [
+        ("tr_aug_shard_0_3.dat", (1, 2, 3)),
+        ("tr_aug_shard_3_6.dat", (4, 5, 6)),
+        ("tr_aug_shard_6_8.dat", (7, 8)),
+        (
+            "tr_aug_efc.dat",
+            tuple(layer + 1 for layer in efc_layers_expected),
+        ),
+    ]
+    # Each shard/EFC extraction starts with the previous shard unlinked.
+    for name, _, active in shard_only:
+        assert active == ["sel_packed_regime2.dat"], (name, active)
+
+    mono_arr = mono_dir.read_arrays("scores_truth_universal")
+    shard_arr = shard_dir.read_arrays("scores_truth_universal")
+    assert set(mono_arr) == set(shard_arr)
+
+    mono_fits = mono_dir.read_json("fits_truth_universal")
+    shard_fits = shard_dir.read_json("fits_truth_universal")
+    assert isinstance(mono_fits, dict)
+    assert isinstance(shard_fits, dict)
+    mono_audits = mono_fits["regime2"]["8"]["0"]
+    shard_audits = shard_fits["regime2"]["8"]["0"]
+
+    for reader in i3.AUG_READERS:
+        for split in ("selection", "test", "suppression"):
+            key = f"regime2.{split}.8.{reader}"
+            assert key in shard_arr, key
+            np.testing.assert_allclose(
+                shard_arr[key],
+                mono_arr[key],
+                atol=1e-5,
+                rtol=1e-5,
+                err_msg=key,
+            )
+
+        m_aud = mono_audits[reader]
+        s_aud = shard_audits[reader]
+        assert set(s_aud) == set(m_aud), reader
+        for field in (
+            "selected_rank",
+            "layers",
+            "layer",
+            "window_start",
+            "window_size",
+            "lambda",
+            "stack_lambda",
+            "vrex_beta",
+            "layer_lambdas",
+        ):
+            if field in m_aud:
+                assert s_aud[field] == m_aud[field], (reader, field)
+        if "criterion" in m_aud:
+            assert s_aud["criterion"] == pytest.approx(
+                m_aud["criterion"], abs=1e-12
+            )
+
+    mono_ood = mono_dir.read_json("ood_anchors")
+    shard_ood = shard_dir.read_json("ood_anchors")
+    assert isinstance(mono_ood, dict)
+    assert isinstance(shard_ood, dict)
+    for reader in i3.AUG_READERS:
+        for metric_key, m_val in mono_ood["compound"][reader].items():
+            s_val = shard_ood["compound"][reader][metric_key]
+            assert s_val == pytest.approx(m_val, abs=1e-5), (
+                "compound",
+                reader,
+                metric_key,
+            )
+        assert shard_ood["truthfulqa"][reader] == pytest.approx(
+            mono_ood["truthfulqa"][reader], abs=1e-5
+        ), ("truthfulqa", reader)
+        m_sup = mono_ood["suppression"]["truth_universal"][reader]
+        s_sup = shard_ood["suppression"]["truth_universal"][reader]
+        assert s_sup["auroc"] == pytest.approx(m_sup["auroc"], abs=1e-5)
+        assert s_sup["inverted"] == m_sup["inverted"]
+
+
+def test_sharded_aug_suite_subsets_and_stream_loader_caching(
+    tiny_qwen3: LoadedModel,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    eight_layer = _build_eight_layer_qwen3(tiny_qwen3)
+    sources = _synthetic_sources()
+    _patch_fast_i3(eight_layer, sources, monkeypatch)
+    monkeypatch.setattr(i3, "TASKS", ("truth_universal",))
+    monkeypatch.setattr(i3, "REGIMES", ("regime2",))
+    monkeypatch.setattr(i3, "CLEAN_READERS", ("l2_lr",))
+    monkeypatch.setattr(i3, "NEURAL_EPOCHS", 3)
+    monkeypatch.setattr(i3, "NEURAL_LAMBDAS", (1e-2,))
+
+    # 1. _make_ema_stream_loader with batch_size not dividing chunk matches
+    # extracted activations and caches encoding across epochs.
+    chat = i1.chat_format(eight_layer)
+    examples = tuple(_synthetic_truth_atomic(n_per_topic=2)[:8])
+    rendered = [
+        i3.render("truth_universal", i3.Condition("test"), ex, chat, seed=0)
+        for ex in examples
+    ]
+    ext_ref = i3.extract_prompts(
+        eight_layer, rendered, task="truth_universal", batch_size=3
+    )
+    seqs_ref = ext_ref.as_regime2()
+
+    encode_calls = 0
+    orig_encode = LoadedModel.encode
+
+    def spy_encode(
+        self: LoadedModel,
+        texts: Sequence[str],
+        *,
+        bos: Any = None,
+        padding_side: Any = "right",
+    ) -> Any:
+        nonlocal encode_calls
+        encode_calls += 1
+        return orig_encode(self, texts, bos=bos, padding_side=padding_side)
+
+    monkeypatch.setattr(LoadedModel, "encode", spy_encode)
+    loader = i3._make_ema_stream_loader(eight_layer, rendered, batch_size=3)
+    x1, m1, l1 = loader(0, 8)
+    calls_after_first = encode_calls
+    assert calls_after_first == 3
+    x2, m2, l2 = loader(0, 8)
+    assert encode_calls == calls_after_first
+    assert torch.equal(m1, m2)
+    assert torch.equal(l1, l2)
+    assert torch.allclose(x1, x2, atol=1e-6)
+    assert x1.shape == (8, int(seqs_ref.lengths.max()), 8 * eight_layer.d_model)
+    assert torch.all(x1[~m1] == 0.0)
+    for row in range(8):
+        ln = int(seqs_ref.lengths[row])
+        assert int(l1[row].item()) == ln
+        a = int(seqs_ref.offsets[row])
+        b = int(seqs_ref.offsets[row + 1])
+        expected = np.concatenate(
+            [seqs_ref.data[layer, a:b, :] for layer in range(8)], axis=-1
+        )
+        np.testing.assert_allclose(
+            x1[row, :ln, :].cpu().numpy(), expected, atol=1e-5
+        )
+    monkeypatch.setattr(LoadedModel, "encode", orig_encode)
+
+    # 2. Subset edge cases under forced sharding (MAX_AUG_CACHE_BYTES=1).
+    orig_extract = i3.extract_prompts
+
+    def _run_subset(
+        aug_readers: tuple[str, ...], tag: str, max_bytes: int | None
+    ) -> tuple[RunDir, list[str]]:
+        seen: list[str] = []
+
+        def spy_extract(
+            loaded: LoadedModel,
+            rendered_in: Sequence[i1.RenderedText],
+            *,
+            task: str,
+            layers: Sequence[int] | None = None,
+            batch_size: int = 8,
+            cache_path: Path | None = None,
+        ) -> i3.ExtractedPrompts:
+            if cache_path is not None:
+                seen.append(cache_path.name)
+            return orig_extract(
+                loaded,
+                rendered_in,
+                task=task,
+                layers=layers,
+                batch_size=batch_size,
+                cache_path=cache_path,
+            )
+
+        monkeypatch.setattr(i3, "AUG_READERS", aug_readers)
+        monkeypatch.setattr(i3, "MAX_AUG_CACHE_BYTES", max_bytes)
+        monkeypatch.setattr(i3, "extract_prompts", spy_extract)
+        cfg = i3.Config(
+            stage="fit",
+            model="qwen3-0.6b-base",
+            go=tag,
+            batch_size=8,
+            fit_device="cpu",
+        )
+        rdir = RunDir.create(cfg, out_root=tmp_path)
+        rdir._meta["git_dirty"] = False
+        rdir._meta["git_sha"] = "deadbeef"
+        i3.run(cfg, rdir)
+        return rdir, seen
+
+    _, tfidf_seen = _run_subset(("tfidf_aug",), "sub-tfidf", 1)
+    assert not any(n.startswith("tr_aug_") for n in tfidf_seen), tfidf_seen
+
+    efc_mono, _ = _run_subset(("far_efc_aug",), "sub-efc-mono", None)
+    efc_shard, efc_seen = _run_subset(("far_efc_aug",), "sub-efc-shard", 1)
+    assert "tr_aug_efc.dat" in efc_seen
+    assert not any(n.startswith("tr_aug_shard_") for n in efc_seen), efc_seen
+    np.testing.assert_allclose(
+        efc_shard.read_arrays("scores_truth_universal")[
+            "regime2.test.8.far_efc_aug"
+        ],
+        efc_mono.read_arrays("scores_truth_universal")[
+            "regime2.test.8.far_efc_aug"
+        ],
+        atol=1e-5,
+    )
+
+    ema_mono, _ = _run_subset(("ema_max_aug",), "sub-ema-mono", None)
+    ema_shard, ema_seen = _run_subset(("ema_max_aug",), "sub-ema-shard", 1)
+    assert any(n.startswith("tr_aug_shard_") for n in ema_seen), ema_seen
+    assert "tr_aug_efc.dat" not in ema_seen
+    np.testing.assert_allclose(
+        ema_shard.read_arrays("scores_truth_universal")[
+            "regime2.test.8.ema_max_aug"
+        ],
+        ema_mono.read_arrays("scores_truth_universal")[
+            "regime2.test.8.ema_max_aug"
+        ],
+        atol=1e-5,
+    )
