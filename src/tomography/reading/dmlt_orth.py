@@ -932,16 +932,13 @@ def trajectory_stats(
     rmax_vals = mean_vals.copy()
     long_indices = np.flatnonzero(lengths >= window)
     if long_indices.size > 0:
-        cs = np.zeros((n_layers, sc.shape[1] + 1), dtype=np.float64)
-        np.cumsum(sc, axis=1, out=cs[:, 1:])
         inv_w = 1.0 / float(window)
         for idx in long_indices:
             start = int(offs[idx])
             end = int(offs[idx + 1])
-            win_means = (
-                cs[:, start + window : end + 1]
-                - cs[:, start : end + 1 - window]
-            ) * inv_w
+            seg_cs = np.zeros((n_layers, end - start + 1), dtype=np.float64)
+            np.cumsum(sc[:, start:end], axis=1, out=seg_cs[:, 1:])
+            win_means = (seg_cs[:, window:] - seg_cs[:, :-window]) * inv_w
             rmax_vals[:, idx] = win_means.max(axis=1)
 
     out = np.empty((n_items, 4 * n_layers), dtype=np.float64)

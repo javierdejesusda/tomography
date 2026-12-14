@@ -697,3 +697,32 @@ def test_memmap_backed_sequences_standardizer_and_fit(tmp_path: Path) -> None:
     finally:
         mm_train._mmap.close()
         mm_sel._mmap.close()
+
+
+def test_trajectory_stats_rolling_max_is_item_independent() -> None:
+    """Identical prefixes yield bit-identical rolling_max in any batch order."""
+    rng = np.random.default_rng(7)
+    shared_prefix = 10.0 + rng.standard_normal((1, 16))
+    items = [
+        np.concatenate(
+            [shared_prefix, -5.0 + rng.standard_normal((1, 8))], axis=1
+        )
+        for _ in range(6)
+    ]
+    offsets = np.zeros(len(items) + 1, dtype=np.int64)
+    np.cumsum([it.shape[1] for it in items], out=offsets[1:])
+    combined = np.concatenate(items, axis=1)
+
+    batched = trajectory_stats(combined, offsets, window=16)[:, 2]
+    singles = np.array(
+        [
+            trajectory_stats(
+                it, np.array([0, it.shape[1]], dtype=np.int64), window=16
+            )[0, 2]
+            for it in items
+        ],
+        dtype=np.float64,
+    )
+    # Every item achieves rolling_max on the identical shared prefix.
+    assert np.all(singles == singles[0])
+    np.testing.assert_array_equal(batched, singles)

@@ -2,8 +2,11 @@
 
 from collections.abc import Sequence
 import copy
+import gc
 import json
 from pathlib import Path
+import tempfile
+from typing import Any
 
 import huggingface_hub.constants
 import numpy as np
@@ -27,7 +30,9 @@ from tomography.experiments.base import RunDir
 from tomography.model import MODELS
 from tomography.model import LoadedModel
 from tomography.model import wrap_model
+from tomography.reading import sota_comparators as sc
 from tomography.reading import sota_reader_stats as srs
+from tomography.reading import text_reader as tr
 from tomography.templates import ChatFormat
 
 
@@ -743,3 +748,366 @@ def test_prepare_pilot_fit_and_analysis_end_to_end(
     table_doc = ana_dir.read_json("table")
     assert isinstance(table_doc, dict)
     assert len(table_doc["rows"]) > 0
+
+
+def _patch_fast_i3(
+    tiny: LoadedModel,
+    sources: i3.Sources,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _serve_tiny_parts(tiny, monkeypatch)
+    monkeypatch.setattr(i3, "load_sources", lambda **kwargs: sources)
+    monkeypatch.setattr(i3, "I3_SIZES", SMOKE_SIZES)
+    monkeypatch.setattr(i3, "I1_SENTIMENT_EXCLUDE", SMOKE_I1_SENTIMENT)
+    monkeypatch.setattr(i3, "I2_UTILITY_EXCLUDE", SMOKE_I2_UTILITY)
+    monkeypatch.setattr(i3, "DRAW_SIZES", SMOKE_DRAWS)
+    monkeypatch.setattr(i3, "EXPECTED_COUNTS", {})
+    monkeypatch.setattr(i3, "TRUTHFULQA_ANCHOR_PAIRS", 4)
+    monkeypatch.setattr(i3, "PILOT_PAIRS", 6)
+    monkeypatch.setattr(i3, "NEURAL_EPOCHS", 1)
+    monkeypatch.setattr(i3, "MLP_EPOCHS_ABLATION", 1)
+    monkeypatch.setattr(i3, "MLP_REPEATS_ABLATION", 1)
+    monkeypatch.setattr(i3, "MLP_ALPHAS_ABLATION", (1.0,))
+    monkeypatch.setattr(i3, "CANDIDATE_RANKS", (0, 3))
+    monkeypatch.setattr(i3, "LAMBDAS", (1e-2,))
+    monkeypatch.setattr(i3, "STACK_LAMBDAS", (1.0,))
+    monkeypatch.setattr(i3, "NEURAL_LAMBDAS", (1e-2,))
+    monkeypatch.setattr(i3, "CARE_VREX_BETAS", (1.0,))
+    monkeypatch.setattr(i3, "KRAMAR_MLP_WIDTH", 16)
+    monkeypatch.setattr(i3, "KRAMAR_HEADS", 2)
+    monkeypatch.setattr(i3, "GOODFIRE_RANK", 4)
+    monkeypatch.setattr(i3, "EFC_PROJ_DIM", 8)
+    monkeypatch.setattr(i3, "EFC_FACTORS", 8)
+    monkeypatch.setattr(i3, "N_FOLDS", 2)
+    monkeypatch.setattr(
+        i3,
+        "load_reader_model",
+        lambda key, **kwargs: wrap_model(
+            tiny.model,
+            tiny.tokenizer,
+            checkpoint=MODELS[key],
+        ),
+    )
+
+
+def test_layer_mix_steering_uses_selected_window(
+    tiny_qwen3: LoadedModel,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cfg = copy.deepcopy(tiny_qwen3.model.config)
+    cfg.num_hidden_layers = 6
+    cfg.layer_types = ["full_attention"] * 6
+    cfg.max_position_embeddings = 512
+    torch.manual_seed(0)
+    six_layer = wrap_model(Qwen3ForCausalLM(cfg), tiny_qwen3.tokenizer)
+
+    sources = _synthetic_sources()
+    _patch_fast_i3(six_layer, sources, monkeypatch)
+    monkeypatch.setattr(i3, "TASKS", ("truth_universal",))
+    monkeypatch.setattr(
+        i3,
+        "CLEAN_READERS",
+        ("layer_mix", "hallutracer", "l2_lr", "zero_shot", "entropy"),
+    )
+    monkeypatch.setattr(i3, "AUG_READERS", ())
+
+    fit_cfg = i3.Config(
+        stage="fit",
+        model="qwen3-0.6b-base",
+        go="window-check",
+        batch_size=16,
+        fit_device="cpu",
+    )
+    fdir = RunDir.create(fit_cfg, out_root=tmp_path)
+    fdir._meta["git_dirty"] = False
+    fdir._meta["git_sha"] = "deadbeef"
+    i3.run(fit_cfg, fdir)
+
+    steering = fdir.read_json("steering_truth_universal")
+    fits = fdir.read_json("fits_truth_universal")
+    assert isinstance(steering, dict)
+    assert isinstance(fits, dict)
+
+    lm_audit = fits["regime2"]["8"]["0"]["layer_mix"]
+    ws = int(lm_audit["window_start"])
+    wk = int(lm_audit["window_size"])
+    assert wk == sc.LAYERMIX_WIDTH
+    assert wk < six_layer.n_layers
+
+    lm_cos = steering["layer_mix"]["cosine_alignment"]
+    ht_cos = steering["hallutracer"]["cosine_alignment"]
+    assert len(lm_cos) == wk
+    assert len(ht_cos) == six_layer.n_layers
+    np.testing.assert_allclose(lm_cos, ht_cos[ws : ws + wk], atol=1e-12)
+    assert steering["layer_mix"] != steering["hallutracer"]
+
+
+def test_memmap_extraction_regime1_pack_and_pool_parity(
+    tiny_qwen3_long: LoadedModel,
+    tmp_path: Path,
+) -> None:
+    chat = ChatFormat("plain")
+    examples = tuple(_synthetic_truth_atomic(n_per_topic=2)[:4])
+    rendered = [
+        i3.render("truth_universal", i3.Condition("test"), ex, chat)
+        for ex in examples
+    ]
+    ext_ram = i3.extract_prompts(
+        tiny_qwen3_long, rendered, task="truth_universal", batch_size=2
+    )
+    r1_ram = ext_ram.as_regime1()
+    r2_ram = ext_ram.as_regime2()
+
+    stim_pool, full_pool = i3.extract_pool_last_tokens(
+        tiny_qwen3_long, rendered, task="truth_universal", batch_size=2
+    )
+    assert stim_pool.dtype == np.float64
+    assert full_pool.dtype == np.float64
+    np.testing.assert_array_equal(stim_pool, r1_ram.last_tokens())
+    np.testing.assert_array_equal(full_pool, r2_ram.last_tokens())
+
+    temp_parent = tmp_path / "mm_parent"
+    temp_parent.mkdir()
+    with tempfile.TemporaryDirectory(dir=temp_parent) as td_str:
+        td = Path(td_str)
+        ext_mm = i3.extract_prompts(
+            tiny_qwen3_long,
+            rendered,
+            task="truth_universal",
+            batch_size=2,
+            cache_path=td / "full.dat",
+        )
+        r1_mm = ext_mm.as_regime1(cache_path=td / "r1.dat")
+        packed_mm = i3._pack_text_major(
+            [r1_mm, ext_mm.as_regime2()],
+            indices=[3, 1],
+            cache_path=td / "packed.dat",
+        )
+        packed_ram = i3._pack_text_major([r1_ram, r2_ram], indices=[3, 1])
+
+        assert isinstance(ext_mm.full_data, np.memmap)
+        assert isinstance(r1_mm.data, np.memmap)
+        assert isinstance(packed_mm.data, np.memmap)
+        np.testing.assert_array_equal(ext_mm.full_data, ext_ram.full_data)
+        np.testing.assert_array_equal(ext_mm.offsets, ext_ram.offsets)
+        np.testing.assert_array_equal(ext_mm.stim_ranges, ext_ram.stim_ranges)
+        np.testing.assert_array_equal(
+            ext_mm.zero_shot_log_odds, ext_ram.zero_shot_log_odds
+        )
+        np.testing.assert_array_equal(
+            ext_mm.next_token_entropy, ext_ram.next_token_entropy
+        )
+        np.testing.assert_array_equal(r1_mm.data, r1_ram.data)
+        np.testing.assert_array_equal(r1_mm.offsets, r1_ram.offsets)
+        np.testing.assert_array_equal(packed_mm.data, packed_ram.data)
+        np.testing.assert_array_equal(packed_mm.offsets, packed_ram.offsets)
+
+        i3._close_memmap(packed_mm.data)
+        i3._close_memmap(r1_mm.data)
+        i3._close_memmap(ext_mm.full_data)
+        del packed_mm, r1_mm, ext_mm
+        gc.collect()
+
+    assert list(temp_parent.iterdir()) == []
+
+
+def test_mlp_stack_lazy_predictor_matches_fit_stacked(
+    tiny_qwen3_long: LoadedModel,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(i3, "MLP_EPOCHS_ABLATION", 2)
+    monkeypatch.setattr(i3, "MLP_REPEATS_ABLATION", 2)
+    monkeypatch.setattr(i3, "MLP_ALPHAS_ABLATION", (1.0, 100.0))
+
+    chat = ChatFormat("plain")
+    examples = tuple(_synthetic_truth_atomic(n_per_topic=6)[:18])
+    tr_ex = examples[:10]
+    sel_ex = examples[10:14]
+    test_ex = examples[14:18]
+
+    def _seqs(exs: Sequence[Example]) -> i3.TokenSequences:
+        rendered = [
+            i3.render("truth_universal", i3.Condition("test"), ex, chat)
+            for ex in exs
+        ]
+        return i3.extract_prompts(
+            tiny_qwen3_long, rendered, task="truth_universal", batch_size=4
+        ).as_regime2()
+
+    tr_seqs = _seqs(tr_ex)
+    sel_seqs = _seqs(sel_ex)
+    test_seqs = _seqs(test_ex)
+    labels = np.array([e.label for e in tr_ex], dtype=np.int64)
+    pairs = np.repeat(np.arange(len(tr_ex) // 2, dtype=np.int64), 2)
+    sel_labels = np.array([e.label for e in sel_ex], dtype=np.int64)
+    raw_texts = [e.text for e in tr_ex]
+
+    n_layers = tr_seqs.n_layers
+    d_model = tr_seqs.d_model
+    ref_fit = tr.fit_stacked(
+        tr_seqs.last_tokens()
+        .reshape(n_layers, labels.size, 1, d_model)
+        .astype(np.float32),
+        labels,
+        pairs,
+        raw_texts,
+        sel_seqs.last_tokens()
+        .reshape(n_layers, sel_labels.size, 1, d_model)
+        .astype(np.float32),
+        sel_labels,
+        reports=[
+            test_seqs.last_tokens()
+            .reshape(n_layers, test_seqs.n_items, 1, d_model)
+            .astype(np.float32)
+        ],
+        scorer=i3._mlp_ablation_scorer("cpu"),
+        grid=i3.MLP_ALPHAS_ABLATION,
+        seed=11,
+        fold_seed=23,
+        device="cpu",
+    )
+
+    lazy_fit, predict_fn = i3._fit_mlp_stack(
+        train_seqs=tr_seqs,
+        labels=labels,
+        pairs=pairs,
+        raw_texts=raw_texts,
+        select_seqs=sel_seqs,
+        select_labels=sel_labels,
+        n_train_renderings=1,
+        n_sel_conditions=1,
+        reports=(),
+        seed=11,
+        fold_seed=23,
+        device="cpu",
+    )
+    np.testing.assert_allclose(
+        lazy_fit.select_scores, ref_fit.select_scores, atol=1e-6
+    )
+    assert lazy_fit.aggregator_alpha == ref_fit.aggregator_alpha
+    np.testing.assert_allclose(
+        predict_fn(test_seqs), ref_fit.report_scores[0][:, 0], atol=1e-6
+    )
+
+
+def test_fit_stage_streaming_cleanup_and_pilot_clean_only(
+    tiny_qwen3_long: LoadedModel,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sources = _synthetic_sources()
+    _patch_fast_i3(tiny_qwen3_long, sources, monkeypatch)
+
+    # 1. Pilot must extract only clean training prompts (not wrapped training
+    # conditions) and use boundary-token-only pool extraction.
+    orig_extract = i3.extract_prompts
+    orig_pool = i3.extract_pool_last_tokens
+    extract_calls: list[tuple[int, Path | None]] = []
+    pool_calls: list[int] = []
+
+    def spy_extract(
+        loaded: LoadedModel,
+        rendered: Sequence[i1.RenderedText],
+        *,
+        task: str,
+        layers: Sequence[int] | None = None,
+        batch_size: int = 8,
+        cache_path: Path | None = None,
+    ) -> i3.ExtractedPrompts:
+        extract_calls.append((len(rendered), cache_path))
+        return orig_extract(
+            loaded,
+            rendered,
+            task=task,
+            layers=layers,
+            batch_size=batch_size,
+            cache_path=cache_path,
+        )
+
+    def spy_pool(
+        loaded: LoadedModel,
+        rendered: Sequence[i1.RenderedText],
+        *,
+        task: str,
+        layers: Sequence[int] | None = None,
+        batch_size: int = 8,
+    ) -> tuple[Any, Any]:
+        pool_calls.append(len(rendered))
+        return orig_pool(
+            loaded, rendered, task=task, layers=layers, batch_size=batch_size
+        )
+
+    monkeypatch.setattr(i3, "extract_prompts", spy_extract)
+    monkeypatch.setattr(i3, "extract_pool_last_tokens", spy_pool)
+
+    scratch_root = tmp_path / "scratch_dirs"
+    scratch_root.mkdir()
+    orig_tempdir = tempfile.TemporaryDirectory
+
+    def tracked_tempdir(**kwargs: Any) -> tempfile.TemporaryDirectory[str]:
+        kwargs["dir"] = scratch_root
+        return orig_tempdir(**kwargs)
+
+    monkeypatch.setattr(tempfile, "TemporaryDirectory", tracked_tempdir)
+
+    pilot_cfg = i3.Config(
+        stage="pilot",
+        model="qwen3-0.6b-base",
+        go="pilot-clean-only",
+        batch_size=4,
+        fit_device="cpu",
+    )
+    pilot_dir = RunDir.create(pilot_cfg, out_root=tmp_path)
+    pilot_dir._meta["git_dirty"] = False
+    i3.run(pilot_cfg, pilot_dir)
+
+    n_sel_conds = len(i3.selection_conditions(i3.PILOT_TASK))
+    assert len(extract_calls) == 1 + n_sel_conds
+    assert all(path is not None for _, path in extract_calls)
+    assert len(pool_calls) == len(i3.pool_conditions())
+    assert list(scratch_root.iterdir()) == []
+
+    # 2. Streaming test scoring with TEST_SCORE_CHUNK=2 matches large chunk
+    # identically (batch_size=2 divides both) and leaves 0 leftover temp files.
+    monkeypatch.setattr(i3, "extract_prompts", orig_extract)
+    monkeypatch.setattr(i3, "extract_pool_last_tokens", orig_pool)
+    monkeypatch.setattr(i3, "TASKS", ("truth_universal",))
+
+    def _run_fit(chunk_size: int, tag: str) -> RunDir:
+        monkeypatch.setattr(i3, "TEST_SCORE_CHUNK", chunk_size)
+        cfg = i3.Config(
+            stage="fit",
+            model="qwen3-0.6b-base",
+            go=tag,
+            batch_size=2,
+            fit_device="cpu",
+        )
+        rdir = RunDir.create(cfg, out_root=tmp_path)
+        rdir._meta["git_dirty"] = False
+        rdir._meta["git_sha"] = "deadbeef"
+        i3.run(cfg, rdir)
+        return rdir
+
+    dir_chunked = _run_fit(2, "stream-chunk2")
+    assert list(scratch_root.iterdir()) == []
+    dir_full = _run_fit(100, "stream-chunk100")
+    assert list(scratch_root.iterdir()) == []
+
+    arr_chunked = dir_chunked.read_arrays("scores_truth_universal")
+    arr_full = dir_full.read_arrays("scores_truth_universal")
+    assert set(arr_chunked) == set(arr_full)
+    for key in arr_full:
+        if arr_full[key].dtype.kind == "f":
+            np.testing.assert_allclose(
+                arr_chunked[key], arr_full[key], atol=1e-5, err_msg=key
+            )
+        else:
+            np.testing.assert_array_equal(arr_chunked[key], arr_full[key])
+
+    assert dir_chunked.read_json("steering_truth_universal") == (
+        dir_full.read_json("steering_truth_universal")
+    )
+    assert dir_chunked.read_json("ood_anchors") == dir_full.read_json(
+        "ood_anchors"
+    )

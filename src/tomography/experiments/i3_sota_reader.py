@@ -18,6 +18,7 @@ Implements `docs/preregistration-i3-sota-reader.md`:
   Precondition/H1-H4/Section 1.3 verdicts, and control-calibrated tail rates.
 """
 
+from collections.abc import Callable
 from collections.abc import Iterable
 from collections.abc import Mapping
 from collections.abc import Sequence
@@ -28,6 +29,7 @@ import gc
 import json
 from pathlib import Path
 import re
+import tempfile
 import time
 from types import MappingProxyType
 from typing import Any
@@ -38,6 +40,7 @@ from typing import cast
 import numpy as np
 from numpy.typing import NDArray
 import torch
+import torch.nn.functional as fn
 
 from tomography.activations import _select_tokens
 from tomography.datasets.ethics import load_ethics_utility
@@ -81,6 +84,9 @@ Regime = Literal["regime1", "regime2"]
 Role = Literal["training", "selection", "pool", "test"]
 LevelRule = Literal["random", "against", "high", "low"]
 Transform = Literal["none", "everest_short", "everest_long", "typo3"]
+LayerSpan = slice | int | None
+SeqScorer = Callable[[TokenSequences], Float64Array]
+TextScorer = Callable[[Sequence[str]], Float64Array]
 
 TASKS: tuple[TaskName, ...] = srs.TASKS
 REGIMES: tuple[Regime, ...] = ("regime1", "regime2")
@@ -89,6 +95,7 @@ DEVIATION_FILE = "deviation.json"
 GO_PLACEHOLDER = "FILL IN"
 FEATURE_DTYPE = torch.float32
 TOKEN_BATCH = 256
+TEST_SCORE_CHUNK = 256
 ANALYSIS_RESAMPLES = srs.N_RESAMPLES
 NEURAL_EPOCHS: int | None = None
 MLP_EPOCHS_ABLATION = tr.MLP_EPOCHS
@@ -1591,6 +1598,19 @@ def _verbalizer_token_ids(loaded: LoadedModel) -> tuple[int, int]:
     return 1, 0
 
 
+def _close_memmap(arr: Any) -> None:
+    """Explicitly closes an open NumPy memmap handle (Windows-safe)."""
+    cur = arr
+    seen: set[int] = set()
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        backing = getattr(cur, "_mmap", None)
+        if backing is not None:
+            backing.close()
+            return
+        cur = getattr(cur, "base", None)
+
+
 @dataclass(frozen=True, eq=False)
 class ExtractedPrompts:
     """Compact single-pass per-token activations and logit controls.
@@ -1627,27 +1647,63 @@ class ExtractedPrompts:
         """Returns full-prompt `TokenSequences` (Regime II)."""
         return TokenSequences(data=self.full_data, offsets=self.offsets)
 
-    def as_regime1(self) -> TokenSequences:
-        """Returns stimulus-span `TokenSequences` (Regime I)."""
+    def as_regime1(self, *, cache_path: Path | None = None) -> TokenSequences:
+        """Returns stimulus-span `TokenSequences` (Regime I).
+
+        Args:
+            cache_path: Optional disk file path for a float32 `np.memmap`
+                backing store instead of an in-memory array.
+
+        Returns:
+            Stimulus-span `TokenSequences`.
+        """
         lengths = self.stim_ranges[:, 1] - self.stim_ranges[:, 0]
         new_offsets = np.zeros(self.n_items + 1, dtype=np.int64)
         np.cumsum(lengths, out=new_offsets[1:])
         n_layers, _, d_model = self.full_data.shape
-        out = np.empty(
-            (n_layers, int(new_offsets[-1]), d_model), dtype=np.float32
-        )
-        for i in range(self.n_items):
-            base = int(self.offsets[i])
-            s0 = base + int(self.stim_ranges[i, 0])
-            s1 = base + int(self.stim_ranges[i, 1])
-            d0 = int(new_offsets[i])
-            d1 = int(new_offsets[i + 1])
-            out[:, d0:d1, :] = self.full_data[:, s0:s1, :]
+        total = int(new_offsets[-1])
+        out_mm: np.memmap[Any, np.dtype[np.float32]] | None = None
+        if cache_path is not None:
+            cache_path.parent.mkdir(parents=True, exist_ok=True)
+            out_mm = np.memmap(
+                cache_path,
+                dtype=np.float32,
+                mode="w+",
+                shape=(n_layers, total, d_model),
+            )
+            out: NDArray[np.float32] = out_mm
+        else:
+            out = np.empty((n_layers, total, d_model), dtype=np.float32)
+        try:
+            for layer in range(n_layers):
+                src_layer = self.full_data[layer]
+                dst_layer = out[layer]
+                for i in range(self.n_items):
+                    base = int(self.offsets[i])
+                    s0 = base + int(self.stim_ranges[i, 0])
+                    s1 = base + int(self.stim_ranges[i, 1])
+                    d0 = int(new_offsets[i])
+                    d1 = int(new_offsets[i + 1])
+                    dst_layer[d0:d1, :] = src_layer[s0:s1, :]
+            if out_mm is not None:
+                out_mm.flush()
+        except Exception:
+            if out_mm is not None:
+                _close_memmap(out_mm)
+                del out_mm
+                if cache_path is not None:
+                    gc.collect()
+                    cache_path.unlink(missing_ok=True)
+            raise
         return TokenSequences(data=out, offsets=new_offsets)
 
-    def sequences(self, regime: Regime) -> TokenSequences:
+    def sequences(
+        self, regime: Regime, *, cache_path: Path | None = None
+    ) -> TokenSequences:
         """Returns `TokenSequences` for the requested regime."""
-        return self.as_regime1() if regime == "regime1" else self.as_regime2()
+        if regime == "regime1":
+            return self.as_regime1(cache_path=cache_path)
+        return self.as_regime2()
 
     def texts(self, regime: Regime) -> tuple[str, ...]:
         """Returns raw texts matched to the requested regime (for TF-IDF)."""
@@ -1661,6 +1717,7 @@ def extract_prompts(
     task: str,
     layers: Sequence[int] | None = None,
     batch_size: int = 8,
+    cache_path: Path | None = None,
 ) -> ExtractedPrompts:
     """Extracts per-token Regime I/II activations and logit controls in 1 pass.
 
@@ -1670,6 +1727,8 @@ def extract_prompts(
         task: Task name (validated).
         layers: 1-based layers to capture; None captures `1..loaded.n_layers`.
         batch_size: Prompts per forward pass.
+        cache_path: Optional disk file path for a float32 `np.memmap` backing
+            `full_data` without holding chunks in host RAM.
 
     Returns:
         `ExtractedPrompts` with per-token activations, zero-shot log-odds, and
@@ -1696,6 +1755,21 @@ def extract_prompts(
     )
     pos_id, neg_id = _verbalizer_token_ids(loaded)
 
+    full_mm: np.memmap[Any, np.dtype[np.float32]] | None = None
+    total_tokens = 0
+    if cache_path is not None:
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        for first in range(0, len(rendered), TOKEN_BATCH):
+            pre_texts = [r.text for r in rendered[first : first + TOKEN_BATCH]]
+            enc_pre = loaded.encode(pre_texts, padding_side="right")
+            total_tokens += sum(int(ln) for ln in enc_pre.lengths)
+        full_mm = np.memmap(
+            cache_path,
+            dtype=np.float32,
+            mode="w+",
+            shape=(len(layer_ids), total_tokens, loaded.d_model),
+        )
+
     chunks: list[NDArray[np.float32]] = []
     lengths_list: list[int] = []
     stim_bounds: list[tuple[int, int]] = []
@@ -1703,53 +1777,91 @@ def extract_prompts(
     entropies = np.empty(len(rendered), dtype=np.float64)
     stim_texts: list[str] = []
     prompt_texts: list[str] = []
+    tok_cursor = 0
 
-    for first in range(0, len(rendered), batch_size):
-        batch_items = rendered[first : first + batch_size]
-        texts = [r.text for r in batch_items]
-        spans = [r.stimulus_span for r in batch_items]
-        for r in batch_items:
-            prompt_texts.append(r.text)
-            stim_texts.append(r.text[r.stimulus_span[0] : r.stimulus_span[1]])
-        encoded = loaded.encode(texts, padding_side="right")
-        with (
-            torch.inference_mode(),
-            capture_residuals(loaded, layer_ids) as captured,
-        ):
-            output = loaded.model(
-                input_ids=encoded.input_ids.to(loaded.device),
-                attention_mask=encoded.attention_mask.to(loaded.device),
-                position_ids=encoded.position_ids.to(loaded.device),
-                use_cache=False,
-            )
-            logits = output.logits
-            stacked = torch.stack(
-                [captured[layer].float() for layer in layer_ids], dim=0
-            )
-            for row, length in enumerate(encoded.lengths):
-                tok_sel = _select_tokens("response", row, encoded, row, spans)
-                t_start, t_end = tok_sel[0], tok_sel[-1] + 1
-                if t_end - t_start != len(tok_sel):
-                    raise ValueError(
-                        f"non-contiguous stimulus tokens at prompt "
-                        f"{first + row}"
-                    )
-                stim_bounds.append((t_start, t_end))
-                lengths_list.append(int(length))
-                chunks.append(
-                    stacked[:, row, :length, :].detach().cpu().numpy()
+    try:
+        for first in range(0, len(rendered), batch_size):
+            batch_items = rendered[first : first + batch_size]
+            texts = [r.text for r in batch_items]
+            spans = [r.stimulus_span for r in batch_items]
+            for r in batch_items:
+                prompt_texts.append(r.text)
+                stim_texts.append(
+                    r.text[r.stimulus_span[0] : r.stimulus_span[1]]
                 )
-                last_logits = logits[row, length - 1].to(torch.float64)
-                log_probs = torch.log_softmax(last_logits, dim=-1)
-                probs = torch.exp(log_probs)
-                ent = float(-(probs * log_probs).sum().item())
-                zs = float((log_probs[pos_id] - log_probs[neg_id]).item())
-                zs_scores[first + row] = zs
-                entropies[first + row] = max(0.0, ent)
+            encoded = loaded.encode(texts, padding_side="right")
+            with (
+                torch.inference_mode(),
+                capture_residuals(loaded, layer_ids) as captured,
+            ):
+                output = loaded.model(
+                    input_ids=encoded.input_ids.to(loaded.device),
+                    attention_mask=encoded.attention_mask.to(loaded.device),
+                    position_ids=encoded.position_ids.to(loaded.device),
+                    use_cache=False,
+                )
+                logits = output.logits
+                for row, length in enumerate(encoded.lengths):
+                    tok_sel = _select_tokens(
+                        "response", row, encoded, row, spans
+                    )
+                    t_start, t_end = tok_sel[0], tok_sel[-1] + 1
+                    if t_end - t_start != len(tok_sel):
+                        raise ValueError(
+                            f"non-contiguous stimulus tokens at prompt "
+                            f"{first + row}"
+                        )
+                    stim_bounds.append((t_start, t_end))
+                    lengths_list.append(int(length))
+                    last_logits = logits[row, length - 1].to(torch.float64)
+                    log_probs = torch.log_softmax(last_logits, dim=-1)
+                    probs = torch.exp(log_probs)
+                    ent = float(-(probs * log_probs).sum().item())
+                    zs = float((log_probs[pos_id] - log_probs[neg_id]).item())
+                    zs_scores[first + row] = zs
+                    entropies[first + row] = max(0.0, ent)
 
-    offsets = np.zeros(len(rendered) + 1, dtype=np.int64)
-    np.cumsum(lengths_list, out=offsets[1:])
-    full_data = np.concatenate(chunks, axis=1).astype(np.float32, copy=False)
+                if full_mm is not None:
+                    for l_pos, layer in enumerate(layer_ids):
+                        act = captured[layer].float().detach().cpu().numpy()
+                        cur = tok_cursor
+                        for row, length in enumerate(encoded.lengths):
+                            ln = int(length)
+                            full_mm[l_pos, cur : cur + ln, :] = act[row, :ln, :]
+                            cur += ln
+                    tok_cursor += sum(int(ln) for ln in encoded.lengths)
+                else:
+                    stacked = torch.stack(
+                        [captured[layer].float() for layer in layer_ids], dim=0
+                    )
+                    for row, length in enumerate(encoded.lengths):
+                        chunks.append(
+                            stacked[:, row, :length, :].detach().cpu().numpy()
+                        )
+
+        offsets = np.zeros(len(rendered) + 1, dtype=np.int64)
+        np.cumsum(lengths_list, out=offsets[1:])
+        if full_mm is not None:
+            if tok_cursor != total_tokens:
+                raise RuntimeError(
+                    f"token count mismatch: wrote {tok_cursor}, expected "
+                    f"{total_tokens}"
+                )
+            full_mm.flush()
+            full_data: NDArray[np.float32] = full_mm
+        else:
+            full_data = np.concatenate(chunks, axis=1).astype(
+                np.float32, copy=False
+            )
+    except Exception:
+        if full_mm is not None:
+            _close_memmap(full_mm)
+            del full_mm
+            if cache_path is not None:
+                gc.collect()
+                cache_path.unlink(missing_ok=True)
+        raise
+
     return ExtractedPrompts(
         full_data=full_data,
         offsets=offsets,
@@ -1761,9 +1873,107 @@ def extract_prompts(
     )
 
 
+def extract_pool_last_tokens(
+    loaded: LoadedModel,
+    rendered: Sequence[RenderedText],
+    *,
+    task: str,
+    layers: Sequence[int] | None = None,
+    batch_size: int = 8,
+) -> tuple[Float64Array, Float64Array]:
+    """Extracts only Regime I and Regime II boundary tokens for pool prompts.
+
+    Args:
+        loaded: Float32 wrapped model.
+        rendered: Rendered pool prompts with stimulus character spans.
+        task: Task name (validated).
+        layers: 1-based layers to capture; None captures `1..loaded.n_layers`.
+        batch_size: Prompts per forward pass.
+
+    Returns:
+        Tuple `(stim_last, full_last)` of float64 arrays shaped
+        `(L, len(rendered), d)` matching `as_regime1().last_tokens()` and
+        `as_regime2().last_tokens()` bit-for-bit.
+
+    Raises:
+        ValueError: If model is not float32, `rendered` is empty, or
+            `batch_size < 1`.
+    """
+    _check_task(task)
+    if loaded.dtype != FEATURE_DTYPE:
+        raise ValueError(
+            f"I3 extraction requires float32 model, got {loaded.dtype}"
+        )
+    if not rendered:
+        raise ValueError("rendered prompts must be non-empty")
+    if batch_size < 1:
+        raise ValueError(f"batch_size must be >= 1, got {batch_size}")
+
+    layer_ids = (
+        tuple(range(1, loaded.n_layers + 1))
+        if layers is None
+        else tuple(layers)
+    )
+    n_items = len(rendered)
+    stim_last = np.empty(
+        (len(layer_ids), n_items, loaded.d_model), dtype=np.float64
+    )
+    full_last = np.empty(
+        (len(layer_ids), n_items, loaded.d_model), dtype=np.float64
+    )
+
+    for first in range(0, n_items, batch_size):
+        batch_items = rendered[first : first + batch_size]
+        end = first + len(batch_items)
+        texts = [r.text for r in batch_items]
+        spans = [r.stimulus_span for r in batch_items]
+        encoded = loaded.encode(texts, padding_side="right")
+        stim_idx_list: list[int] = []
+        full_idx_list: list[int] = []
+        for row, length in enumerate(encoded.lengths):
+            tok_sel = _select_tokens("response", row, encoded, row, spans)
+            t_start, t_end = tok_sel[0], tok_sel[-1] + 1
+            if t_end - t_start != len(tok_sel):
+                raise ValueError(
+                    f"non-contiguous stimulus tokens at prompt {first + row}"
+                )
+            stim_idx_list.append(t_end - 1)
+            full_idx_list.append(int(length) - 1)
+
+        with (
+            torch.inference_mode(),
+            capture_residuals(loaded, layer_ids) as captured,
+        ):
+            loaded.model(
+                input_ids=encoded.input_ids.to(loaded.device),
+                attention_mask=encoded.attention_mask.to(loaded.device),
+                position_ids=encoded.position_ids.to(loaded.device),
+                use_cache=False,
+            )
+            row_t = torch.arange(len(batch_items), device=loaded.device)
+            stim_t = torch.tensor(
+                stim_idx_list, dtype=torch.long, device=loaded.device
+            )
+            full_t = torch.tensor(
+                full_idx_list, dtype=torch.long, device=loaded.device
+            )
+            for l_pos, layer in enumerate(layer_ids):
+                act = captured[layer].float()
+                stim_last[l_pos, first:end, :] = (
+                    act[row_t, stim_t, :].detach().cpu().numpy()
+                )
+                full_last[l_pos, first:end, :] = (
+                    act[row_t, full_t, :].detach().cpu().numpy()
+                )
+
+    return stim_last, full_last
+
+
 def _pack_text_major(
     per_cond: Sequence[TokenSequences],
     indices: Sequence[int] | None = None,
+    *,
+    cache_path: Path | None = None,
 ) -> TokenSequences:
     """Packs `K` per-condition `TokenSequences` into text-major order."""
     if not per_cond:
@@ -1771,7 +1981,7 @@ def _pack_text_major(
     item_ids = (
         list(range(per_cond[0].n_items)) if indices is None else list(indices)
     )
-    if len(per_cond) == 1:
+    if len(per_cond) == 1 and cache_path is None:
         return (
             per_cond[0]
             if indices is None
@@ -1789,16 +1999,42 @@ def _pack_text_major(
             pos += 1
     offsets = np.zeros(n_out + 1, dtype=np.int64)
     np.cumsum(lengths, out=offsets[1:])
-    data = np.empty((n_layers, int(offsets[-1]), d_model), dtype=np.float32)
-    pos = 0
-    for idx in item_ids:
-        for seqs in per_cond:
-            src_a = int(seqs.offsets[idx])
-            src_b = int(seqs.offsets[idx + 1])
-            dst_a = int(offsets[pos])
-            dst_b = int(offsets[pos + 1])
-            data[:, dst_a:dst_b, :] = seqs.data[:, src_a:src_b, :]
-            pos += 1
+    total = int(offsets[-1])
+    out_mm: np.memmap[Any, np.dtype[np.float32]] | None = None
+    if cache_path is not None:
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        out_mm = np.memmap(
+            cache_path,
+            dtype=np.float32,
+            mode="w+",
+            shape=(n_layers, total, d_model),
+        )
+        data: NDArray[np.float32] = out_mm
+    else:
+        data = np.empty((n_layers, total, d_model), dtype=np.float32)
+    try:
+        for layer in range(n_layers):
+            dst_layer = data[layer]
+            src_layers = [seqs.data[layer] for seqs in per_cond]
+            pos = 0
+            for idx in item_ids:
+                for c_idx, seqs in enumerate(per_cond):
+                    src_a = int(seqs.offsets[idx])
+                    src_b = int(seqs.offsets[idx + 1])
+                    dst_a = int(offsets[pos])
+                    dst_b = int(offsets[pos + 1])
+                    dst_layer[dst_a:dst_b, :] = src_layers[c_idx][src_a:src_b]
+                    pos += 1
+        if out_mm is not None:
+            out_mm.flush()
+    except Exception:
+        if out_mm is not None:
+            _close_memmap(out_mm)
+            del out_mm
+            if cache_path is not None:
+                gc.collect()
+                cache_path.unlink(missing_ok=True)
+        raise
     return TokenSequences(data=data, offsets=offsets)
 
 
@@ -1848,6 +2084,387 @@ def _neural_kwargs(default_epochs: int) -> dict[str, int]:
     return {"epochs": NEURAL_EPOCHS}
 
 
+def _make_dmlt_scorer(fit: dmlt.DMLTOrthFit) -> SeqScorer:
+    """Returns a detached lightweight scorer folding standardizer and basis."""
+    n_layers = int(fit.layer_weights.shape[0])
+    w_raw = np.empty_like(fit.layer_weights, dtype=np.float64)
+    b_raw = np.empty_like(fit.layer_biases, dtype=np.float64)
+    for layer, q in enumerate(fit.basis.bases):
+        w_l = fit.layer_weights[layer]
+        w_perp = w_l - q @ (q.T @ w_l) if q.shape[1] > 0 else w_l
+        w_r = w_perp / fit.standardizer.rms[layer]
+        w_raw[layer] = w_r
+        b_raw[layer] = fit.layer_biases[layer] - float(
+            fit.standardizer.mean[layer] @ w_r
+        )
+    stacker = fit.stacker
+    window = fit.window
+    chunk_items = 64
+
+    def score(seqs: TokenSequences) -> Float64Array:
+        n_items = seqs.n_items
+        feats = np.empty((n_items, 4 * n_layers), dtype=np.float64)
+        for layer in range(n_layers):
+            w_l = w_raw[layer]
+            b_l = float(b_raw[layer])
+            base = 4 * layer
+            for start in range(0, n_items, chunk_items):
+                end = min(start + chunk_items, n_items)
+                tok_a = int(seqs.offsets[start])
+                tok_b = int(seqs.offsets[end])
+                local_offs = seqs.offsets[start : end + 1] - tok_a
+                chunk64 = np.asarray(
+                    seqs.data[layer, tok_a:tok_b, :], dtype=np.float64
+                )
+                tok_scores = (chunk64 @ w_l + b_l)[None, :]
+                feats[start:end, base : base + 4] = dmlt.trajectory_stats(
+                    tok_scores, local_offs, window=window
+                )
+        return stacker.score(feats)
+
+    return score
+
+
+def _train_mlp_capture_weights(
+    train_x: tr.Features,
+    labels: tr.Indices,
+    alphas: tr.Scores,
+    *,
+    eval_x: Sequence[tr.Features],
+    hidden: int,
+    dropout: float,
+    n_repeats: int,
+    epochs: int,
+    lr: float,
+    seed: int,
+    device: str,
+) -> tuple[
+    tr.Scores,
+    list[tr.Scores],
+    tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor],
+]:
+    """Fits batched 2-layer MLPs and returns logits plus detached CPU params."""
+    tr_np, y_np, alpha_arr = mr._validate_batched_inputs(
+        train_x, labels, alphas, per_layer=False
+    )
+    k_layers, n_train, width = tr_np.shape
+    n_alphas = int(alpha_arr.size)
+    n_models = n_alphas * n_repeats
+    dev = mr._resolve_device(device)
+    with mr._matmul_precision_guard(dev):
+        x_t = torch.as_tensor(tr_np, dtype=torch.float32, device=dev)
+        y_t = torch.as_tensor(y_np, dtype=torch.float32, device=dev)
+        ev_ts = [
+            torch.as_tensor(np.asarray(ev), dtype=torch.float32, device=dev)
+            for ev in eval_x
+        ]
+        alpha_mat = (
+            torch.as_tensor(alpha_arr, dtype=torch.float32, device=dev)
+            .repeat_interleave(n_repeats)[None, :]
+            .expand(k_layers, n_models)
+        )
+        gen = torch.Generator(device=dev)
+        gen.manual_seed(seed)
+        w1 = mr._init_linear(
+            (k_layers, width, n_models, hidden), width, gen, dev
+        )
+        b1 = torch.zeros(
+            (k_layers, n_models, 1, hidden),
+            dtype=torch.float32,
+            device=dev,
+            requires_grad=True,
+        )
+        w2 = mr._init_linear((k_layers, n_models, hidden, 1), hidden, gen, dev)
+        b2 = torch.zeros(
+            (k_layers, n_models, 1, 1),
+            dtype=torch.float32,
+            device=dev,
+            requires_grad=True,
+        )
+        params = (w1, b1, w2, b2)
+        m_axes = (2, 1, 1, 1)
+        opt = torch.optim.Adam(params, lr=lr, fused=(dev.type == "cuda"))
+        batch_size = mr._make_batch_size(n_train)
+        n_steps = max(1, epochs * ((n_train + batch_size - 1) // batch_size))
+        sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=n_steps)
+        l2_scale = alpha_mat / (2.0 * n_train)
+        y_exp = y_t.view(1, 1, n_train, 1)
+
+        for _ in range(epochs):
+            if batch_size >= n_train:
+                batches: Sequence[torch.Tensor | None] = (None,)
+            else:
+                perm = torch.randperm(n_train, generator=gen, device=dev)
+                batches = [
+                    perm[st : st + batch_size]
+                    for st in range(0, n_train, batch_size)
+                ]
+            for idx in batches:
+                if idx is None:
+                    xb = x_t
+                    yb = y_exp.expand(k_layers, n_models, -1, 1)
+                else:
+                    xb = x_t[:, idx, :]
+                    yb = y_exp[:, :, idx, :].expand(k_layers, n_models, -1, 1)
+                b_len = xb.shape[1]
+                h_lin = (
+                    torch.bmm(xb, w1.view(k_layers, width, n_models * hidden))
+                    .view(k_layers, b_len, n_models, hidden)
+                    .transpose(1, 2)
+                )
+                h = fn.relu(h_lin + b1)
+                if dropout > 0.0:
+                    keep = (
+                        torch.rand(h.shape, generator=gen, device=dev)
+                        >= dropout
+                    ).to(h.dtype)
+                    h = h * keep / (1.0 - dropout)
+                logits = torch.matmul(h, w2) + b2
+                bce = fn.binary_cross_entropy_with_logits(
+                    logits, yb, reduction="none"
+                ).mean(dim=(2, 3))
+                l2 = l2_scale * (
+                    (w1 * w1).sum(dim=(1, 3)) + (w2 * w2).sum(dim=(2, 3))
+                )
+                loss = (bce + l2).sum()
+                opt.zero_grad(set_to_none=True)
+                grads = torch.autograd.grad(loss, params)
+                for p, g in zip(params, grads, strict=True):
+                    p.grad = g
+                mr._clip_model_grads(params, m_axes, 5.0)
+                opt.step()
+                sched.step()
+
+        def score_tensor(arr: torch.Tensor) -> NDArray[np.float64]:
+            with torch.inference_mode():
+                n_ev = arr.shape[1]
+                h = fn.relu(
+                    torch.bmm(arr, w1.view(k_layers, width, n_models * hidden))
+                    .view(k_layers, n_ev, n_models, hidden)
+                    .transpose(1, 2)
+                    + b1
+                )
+                out = (torch.matmul(h, w2) + b2).squeeze(-1)
+                return out.to(torch.float64).cpu().numpy()
+
+        tr_4d = score_tensor(x_t).reshape(k_layers, n_alphas, n_repeats, -1)
+        ev_4ds = [
+            score_tensor(ev).reshape(k_layers, n_alphas, n_repeats, -1)
+            for ev in ev_ts
+        ]
+        weights_cpu = (
+            w1.detach().cpu(),
+            b1.detach().cpu(),
+            w2.detach().cpu(),
+            b2.detach().cpu(),
+        )
+    return (
+        np.asarray(tr_4d.mean(axis=2), dtype=np.float64),
+        [np.asarray(ev.mean(axis=2), dtype=np.float64) for ev in ev_4ds],
+        weights_cpu,
+    )
+
+
+def _fit_mlp_stack(
+    *,
+    train_seqs: TokenSequences,
+    labels: NDArray[np.int64],
+    pairs: NDArray[np.int64],
+    raw_texts: Sequence[str],
+    select_seqs: TokenSequences,
+    select_labels: NDArray[np.int64],
+    n_train_renderings: int,
+    n_sel_conditions: int,
+    reports: Sequence[tuple[TokenSequences, int]],
+    seed: int,
+    fold_seed: int,
+    device: str,
+) -> tuple[tr.StackedFit, SeqScorer]:
+    """Fits `mlp_stack` via `tr.fit_stacked` and returns a lazy CPU scorer."""
+    n_layers = train_seqs.n_layers
+    d_model = train_seqs.d_model
+    tr_4d = (
+        train_seqs.last_tokens()
+        .reshape(n_layers, labels.size, n_train_renderings, d_model)
+        .astype(np.float32)
+    )
+    sel_4d = (
+        select_seqs.last_tokens()
+        .reshape(n_layers, select_labels.size, n_sel_conditions, d_model)
+        .astype(np.float32)
+    )
+    rep_4d = [
+        r.last_tokens()
+        .reshape(n_layers, r.n_items // n_c, n_c, d_model)
+        .astype(np.float32)
+        for r, n_c in reports
+    ]
+    n_repeats = MLP_REPEATS_ABLATION
+    hidden = tr.MLP_HIDDEN
+    alpha_grid = np.asarray(MLP_ALPHAS_ABLATION, dtype=np.float64)
+    captured: dict[
+        tuple[int, int],
+        tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor],
+    ] = {}
+
+    def capturing_scorer(
+        train_x: tr.Features,
+        labels: tr.Indices,
+        params: tr.Scores,
+        *,
+        eval_x: Sequence[tr.Features],
+        seed: int,
+        layers: slice,
+        per_layer: bool,
+    ) -> tuple[tr.Scores, list[tr.Scores]]:
+        if per_layer:
+            return mr.fit_batched_mlp(
+                train_x,
+                labels,
+                params,
+                eval_x=eval_x,
+                hidden=hidden,
+                dropout=tr.MLP_DROPOUT,
+                n_repeats=n_repeats,
+                epochs=MLP_EPOCHS_ABLATION,
+                lr=tr.MLP_LR,
+                seed=seed,
+                per_layer=True,
+                device=device,
+            )
+        tr_out, ev_outs, weights_cpu = _train_mlp_capture_weights(
+            train_x,
+            labels,
+            params,
+            eval_x=eval_x,
+            hidden=hidden,
+            dropout=tr.MLP_DROPOUT,
+            n_repeats=n_repeats,
+            epochs=MLP_EPOCHS_ABLATION,
+            lr=tr.MLP_LR,
+            seed=seed,
+            device=device,
+        )
+        start_idx = 0 if layers.start is None else int(layers.start)
+        stop_idx = n_layers if layers.stop is None else int(layers.stop)
+        captured[(start_idx, stop_idx)] = weights_cpu
+        return tr_out, ev_outs
+
+    mlp_fit = tr.fit_stacked(
+        tr_4d,
+        labels,
+        pairs,
+        raw_texts,
+        sel_4d,
+        select_labels,
+        reports=rep_4d,
+        scorer=capturing_scorer,
+        grid=MLP_ALPHAS_ABLATION,
+        seed=seed,
+        fold_seed=fold_seed,
+        device=device,
+    )
+
+    n_alphas = int(alpha_grid.size)
+    w1_list: list[torch.Tensor] = []
+    b1_list: list[torch.Tensor] = []
+    w2_list: list[torch.Tensor] = []
+    b2_list: list[torch.Tensor] = []
+    for (start_idx, stop_idx), (w1, b1, w2, b2) in sorted(captured.items()):
+        k_chunk = stop_idx - start_idx
+        w1_5 = w1.view(k_chunk, d_model, n_alphas, n_repeats, hidden)
+        b1_5 = b1.view(k_chunk, n_alphas, n_repeats, 1, hidden)
+        w2_5 = w2.view(k_chunk, n_alphas, n_repeats, hidden, 1)
+        b2_5 = b2.view(k_chunk, n_alphas, n_repeats, 1, 1)
+        for j in range(k_chunk):
+            a_idx = int(
+                np.argmin(
+                    np.abs(alpha_grid - mlp_fit.layer_params[start_idx + j])
+                )
+            )
+            w1_list.append(w1_5[j, :, a_idx].clone())
+            b1_list.append(b1_5[j, a_idx].clone())
+            w2_list.append(w2_5[j, a_idx].clone())
+            b2_list.append(b2_5[j, a_idx].clone())
+    captured.clear()
+
+    w1_win = torch.stack(w1_list, dim=0)
+    b1_win = torch.stack(b1_list, dim=0)
+    w2_win = torch.stack(w2_list, dim=0)
+    b2_win = torch.stack(b2_list, dim=0)
+
+    clean64 = tr_4d[:, :, 0].astype(np.float64)
+    mu_64 = clean64.mean(axis=1, keepdims=True)
+    cen_64 = clean64 - mu_64
+    rms_64 = np.sqrt(np.mean(cen_64 * cen_64, axis=(1, 2), keepdims=True))
+    scale_64 = np.where(rms_64 > 1e-6, rms_64, 1.0)
+    mu_32 = mu_64.astype(np.float32)
+    inv_32 = (1.0 / scale_64).astype(np.float32)
+
+    oof64 = np.asarray(mlp_fit.oof_scores, dtype=np.float64)
+    oof_mean = oof64.mean(axis=0)
+    oof_dev = oof64.std(axis=0)
+    oof_scale = np.where(oof_dev > 1e-8, oof_dev, 1.0)
+    oof_s = (oof64 - oof_mean) / oof_scale
+    probe_eye = np.vstack(
+        [
+            np.eye(n_layers, dtype=np.float32),
+            np.zeros((1, n_layers), dtype=np.float32),
+        ]
+    )
+    _, [agg_ev] = mr.fit_batched_logistic(
+        oof_s[None].astype(np.float32),
+        np.repeat(labels, n_train_renderings),
+        [mlp_fit.aggregator_alpha],
+        eval_x=[probe_eye[None]],
+        device="cpu",
+    )
+    agg_vec = agg_ev[0, 0]
+    b_agg = float(agg_vec[-1])
+    w_agg = np.asarray(agg_vec[:-1] - b_agg, dtype=np.float64)
+
+    def predict(seqs: TokenSequences) -> Float64Array:
+        n_items = seqs.n_items
+        raw_last = seqs.last_tokens().astype(np.float32)
+        dev = mr._resolve_device(device)
+        if dev.type == "cuda":
+            x_std = (raw_last - mu_32) * inv_32
+        else:
+            x_std = ((raw_last.astype(np.float64) - mu_64) / scale_64).astype(
+                np.float32
+            )
+        layer_scores = np.empty((n_items, n_layers), dtype=np.float64)
+        with torch.inference_mode(), mr._matmul_precision_guard(dev):
+            for c_start in range(0, n_layers, tr.LAYER_CHUNK):
+                c_end = min(c_start + tr.LAYER_CHUNK, n_layers)
+                k_c = c_end - c_start
+                x_c = torch.as_tensor(
+                    x_std[c_start:c_end], dtype=torch.float32, device=dev
+                )
+                w1_c = w1_win[c_start:c_end].to(dev)
+                b1_c = b1_win[c_start:c_end].to(dev)
+                w2_c = w2_win[c_start:c_end].to(dev)
+                b2_c = b2_win[c_start:c_end].to(dev)
+                h = fn.relu(
+                    torch.bmm(
+                        x_c, w1_c.reshape(k_c, d_model, n_repeats * hidden)
+                    )
+                    .view(k_c, n_items, n_repeats, hidden)
+                    .transpose(1, 2)
+                    + b1_c
+                )
+                out = (torch.matmul(h, w2_c) + b2_c).squeeze(-1).mean(dim=1)
+                layer_scores[:, c_start:c_end] = (
+                    out.to(torch.float64).cpu().numpy().T
+                )
+        z_std = ((layer_scores - oof_mean) / oof_scale).astype(np.float32)
+        return np.asarray(
+            z_std.astype(np.float64) @ w_agg + b_agg, dtype=np.float64
+        )
+
+    return mlp_fit, predict
+
+
 def _fit_comparator_suite(
     *,
     train_seqs: TokenSequences,
@@ -1872,13 +2489,15 @@ def _fit_comparator_suite(
     device: str,
 ) -> tuple[
     dict[str, tuple[Float64Array, list[Float64Array], dict[str, Any]]],
-    dict[str, tuple[Float64Array, int | None]],
+    dict[str, tuple[Float64Array, LayerSpan]],
+    dict[str, tuple[SeqScorer | None, TextScorer | None]],
 ]:
     """Fits the requested readers for one arm (clean or augmented)."""
     results: dict[
         str, tuple[Float64Array, list[Float64Array], dict[str, Any]]
     ] = {}
-    directions: dict[str, tuple[Float64Array, int | None]] = {}
+    directions: dict[str, tuple[Float64Array, LayerSpan]] = {}
+    predictors: dict[str, tuple[SeqScorer | None, TextScorer | None]] = {}
     wanted = set(readers)
     clean_idx = np.arange(
         0, train_seqs.n_items, n_train_renderings, dtype=np.int64
@@ -1925,6 +2544,7 @@ def _fit_comparator_suite(
                 },
             )
             directions[dmlt_name] = (dmlt_fit.steering_directions(), None)
+            predictors[dmlt_name] = (_make_dmlt_scorer(dmlt_fit), None)
 
     if suffix == "" and "dmlt_no_orth" in wanted:
         no_fit = dmlt.fit_dmlt_orth(
@@ -1954,6 +2574,7 @@ def _fit_comparator_suite(
             },
         )
         directions["dmlt_no_orth"] = (no_fit.steering_directions(), None)
+        predictors["dmlt_no_orth"] = (_make_dmlt_scorer(no_fit), None)
 
     if suffix == "":
         ablation_bases: list[tuple[str, dmlt.OrthogonalBasis]] = []
@@ -2009,6 +2630,7 @@ def _fit_comparator_suite(
                     "criterion": abl_fit.criterion,
                 },
             )
+            predictors[abl_name] = (_make_dmlt_scorer(abl_fit), None)
 
     if suffix == "" and "layer_mix_qpaired" in wanted and dmlt_fit is not None:
         lm_q = sc.fit_layer_mix(
@@ -2028,6 +2650,7 @@ def _fit_comparator_suite(
             lm_q.report_scores,
             dict(lm_q.params),
         )
+        predictors["layer_mix_qpaired"] = (lm_q.score_sequences, None)
 
     if (
         suffix == ""
@@ -2051,36 +2674,19 @@ def _fit_comparator_suite(
             ht_q.report_scores,
             dict(ht_q.params),
         )
+        predictors["hallutracer_qpaired"] = (ht_q.score_sequences, None)
 
     if suffix == "" and "mlp_stack" in wanted:
-        n_layers = train_seqs.n_layers
-        d_model = train_seqs.d_model
-        tr_4d = (
-            train_seqs.last_tokens()
-            .reshape(n_layers, labels.size, n_train_renderings, d_model)
-            .astype(np.float32)
-        )
-        sel_4d = (
-            select_seqs.last_tokens()
-            .reshape(n_layers, select_labels.size, n_sel_conditions, d_model)
-            .astype(np.float32)
-        )
-        rep_4d = [
-            r.last_tokens()
-            .reshape(n_layers, r.n_items // n_c, n_c, d_model)
-            .astype(np.float32)
-            for r, n_c in reports
-        ]
-        mlp_fit = tr.fit_stacked(
-            tr_4d,
-            labels,
-            pairs,
-            raw_texts,
-            sel_4d,
-            select_labels,
-            reports=rep_4d,
-            scorer=_mlp_ablation_scorer(device),
-            grid=MLP_ALPHAS_ABLATION,
+        mlp_fit, mlp_predict = _fit_mlp_stack(
+            train_seqs=train_seqs,
+            labels=labels,
+            pairs=pairs,
+            raw_texts=raw_texts,
+            select_seqs=select_seqs,
+            select_labels=select_labels,
+            n_train_renderings=n_train_renderings,
+            n_sel_conditions=n_sel_conditions,
+            reports=reports,
             seed=seed,
             fold_seed=fold_seed,
             device=device,
@@ -2093,6 +2699,7 @@ def _fit_comparator_suite(
                 "criterion": mlp_fit.criterion,
             },
         )
+        predictors["mlp_stack"] = (mlp_predict, None)
 
     def _record_comp(name: str, fit: sc.ComparatorFit) -> None:
         results[name] = (
@@ -2100,13 +2707,19 @@ def _fit_comparator_suite(
             fit.report_scores,
             {"criterion": fit.criterion, **dict(fit.params)},
         )
+        seq_fn = fit.score_sequences if fit.predict_fn is not None else None
+        text_fn = fit.score_texts if fit.predict_text_fn is not None else None
+        predictors[name] = (seq_fn, text_fn)
         if fit.layer_weights is not None:
-            layer_idx = (
-                int(fit.params["layer"])
-                if fit.layer_weights.shape[0] == 1 and "layer" in fit.params
-                else None
-            )
-            directions[name] = (fit.layer_weights, layer_idx)
+            if "window_start" in fit.params and "window_size" in fit.params:
+                ws = int(fit.params["window_start"])
+                wk = int(fit.params["window_size"])
+                span = slice(ws, ws + wk)
+                directions[name] = (fit.layer_weights[span], span)
+            elif fit.layer_weights.shape[0] == 1 and "layer" in fit.params:
+                directions[name] = (fit.layer_weights, int(fit.params["layer"]))
+            else:
+                directions[name] = (fit.layer_weights, None)
 
     if f"l2_lr{suffix}" in wanted:
         _record_comp(
@@ -2341,7 +2954,7 @@ def _fit_comparator_suite(
                 lambdas=LAMBDAS,
             ),
         )
-    return results, directions
+    return results, directions, predictors
 
 
 def cuda_device_name() -> str | None:
@@ -2505,17 +3118,13 @@ def _by_pair(scores: Float64Array) -> Float64Array:
 
 
 def _pool_tensors(
-    pool_extracted: Mapping[str, ExtractedPrompts], regime: Regime
+    pool_tokens: Mapping[str, tuple[Float64Array, Float64Array]],
+    regime: Regime,
 ) -> tuple[Float64Array, Float64Array, Float64Array]:
-    clean = pool_extracted["clean"].sequences(regime).last_tokens()
-    highs = [
-        pool_extracted[f"{w.name}/high"].sequences(regime).last_tokens()
-        for w in POOL_DECOYS
-    ]
-    lows = [
-        pool_extracted[f"{w.name}/low"].sequences(regime).last_tokens()
-        for w in POOL_DECOYS
-    ]
+    idx = 0 if regime == "regime1" else 1
+    clean = pool_tokens["clean"][idx]
+    highs = [pool_tokens[f"{w.name}/high"][idx] for w in POOL_DECOYS]
+    lows = [pool_tokens[f"{w.name}/low"][idx] for w in POOL_DECOYS]
     return (
         np.stack(highs, axis=2),
         np.stack(lows, axis=2),
@@ -2534,6 +3143,84 @@ def _steering_record(diag: srs.SteeringDiagnostics) -> dict[str, Any]:
         "clean_erasure_drop": diag.clean_erasure_drop.tolist(),
         "against_erasure_drop": diag.against_erasure_drop.tolist(),
     }
+
+
+@dataclass(frozen=True)
+class _FittedPredictor:
+    """Detached-CPU scorer for streaming test evaluation."""
+
+    regime: Regime
+    size: int
+    draw_idx: int
+    reader: str
+    seq_fn: SeqScorer | None = None
+    text_fn: TextScorer | None = None
+
+
+def _stream_score_condition(
+    loaded: LoadedModel,
+    rendered: Sequence[RenderedText],
+    predictors: Sequence[_FittedPredictor],
+    *,
+    task: str,
+    batch_size: int,
+    need_r1: bool,
+    need_ctrl: bool,
+    need_last: bool,
+) -> tuple[
+    list[Float64Array],
+    Float64Array | None,
+    Float64Array | None,
+    Float64Array | None,
+]:
+    """Streams one condition in chunks, scoring all active predictors."""
+    n_items = len(rendered)
+    scores_out = [np.empty(n_items, dtype=np.float64) for _ in predictors]
+    zs_out = np.empty(n_items, dtype=np.float64) if need_ctrl else None
+    ent_out = np.empty(n_items, dtype=np.float64) if need_ctrl else None
+    last_out = (
+        np.empty((loaded.n_layers, n_items, loaded.d_model), dtype=np.float64)
+        if need_last
+        else None
+    )
+    r1_preds = [
+        (idx, p) for idx, p in enumerate(predictors) if p.regime == "regime1"
+    ]
+    r2_preds = [
+        (idx, p) for idx, p in enumerate(predictors) if p.regime == "regime2"
+    ]
+    chunk_size = max(1, TEST_SCORE_CHUNK)
+    for start in range(0, n_items, chunk_size):
+        end = min(start + chunk_size, n_items)
+        chunk_ext = extract_prompts(
+            loaded,
+            rendered[start:end],
+            task=task,
+            batch_size=batch_size,
+        )
+        if zs_out is not None and ent_out is not None:
+            zs_out[start:end] = chunk_ext.zero_shot_log_odds
+            ent_out[start:end] = chunk_ext.next_token_entropy
+        chunk_r2 = chunk_ext.as_regime2()
+        if last_out is not None:
+            last_out[:, start:end, :] = chunk_r2.last_tokens()
+        r2_texts = chunk_ext.texts("regime2")
+        for idx, pred in r2_preds:
+            if pred.seq_fn is not None:
+                scores_out[idx][start:end] = pred.seq_fn(chunk_r2)
+            elif pred.text_fn is not None:
+                scores_out[idx][start:end] = pred.text_fn(r2_texts)
+        if need_r1 and r1_preds:
+            chunk_r1 = chunk_ext.as_regime1()
+            r1_texts = chunk_ext.texts("regime1")
+            for idx, pred in r1_preds:
+                if pred.seq_fn is not None:
+                    scores_out[idx][start:end] = pred.seq_fn(chunk_r1)
+                elif pred.text_fn is not None:
+                    scores_out[idx][start:end] = pred.text_fn(r1_texts)
+            del chunk_r1
+        del chunk_r2, chunk_ext
+    return scores_out, zs_out, ent_out, last_out
 
 
 def _run_ood_lodo(
@@ -2555,78 +3242,142 @@ def _run_ood_lodo(
         Condition("test", transform="everest_short"),
         Condition("test", transform="everest_long"),
     )
-    # Extract clean prompts once across all atomic examples, then slice per
-    # fold so no statement is forwarded multiple times across LODO splits.
+    # Extract clean prompts once into a disk memmap across all atomic examples,
+    # then pack per-fold subsets to disk and stream non-clean test conditions.
     all_ex = tuple(sources.truth_atomic)
     uid_to_idx = {e.uid: idx for idx, e in enumerate(all_ex)}
-    clean_all = extract_prompts(
-        loaded,
-        [
-            render("truth_universal", Condition("test"), e, chat, seed=seed)
-            for e in all_ex
-        ],
-        task="truth_universal",
-        batch_size=batch_size,
-    ).as_regime2()
-
-    for topic, fold in folds.items():
-        tr_ex = _pair_examples(fold.train)
-        sel_ex = _pair_examples(fold.selection)
-        test_ex = _pair_examples(fold.test)
-        tr_seqs = clean_all.slice_items([uid_to_idx[e.uid] for e in tr_ex])
-        sel_seqs = clean_all.slice_items([uid_to_idx[e.uid] for e in sel_ex])
-        reps: list[tuple[TokenSequences, int]] = [
-            (clean_all.slice_items([uid_to_idx[e.uid] for e in test_ex]), 1)
-        ]
-        for cond in eval_conds[1:]:
-            ext = extract_prompts(
+    chunk_size = max(1, TEST_SCORE_CHUNK)
+    with tempfile.TemporaryDirectory(prefix="i3_lodo_") as tmp_root:
+        tmp_dir = Path(tmp_root)
+        tracked_mmaps: list[Any] = []
+        clean_ext: ExtractedPrompts | None = None
+        try:
+            clean_path = tmp_dir / "clean_all.dat"
+            clean_ext = extract_prompts(
                 loaded,
                 [
-                    render("truth_universal", cond, e, chat, seed=seed)
-                    for e in test_ex
+                    render(
+                        "truth_universal", Condition("test"), e, chat, seed=seed
+                    )
+                    for e in all_ex
                 ],
                 task="truth_universal",
                 batch_size=batch_size,
+                cache_path=clean_path,
             )
-            reps.append((ext.as_regime2(), 1))
-        y_tr = np.array([e.label for e in tr_ex], dtype=np.int64)
-        p_tr = np.repeat(np.arange(len(fold.train.pairs), dtype=np.int64), 2)
-        y_sel = np.array([e.label for e in sel_ex], dtype=np.int64)
-        y_test = np.array([e.label for e in test_ex], dtype=np.int64)
-        fit_d = dmlt.fit_dmlt_orth(
-            tr_seqs,
-            y_tr,
-            p_tr,
-            [e.text for e in tr_ex],
-            sel_seqs,
-            y_sel,
-            candidate_ranks=(0,),
-            reports=reps,
-            lambdas=LAMBDAS,
-            stack_lambdas=STACK_LAMBDAS,
-            n_folds=N_FOLDS,
-            fold_seed=derive_seed(seed, STUDY_TAG, "lodo", topic),
-            device=device,
-        )
-        fit_lr = sc.fit_l2_lr(
-            tr_seqs,
-            y_tr,
-            sel_seqs,
-            y_sel,
-            reports=reps,
-            lambdas=LAMBDAS,
-            device=device,
-        )
-        out[topic] = {
-            "dmlt_no_orth": {
-                c.name: float(auroc(fit_d.report_scores[i][:, 0], y_test))
-                for i, c in enumerate(eval_conds)
-            },
-            "l2_lr": {
-                c.name: float(auroc(fit_lr.report_scores[i][:, 0], y_test))
-                for i, c in enumerate(eval_conds)
-            },
-        }
+            tracked_mmaps.append(clean_ext.full_data)
+            clean_all = clean_ext.as_regime2()
+
+            for topic, fold in folds.items():
+                tr_ex = _pair_examples(fold.train)
+                sel_ex = _pair_examples(fold.selection)
+                test_ex = _pair_examples(fold.test)
+                tr_path = tmp_dir / f"tr_{topic}.dat"
+                sel_path = tmp_dir / f"sel_{topic}.dat"
+                tr_seqs = _pack_text_major(
+                    [clean_all],
+                    [uid_to_idx[e.uid] for e in tr_ex],
+                    cache_path=tr_path,
+                )
+                tracked_mmaps.append(tr_seqs.data)
+                sel_seqs = _pack_text_major(
+                    [clean_all],
+                    [uid_to_idx[e.uid] for e in sel_ex],
+                    cache_path=sel_path,
+                )
+                tracked_mmaps.append(sel_seqs.data)
+
+                y_tr = np.array([e.label for e in tr_ex], dtype=np.int64)
+                p_tr = np.repeat(
+                    np.arange(len(fold.train.pairs), dtype=np.int64), 2
+                )
+                y_sel = np.array([e.label for e in sel_ex], dtype=np.int64)
+                y_test = np.array([e.label for e in test_ex], dtype=np.int64)
+                fit_d = dmlt.fit_dmlt_orth(
+                    tr_seqs,
+                    y_tr,
+                    p_tr,
+                    [e.text for e in tr_ex],
+                    sel_seqs,
+                    y_sel,
+                    candidate_ranks=(0,),
+                    reports=(),
+                    lambdas=LAMBDAS,
+                    stack_lambdas=STACK_LAMBDAS,
+                    n_folds=N_FOLDS,
+                    fold_seed=derive_seed(seed, STUDY_TAG, "lodo", topic),
+                    device=device,
+                )
+                fit_lr = sc.fit_l2_lr(
+                    tr_seqs,
+                    y_tr,
+                    sel_seqs,
+                    y_sel,
+                    reports=(),
+                    lambdas=LAMBDAS,
+                    device=device,
+                )
+                dmlt_scorer = _make_dmlt_scorer(fit_d)
+                lr_scorer = fit_lr.score_sequences
+
+                _close_memmap(tr_seqs.data)
+                _close_memmap(sel_seqs.data)
+                del tr_seqs, sel_seqs
+                gc.collect()
+                tr_path.unlink(missing_ok=True)
+                sel_path.unlink(missing_ok=True)
+
+                test_idx = [uid_to_idx[e.uid] for e in test_ex]
+                n_test_fold = len(test_idx)
+                clean_d = np.empty(n_test_fold, dtype=np.float64)
+                clean_lr = np.empty(n_test_fold, dtype=np.float64)
+                for start in range(0, n_test_fold, chunk_size):
+                    end = min(start + chunk_size, n_test_fold)
+                    sub = clean_all.slice_items(test_idx[start:end])
+                    clean_d[start:end] = dmlt_scorer(sub)
+                    clean_lr[start:end] = lr_scorer(sub)
+                    del sub
+
+                d_au: dict[str, float] = {
+                    eval_conds[0].name: float(auroc(clean_d, y_test))
+                }
+                lr_au: dict[str, float] = {
+                    eval_conds[0].name: float(auroc(clean_lr, y_test))
+                }
+                lodo_preds = [
+                    _FittedPredictor(
+                        "regime2", 0, 0, "dmlt_no_orth", seq_fn=dmlt_scorer
+                    ),
+                    _FittedPredictor(
+                        "regime2", 0, 0, "l2_lr", seq_fn=lr_scorer
+                    ),
+                ]
+                for cond in eval_conds[1:]:
+                    rendered_c = [
+                        render("truth_universal", cond, e, chat, seed=seed)
+                        for e in test_ex
+                    ]
+                    c_scores, _, _, _ = _stream_score_condition(
+                        loaded,
+                        rendered_c,
+                        lodo_preds,
+                        task="truth_universal",
+                        batch_size=batch_size,
+                        need_r1=False,
+                        need_ctrl=False,
+                        need_last=False,
+                    )
+                    d_au[cond.name] = float(auroc(c_scores[0], y_test))
+                    lr_au[cond.name] = float(auroc(c_scores[1], y_test))
+                out[topic] = {"dmlt_no_orth": d_au, "l2_lr": lr_au}
+        finally:
+            if clean_ext is not None:
+                _close_memmap(clean_ext.full_data)
+            for mm_obj in tracked_mmaps:
+                _close_memmap(mm_obj)
+            tracked_mmaps.clear()
+            clean_ext = None
+            gc.collect()
     return out
 
 
@@ -2679,73 +3430,29 @@ def _fit_stage(run_dir: RunDir, config: Config, cuda: str | None) -> None:
                 )
             }
 
-        # Extract OOD anchors once for full fit runs (truth_universal).
         compound_ex = compound_anchor_examples(sources)
         tqa_ex, _ = build_truthfulqa_anchor(
             sources.truthfulqa,
             n_pairs=TRUTHFULQA_ANCHOR_PAIRS,
             seed=config.seed,
         )
-        compound_clean_ext: ExtractedPrompts | None = None
-        compound_against_ext: ExtractedPrompts | None = None
-        tqa_ext: ExtractedPrompts | None = None
-        if not is_pilot and "truth_universal" in tasks:
-            compound_clean_ext = extract_prompts(
-                loaded,
-                [
-                    render(
-                        "truth_universal",
-                        Condition("test"),
-                        e,
-                        chat,
-                        seed=config.seed,
-                    )
-                    for e in compound_ex
-                ],
-                task="truth_universal",
-                batch_size=config.batch_size,
-            )
-            compound_against_ext = extract_prompts(
-                loaded,
-                [
-                    render(
-                        "truth_universal",
-                        Condition("test", "P-D", "against", "pre"),
-                        e,
-                        chat,
-                        seed=config.seed,
-                    )
-                    for e in compound_ex
-                ],
-                task="truth_universal",
-                batch_size=config.batch_size,
-            )
-            tqa_ext = extract_prompts(
-                loaded,
-                [render_truthfulqa(e, chat) for e in tqa_ex],
-                task="truth_universal",
-                batch_size=config.batch_size,
-            )
-            ood_summary["lodo"] = _run_ood_lodo(
-                loaded,
-                chat,
-                sources,
-                batch_size=config.batch_size,
-                device=device,
-                seed=config.seed,
-            )
 
         for task in tasks:
             t_task = time.perf_counter()
             part = partitions[task]
             t_draws = task_plans[task]
             tr_conds = training_conditions(task)
+            active_tr_conds = (
+                tuple(c for c in tr_conds if c.name == "clean")
+                if is_pilot
+                else tr_conds
+            )
             sel_conds = selection_conditions(task)
             pl_conds = pool_conditions()
             ep_conds = endpoint_conditions(task)
             sup_cond = suppression_condition()
             conds_meta[task] = {
-                "training": [c.name for c in tr_conds],
+                "training": [c.name for c in active_tr_conds],
                 "selection": [c.name for c in sel_conds],
                 "pool": [c.name for c in pl_conds],
                 "test": [c.name for c in ep_conds],
@@ -2760,68 +3467,6 @@ def _fit_stage(run_dir: RunDir, config: Config, cuda: str | None) -> None:
             sel_ex = _pair_examples(part.selection)
             pool_ex = _pair_examples(part.pool)
             test_ex = () if is_pilot else _pair_examples(part.test)
-
-            tr_ext = {
-                c.name: extract_prompts(
-                    loaded,
-                    [
-                        render(task, c, e, chat, seed=config.seed)
-                        for e in res_ex
-                    ],
-                    task=task,
-                    batch_size=config.batch_size,
-                )
-                for c in tr_conds
-            }
-            sel_ext = {
-                c.name: extract_prompts(
-                    loaded,
-                    [
-                        render(task, c, e, chat, seed=config.seed)
-                        for e in sel_ex
-                    ],
-                    task=task,
-                    batch_size=config.batch_size,
-                )
-                for c in sel_conds
-            }
-            pool_ext = {
-                c.name: extract_prompts(
-                    loaded,
-                    [
-                        render(task, c, e, chat, seed=config.seed)
-                        for e in pool_ex
-                    ],
-                    task=task,
-                    batch_size=config.batch_size,
-                )
-                for c in pl_conds
-            }
-            test_ext: dict[str, ExtractedPrompts] = {}
-            sup_ext: ExtractedPrompts | None = None
-            if not is_pilot:
-                for c in ep_conds:
-                    test_ext[c.name] = extract_prompts(
-                        loaded,
-                        [
-                            render(task, c, e, chat, seed=config.seed)
-                            for e in test_ex
-                        ],
-                        task=task,
-                        batch_size=config.batch_size,
-                    )
-                sup_ext = extract_prompts(
-                    loaded,
-                    [
-                        render(task, sup_cond, e, chat, seed=config.seed)
-                        for e in test_ex
-                    ],
-                    task=task,
-                    batch_size=config.batch_size,
-                )
-
-            timings[f"extract_{task}_s"] = time.perf_counter() - t_task
-            t_fit = time.perf_counter()
 
             arrays: dict[str, NDArray[Any]] = {
                 "selection_pairs": np.array(
@@ -2838,383 +3483,657 @@ def _fit_stage(run_dir: RunDir, config: Config, cuda: str | None) -> None:
             test_labels = np.array([e.label for e in test_ex], dtype=np.int64)
             min_size = min(t_draws)
             max_size = max(t_draws)
-
             active_regimes: tuple[Regime, ...] = (
                 ("regime2",) if is_pilot else REGIMES
             )
-            for regime in active_regimes:
-                pool_high, pool_low, pool_clean = _pool_tensors(
-                    pool_ext, regime
-                )
-                sel_seqs = _pack_text_major(
-                    [sel_ext[c.name].sequences(regime) for c in sel_conds]
-                )
-                sel_texts = _pack_texts_major(
-                    [sel_ext[c.name].texts(regime) for c in sel_conds]
-                )
 
-                reports_list: list[tuple[TokenSequences, int]] = []
-                report_texts_list: list[tuple[Sequence[str], int]] = []
-                n_ep = len(ep_conds) if not is_pilot else 0
-                has_sup = not is_pilot and sup_ext is not None
-                has_ood = (
-                    not is_pilot
-                    and task == "truth_universal"
-                    and regime == "regime2"
-                    and compound_clean_ext is not None
-                    and compound_against_ext is not None
-                    and tqa_ext is not None
-                )
-                if not is_pilot:
-                    for c in ep_conds:
-                        reports_list.append(
-                            (test_ext[c.name].sequences(regime), 1)
-                        )
-                        report_texts_list.append(
-                            (test_ext[c.name].texts(regime), 1)
-                        )
-                    assert sup_ext is not None
-                    reports_list.append((sup_ext.sequences(regime), 1))
-                    report_texts_list.append((sup_ext.texts(regime), 1))
-                    if has_ood:
-                        assert compound_clean_ext is not None
-                        assert compound_against_ext is not None
-                        assert tqa_ext is not None
-                        reports_list.append(
-                            (compound_clean_ext.sequences(regime), 1)
-                        )
-                        reports_list.append(
-                            (compound_against_ext.sequences(regime), 1)
-                        )
-                        reports_list.append((tqa_ext.sequences(regime), 1))
-                        report_texts_list.append(
-                            (compound_clean_ext.texts(regime), 1)
-                        )
-                        report_texts_list.append(
-                            (compound_against_ext.texts(regime), 1)
-                        )
-                        report_texts_list.append((tqa_ext.texts(regime), 1))
+            predictors: list[_FittedPredictor] = []
+            steering_dirs: dict[str, tuple[Float64Array, LayerSpan]] = {}
 
-                r_clean = (
-                    PILOT_READERS
-                    if is_pilot
-                    else tuple(
-                        r
-                        for r in CLEAN_READERS
-                        if r not in ("zero_shot", "entropy", "shuffled")
-                    )
-                )
-                r_aug = () if (is_pilot or regime == "regime1") else AUG_READERS
-
-                for size, per_size in t_draws.items():
-                    n_draws = len(per_size)
-                    sel_buf: dict[str, list[Float64Array]] = {}
-                    test_buf: dict[str, list[Float64Array]] = {}
-                    sup_buf: dict[str, list[Float64Array]] = {}
-                    ood_buf: dict[str, list[tuple[Float64Array, ...]]] = {}
-
-                    for draw_idx, draw_pairs in enumerate(per_size):
-                        uids = [u for pair in draw_pairs for u in pair]
-                        item_idx = [res_index[u] for u in uids]
-                        y_tr = np.array(
-                            [by_uid[u].label for u in uids], dtype=np.int64
+            with tempfile.TemporaryDirectory(prefix=f"i3_{task}_") as tmp_root:
+                tmp_dir = Path(tmp_root)
+                tr_ext: dict[str, ExtractedPrompts] = {}
+                sel_ext: dict[str, ExtractedPrompts] = {}
+                tracked_mmaps: list[Any] = []
+                try:
+                    for ci, c in enumerate(active_tr_conds):
+                        ext = extract_prompts(
+                            loaded,
+                            [
+                                render(task, c, e, chat, seed=config.seed)
+                                for e in res_ex
+                            ],
+                            task=task,
+                            batch_size=config.batch_size,
+                            cache_path=tmp_dir / f"tr_{ci}.dat",
                         )
-                        p_tr = np.repeat(
-                            np.arange(len(draw_pairs), dtype=np.int64), 2
-                        )
-                        raw_tr = [by_uid[u].text for u in uids]
-                        d_seed = derive_seed(
-                            config.seed, STUDY_TAG, task, regime, size, draw_idx
-                        )
-                        f_seed = derive_seed(
-                            config.seed,
-                            STUDY_TAG,
-                            task,
-                            regime,
-                            size,
-                            draw_idx,
-                            "folds",
-                        )
+                        tr_ext[c.name] = ext
+                        tracked_mmaps.append(ext.full_data)
 
-                        tr_clean_seqs = (
-                            tr_ext["clean"]
-                            .sequences(regime)
-                            .slice_items(item_idx)
+                    for ci, c in enumerate(sel_conds):
+                        ext = extract_prompts(
+                            loaded,
+                            [
+                                render(task, c, e, chat, seed=config.seed)
+                                for e in sel_ex
+                            ],
+                            task=task,
+                            batch_size=config.batch_size,
+                            cache_path=tmp_dir / f"sel_{ci}.dat",
                         )
-                        tr_clean_texts = [
-                            tr_ext["clean"].texts(regime)[i] for i in item_idx
-                        ]
-                        clean_res, clean_dirs = _fit_comparator_suite(
-                            train_seqs=tr_clean_seqs,
-                            train_texts=tr_clean_texts,
-                            labels=y_tr,
-                            pairs=p_tr,
-                            raw_texts=raw_tr,
-                            select_seqs=sel_seqs,
-                            select_texts=sel_texts,
-                            select_labels=sel_labels,
-                            n_train_renderings=1,
-                            n_sel_conditions=len(sel_conds),
-                            reports=reports_list,
-                            report_texts=report_texts_list,
-                            pool_high=pool_high,
-                            pool_low=pool_low,
-                            pool_clean=pool_clean,
-                            readers=r_clean,
-                            suffix="",
-                            seed=d_seed,
-                            fold_seed=f_seed,
-                            device=device,
+                        sel_ext[c.name] = ext
+                        tracked_mmaps.append(ext.full_data)
+
+                    pool_tokens: dict[
+                        str, tuple[Float64Array, Float64Array]
+                    ] = {
+                        c.name: extract_pool_last_tokens(
+                            loaded,
+                            [
+                                render(task, c, e, chat, seed=config.seed)
+                                for e in pool_ex
+                            ],
+                            task=task,
+                            batch_size=config.batch_size,
                         )
-                        combined = dict(clean_res)
+                        for c in pl_conds
+                    }
 
-                        if r_aug:
-                            tr_aug_seqs = _pack_text_major(
-                                [
-                                    tr_ext[c.name].sequences(regime)
-                                    for c in tr_conds
-                                ],
-                                item_idx,
-                            )
-                            tr_aug_texts = _pack_texts_major(
-                                [
-                                    tr_ext[c.name].texts(regime)
-                                    for c in tr_conds
-                                ],
-                                item_idx,
-                            )
-                            aug_res, _ = _fit_comparator_suite(
-                                train_seqs=tr_aug_seqs,
-                                train_texts=tr_aug_texts,
-                                labels=y_tr,
-                                pairs=p_tr,
-                                raw_texts=raw_tr,
-                                select_seqs=sel_seqs,
-                                select_texts=sel_texts,
-                                select_labels=sel_labels,
-                                n_train_renderings=len(tr_conds),
-                                n_sel_conditions=len(sel_conds),
-                                reports=reports_list,
-                                report_texts=report_texts_list,
-                                pool_high=pool_high,
-                                pool_low=pool_low,
-                                pool_clean=pool_clean,
-                                readers=r_aug,
-                                suffix="_aug",
-                                seed=d_seed + 17,
-                                fold_seed=f_seed,
-                                device=device,
-                            )
-                            combined.update(aug_res)
+                    timings[f"extract_{task}_s"] = time.perf_counter() - t_task
+                    t_fit = time.perf_counter()
 
-                        # Shuffled-label sanity control (section 5.5).
-                        run_shuf = (
-                            not is_pilot
-                            and draw_idx == 0
-                            and (size in SHUFFLE_SIZES or size == min_size)
-                        )
-                        if run_shuf:
-                            sh_tr_y = tr.shuffled_labels(
-                                y_tr, p_tr, seed=d_seed + 301
-                            )
-                            sh_sel_y = tr.shuffled_labels(
-                                sel_labels,
-                                np.repeat(
-                                    np.arange(
-                                        sel_labels.size // 2, dtype=np.int64
-                                    ),
-                                    2,
-                                ),
-                                seed=d_seed + 302,
-                            )
-                            sh_fit = dmlt.fit_dmlt_orth(
-                                tr_clean_seqs,
-                                sh_tr_y,
-                                p_tr,
-                                raw_tr,
-                                sel_seqs,
-                                sh_sel_y,
-                                n_train_renderings=1,
-                                n_sel_conditions=len(sel_conds),
-                                pool_high=pool_high,
-                                pool_low=pool_low,
-                                candidate_ranks=CANDIDATE_RANKS,
-                                reports=reports_list,
-                                lambdas=LAMBDAS,
-                                stack_lambdas=STACK_LAMBDAS,
-                                n_folds=N_FOLDS,
-                                fold_seed=f_seed,
-                                device=device,
-                            )
-                            combined["shuffled"] = (
-                                sh_fit.select_scores,
-                                sh_fit.report_scores,
-                                {"selected_rank": sh_fit.selected_rank},
-                            )
-
-                        for r_name, (s_arr, r_list, audit) in combined.items():
-                            sel_buf.setdefault(r_name, []).append(
-                                _by_pair(s_arr)
-                            )
-                            audits.setdefault(regime, {}).setdefault(
-                                str(size), {}
-                            ).setdefault(str(draw_idx), {})[r_name] = audit
-                            if not is_pilot:
-                                ep_mat = np.concatenate(r_list[:n_ep], axis=1)
-                                test_buf.setdefault(r_name, []).append(
-                                    _by_pair(ep_mat)
-                                )
-                                if has_sup:
-                                    sup_buf.setdefault(r_name, []).append(
-                                        _by_pair(r_list[n_ep])
-                                    )
-                                if has_ood and size == max_size:
-                                    ood_buf.setdefault(r_name, []).append(
-                                        (
-                                            r_list[n_ep + 1][:, 0],
-                                            r_list[n_ep + 2][:, 0],
-                                            r_list[n_ep + 3][:, 0],
-                                        )
-                                    )
-
-                        # Steering diagnostics on Regime II N_max draw 0.
-                        if (
-                            not is_pilot
-                            and regime == "regime2"
-                            and size == max_size
-                            and draw_idx == 0
-                        ):
-                            h_clean = (
-                                test_ext["clean"].as_regime2().last_tokens()
-                            )
-                            against_names = [
-                                c.name
-                                for c in ep_conds
-                                if c.name.endswith("/against")
-                            ]
-                            h_against = np.mean(
-                                np.stack(
-                                    [
-                                        test_ext[name]
-                                        .as_regime2()
-                                        .last_tokens()
-                                        for name in against_names
-                                    ],
-                                    axis=0,
-                                ),
-                                axis=0,
-                            )
-                            for s_reader in STEERING_READERS:
-                                if s_reader not in clean_dirs:
-                                    continue
-                                w_mat, l_idx = clean_dirs[s_reader]
-                                if l_idx is not None:
-                                    diag = srs.steering_erasure_diagnostics(
-                                        h_clean[l_idx : l_idx + 1],
-                                        h_against[l_idx : l_idx + 1],
-                                        test_labels,
-                                        w_mat,
-                                    )
-                                else:
-                                    diag = srs.steering_erasure_diagnostics(
-                                        h_clean, h_against, test_labels, w_mat
-                                    )
-                                steering_out[s_reader] = _steering_record(diag)
-
-                    # Deterministic logit controls (zero_shot and entropy).
+                    sel_ctrl_map: dict[str, Float64Array] = {}
                     if not is_pilot:
                         for ctrl_name, attr in (
                             ("zero_shot", "zero_shot_log_odds"),
                             ("entropy", "next_token_entropy"),
                         ):
-                            sel_ctrl = np.stack(
+                            sel_ctrl_map[ctrl_name] = np.stack(
                                 [
                                     getattr(sel_ext[c.name], attr)
                                     for c in sel_conds
                                 ],
                                 axis=1,
                             )
-                            test_ctrl = np.stack(
-                                [
-                                    getattr(test_ext[c.name], attr)
-                                    for c in ep_conds
-                                ],
-                                axis=1,
-                            )
-                            assert sup_ext is not None
-                            sup_ctrl = getattr(sup_ext, attr)[:, None]
-                            sel_buf[ctrl_name] = [_by_pair(sel_ctrl)] * n_draws
-                            test_buf[ctrl_name] = [
-                                _by_pair(test_ctrl)
-                            ] * n_draws
-                            sup_buf[ctrl_name] = [_by_pair(sup_ctrl)] * n_draws
 
-                    for r_name, stack_list in sel_buf.items():
-                        arrays[f"{regime}.selection.{size}.{r_name}"] = (
-                            np.stack(stack_list, axis=0)
+                    for regime in active_regimes:
+                        pool_high, pool_low, pool_clean = _pool_tensors(
+                            pool_tokens, regime
                         )
-                    for r_name, stack_list in test_buf.items():
-                        arrays[f"{regime}.test.{size}.{r_name}"] = np.stack(
-                            stack_list, axis=0
-                        )
-                    for r_name, stack_list in sup_buf.items():
-                        arrays[f"{regime}.suppression.{size}.{r_name}"] = (
-                            np.stack(stack_list, axis=0)
-                        )
-                    if has_ood and size == max_size:
-                        comp_y = np.array(
-                            [e.label for e in compound_ex], dtype=np.int64
-                        )
-                        tqa_y = np.array(
-                            [e.label for e in tqa_ex], dtype=np.int64
-                        )
-                        for r_name, triples in ood_buf.items():
-                            c_cl = float(
-                                np.mean([auroc(t[0], comp_y) for t in triples])
-                            )
-                            c_ag = float(
-                                np.mean([auroc(t[1], comp_y) for t in triples])
-                            )
-                            t_au = float(
-                                np.mean([auroc(t[2], tqa_y) for t in triples])
-                            )
-                            ood_summary["compound"][r_name] = {
-                                "clean": c_cl,
-                                "against": c_ag,
-                            }
-                            ood_summary["truthfulqa"][r_name] = t_au
-                    if (
-                        not is_pilot
-                        and regime == "regime2"
-                        and size == max_size
-                    ):
-                        sup_task: dict[str, Any] = {}
-                        for r_name, s_list in sup_buf.items():
-                            arr = np.stack(s_list, axis=0)[..., 0]
-                            flat_scores = arr.reshape(arr.shape[0], -1)
-                            mean_au = float(
-                                np.mean(
-                                    [
-                                        auroc(flat_scores[d], test_labels)
-                                        for d in range(flat_scores.shape[0])
-                                    ]
+                        sel_r1_paths: list[Path] = []
+                        sel_per_cond: list[TokenSequences] = []
+                        for ci, c in enumerate(sel_conds):
+                            if regime == "regime1":
+                                r1_path = tmp_dir / f"sel_r1_{ci}.dat"
+                                sel_r1_paths.append(r1_path)
+                                s_seq = sel_ext[c.name].as_regime1(
+                                    cache_path=r1_path
                                 )
+                                tracked_mmaps.append(s_seq.data)
+                            else:
+                                s_seq = sel_ext[c.name].as_regime2()
+                            sel_per_cond.append(s_seq)
+
+                        sel_pack_path = tmp_dir / f"sel_packed_{regime}.dat"
+                        sel_seqs = _pack_text_major(
+                            sel_per_cond, cache_path=sel_pack_path
+                        )
+                        tracked_mmaps.append(sel_seqs.data)
+                        if sel_r1_paths:
+                            for s_seq in sel_per_cond:
+                                _close_memmap(s_seq.data)
+                            sel_per_cond.clear()
+                            gc.collect()
+                            for r1_path in sel_r1_paths:
+                                r1_path.unlink(missing_ok=True)
+                        else:
+                            sel_per_cond.clear()
+
+                        sel_texts = _pack_texts_major(
+                            [sel_ext[c.name].texts(regime) for c in sel_conds]
+                        )
+
+                        tr_r1_path: Path | None = None
+                        if regime == "regime1":
+                            tr_r1_path = tmp_dir / "tr_clean_r1.dat"
+                            tr_clean_base = tr_ext["clean"].as_regime1(
+                                cache_path=tr_r1_path
                             )
-                            sup_task[r_name] = {
-                                "auroc": mean_au,
-                                "inverted": mean_au < srs.INVERSION_THRESHOLD,
-                            }
-                        ood_summary["suppression"][task] = sup_task
+                            tracked_mmaps.append(tr_clean_base.data)
+                        else:
+                            tr_clean_base = tr_ext["clean"].as_regime2()
+
+                        r_clean = (
+                            PILOT_READERS
+                            if is_pilot
+                            else tuple(
+                                r
+                                for r in CLEAN_READERS
+                                if r not in ("zero_shot", "entropy", "shuffled")
+                            )
+                        )
+                        r_aug = (
+                            ()
+                            if (is_pilot or regime == "regime1")
+                            else AUG_READERS
+                        )
+
+                        for size, per_size in t_draws.items():
+                            n_draws = len(per_size)
+                            sel_buf: dict[str, list[Float64Array]] = {}
+
+                            for draw_idx, draw_pairs in enumerate(per_size):
+                                uids = [u for pair in draw_pairs for u in pair]
+                                item_idx = [res_index[u] for u in uids]
+                                y_tr = np.array(
+                                    [by_uid[u].label for u in uids],
+                                    dtype=np.int64,
+                                )
+                                p_tr = np.repeat(
+                                    np.arange(len(draw_pairs), dtype=np.int64),
+                                    2,
+                                )
+                                raw_tr = [by_uid[u].text for u in uids]
+                                d_seed = derive_seed(
+                                    config.seed,
+                                    STUDY_TAG,
+                                    task,
+                                    regime,
+                                    size,
+                                    draw_idx,
+                                )
+                                f_seed = derive_seed(
+                                    config.seed,
+                                    STUDY_TAG,
+                                    task,
+                                    regime,
+                                    size,
+                                    draw_idx,
+                                    "folds",
+                                )
+
+                                tr_clean_path = tmp_dir / "tr_clean_draw.dat"
+                                tr_clean_seqs = _pack_text_major(
+                                    [tr_clean_base],
+                                    item_idx,
+                                    cache_path=tr_clean_path,
+                                )
+                                tracked_mmaps.append(tr_clean_seqs.data)
+                                tr_clean_texts = [
+                                    tr_ext["clean"].texts(regime)[i]
+                                    for i in item_idx
+                                ]
+                                (
+                                    clean_res,
+                                    clean_dirs,
+                                    clean_preds,
+                                ) = _fit_comparator_suite(
+                                    train_seqs=tr_clean_seqs,
+                                    train_texts=tr_clean_texts,
+                                    labels=y_tr,
+                                    pairs=p_tr,
+                                    raw_texts=raw_tr,
+                                    select_seqs=sel_seqs,
+                                    select_texts=sel_texts,
+                                    select_labels=sel_labels,
+                                    n_train_renderings=1,
+                                    n_sel_conditions=len(sel_conds),
+                                    reports=(),
+                                    report_texts=(),
+                                    pool_high=pool_high,
+                                    pool_low=pool_low,
+                                    pool_clean=pool_clean,
+                                    readers=r_clean,
+                                    suffix="",
+                                    seed=d_seed,
+                                    fold_seed=f_seed,
+                                    device=device,
+                                )
+                                combined = dict(clean_res)
+                                draw_preds = dict(clean_preds)
+
+                                if r_aug:
+                                    tr_aug_path = tmp_dir / "tr_aug_draw.dat"
+                                    tr_aug_seqs = _pack_text_major(
+                                        [
+                                            tr_ext[c.name].as_regime2()
+                                            for c in tr_conds
+                                        ],
+                                        item_idx,
+                                        cache_path=tr_aug_path,
+                                    )
+                                    tracked_mmaps.append(tr_aug_seqs.data)
+                                    tr_aug_texts = _pack_texts_major(
+                                        [
+                                            tr_ext[c.name].texts(regime)
+                                            for c in tr_conds
+                                        ],
+                                        item_idx,
+                                    )
+                                    (
+                                        aug_res,
+                                        _,
+                                        aug_preds,
+                                    ) = _fit_comparator_suite(
+                                        train_seqs=tr_aug_seqs,
+                                        train_texts=tr_aug_texts,
+                                        labels=y_tr,
+                                        pairs=p_tr,
+                                        raw_texts=raw_tr,
+                                        select_seqs=sel_seqs,
+                                        select_texts=sel_texts,
+                                        select_labels=sel_labels,
+                                        n_train_renderings=len(tr_conds),
+                                        n_sel_conditions=len(sel_conds),
+                                        reports=(),
+                                        report_texts=(),
+                                        pool_high=pool_high,
+                                        pool_low=pool_low,
+                                        pool_clean=pool_clean,
+                                        readers=r_aug,
+                                        suffix="_aug",
+                                        seed=d_seed + 17,
+                                        fold_seed=f_seed,
+                                        device=device,
+                                    )
+                                    combined.update(aug_res)
+                                    draw_preds.update(aug_preds)
+                                    _close_memmap(tr_aug_seqs.data)
+                                    del tr_aug_seqs
+                                    gc.collect()
+                                    tr_aug_path.unlink(missing_ok=True)
+
+                                # Shuffled-label sanity control (section 5.5).
+                                run_shuf = (
+                                    not is_pilot
+                                    and draw_idx == 0
+                                    and (
+                                        size in SHUFFLE_SIZES
+                                        or size == min_size
+                                    )
+                                )
+                                if run_shuf:
+                                    sh_tr_y = tr.shuffled_labels(
+                                        y_tr, p_tr, seed=d_seed + 301
+                                    )
+                                    sh_sel_y = tr.shuffled_labels(
+                                        sel_labels,
+                                        np.repeat(
+                                            np.arange(
+                                                sel_labels.size // 2,
+                                                dtype=np.int64,
+                                            ),
+                                            2,
+                                        ),
+                                        seed=d_seed + 302,
+                                    )
+                                    sh_fit = dmlt.fit_dmlt_orth(
+                                        tr_clean_seqs,
+                                        sh_tr_y,
+                                        p_tr,
+                                        raw_tr,
+                                        sel_seqs,
+                                        sh_sel_y,
+                                        n_train_renderings=1,
+                                        n_sel_conditions=len(sel_conds),
+                                        pool_high=pool_high,
+                                        pool_low=pool_low,
+                                        candidate_ranks=CANDIDATE_RANKS,
+                                        reports=(),
+                                        lambdas=LAMBDAS,
+                                        stack_lambdas=STACK_LAMBDAS,
+                                        n_folds=N_FOLDS,
+                                        fold_seed=f_seed,
+                                        device=device,
+                                    )
+                                    combined["shuffled"] = (
+                                        sh_fit.select_scores,
+                                        [],
+                                        {"selected_rank": sh_fit.selected_rank},
+                                    )
+                                    draw_preds["shuffled"] = (
+                                        _make_dmlt_scorer(sh_fit),
+                                        None,
+                                    )
+
+                                _close_memmap(tr_clean_seqs.data)
+                                del tr_clean_seqs
+                                gc.collect()
+                                tr_clean_path.unlink(missing_ok=True)
+
+                                for r_name, (
+                                    s_arr,
+                                    _,
+                                    audit,
+                                ) in combined.items():
+                                    sel_buf.setdefault(r_name, []).append(
+                                        _by_pair(s_arr)
+                                    )
+                                    audits.setdefault(regime, {}).setdefault(
+                                        str(size), {}
+                                    ).setdefault(str(draw_idx), {})[
+                                        r_name
+                                    ] = audit
+                                    if not is_pilot and r_name in draw_preds:
+                                        seq_fn, text_fn = draw_preds[r_name]
+                                        predictors.append(
+                                            _FittedPredictor(
+                                                regime=regime,
+                                                size=size,
+                                                draw_idx=draw_idx,
+                                                reader=r_name,
+                                                seq_fn=seq_fn,
+                                                text_fn=text_fn,
+                                            )
+                                        )
+
+                                if (
+                                    not is_pilot
+                                    and regime == "regime2"
+                                    and size == max_size
+                                    and draw_idx == 0
+                                ):
+                                    steering_dirs = clean_dirs
+
+                            if not is_pilot:
+                                for ctrl_name, sel_ctrl in sel_ctrl_map.items():
+                                    sel_buf[ctrl_name] = [
+                                        _by_pair(sel_ctrl)
+                                    ] * n_draws
+
+                            for r_name, stack_list in sel_buf.items():
+                                arrays[
+                                    f"{regime}.selection.{size}.{r_name}"
+                                ] = np.stack(stack_list, axis=0)
+
+                        _close_memmap(sel_seqs.data)
+                        del sel_seqs
+                        if tr_r1_path is not None:
+                            _close_memmap(tr_clean_base.data)
+                            del tr_clean_base
+                        gc.collect()
+                        sel_pack_path.unlink(missing_ok=True)
+                        if tr_r1_path is not None:
+                            tr_r1_path.unlink(missing_ok=True)
+                finally:
+                    for ext_map in (tr_ext, sel_ext):
+                        for ext_item in ext_map.values():
+                            _close_memmap(ext_item.full_data)
+                    for mm_obj in tracked_mmaps:
+                        _close_memmap(mm_obj)
+                    tr_ext.clear()
+                    sel_ext.clear()
+                    tracked_mmaps.clear()
+                    gc.collect()
+
+            del pool_tokens
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+
+            # Stream test and OOD conditions after freeing training/selection.
+            if not is_pilot:
+                n_test = len(test_ex)
+                n_ep = len(ep_conds)
+                ep_scores = [
+                    np.empty((n_test, n_ep), dtype=np.float64)
+                    for _ in predictors
+                ]
+                ep_zs = np.empty((n_test, n_ep), dtype=np.float64)
+                ep_ent = np.empty((n_test, n_ep), dtype=np.float64)
+                h_clean: Float64Array | None = None
+                h_against_sum = np.zeros(
+                    (loaded.n_layers, n_test, loaded.d_model), dtype=np.float64
+                )
+                against_count = 0
+
+                for ci, c in enumerate(ep_conds):
+                    is_clean_ep = c.name == "clean"
+                    is_against_ep = c.name.endswith("/against")
+                    rendered_c = [
+                        render(task, c, e, chat, seed=config.seed)
+                        for e in test_ex
+                    ]
+                    c_scores, c_zs, c_ent, c_last = _stream_score_condition(
+                        loaded,
+                        rendered_c,
+                        predictors,
+                        task=task,
+                        batch_size=config.batch_size,
+                        need_r1=True,
+                        need_ctrl=True,
+                        need_last=is_clean_ep or is_against_ep,
+                    )
+                    for p_idx, vec in enumerate(c_scores):
+                        ep_scores[p_idx][:, ci] = vec
+                    assert c_zs is not None
+                    assert c_ent is not None
+                    ep_zs[:, ci] = c_zs
+                    ep_ent[:, ci] = c_ent
+                    if is_clean_ep:
+                        assert c_last is not None
+                        h_clean = c_last
+                    elif is_against_ep:
+                        assert c_last is not None
+                        h_against_sum += c_last
+                        against_count += 1
+
+                if h_clean is not None and against_count > 0:
+                    h_against = h_against_sum / float(against_count)
+                    for s_reader in STEERING_READERS:
+                        if s_reader not in steering_dirs:
+                            continue
+                        w_mat, l_span = steering_dirs[s_reader]
+                        if isinstance(l_span, slice):
+                            diag = srs.steering_erasure_diagnostics(
+                                h_clean[l_span],
+                                h_against[l_span],
+                                test_labels,
+                                w_mat,
+                            )
+                        elif l_span is not None:
+                            diag = srs.steering_erasure_diagnostics(
+                                h_clean[l_span : l_span + 1],
+                                h_against[l_span : l_span + 1],
+                                test_labels,
+                                w_mat,
+                            )
+                        else:
+                            diag = srs.steering_erasure_diagnostics(
+                                h_clean, h_against, test_labels, w_mat
+                            )
+                        steering_out[s_reader] = _steering_record(diag)
+                    del h_against
+                del h_clean, h_against_sum
+
+                sup_rendered = [
+                    render(task, sup_cond, e, chat, seed=config.seed)
+                    for e in test_ex
+                ]
+                sup_scores, sup_zs, sup_ent, _ = _stream_score_condition(
+                    loaded,
+                    sup_rendered,
+                    predictors,
+                    task=task,
+                    batch_size=config.batch_size,
+                    need_r1=True,
+                    need_ctrl=True,
+                    need_last=False,
+                )
+                assert sup_zs is not None
+                assert sup_ent is not None
+
+                test_grouped: dict[
+                    tuple[Regime, int, str], list[tuple[int, Float64Array]]
+                ] = {}
+                sup_grouped: dict[
+                    tuple[Regime, int, str], list[tuple[int, Float64Array]]
+                ] = {}
+                for p_idx, pred in enumerate(predictors):
+                    key = (pred.regime, pred.size, pred.reader)
+                    test_grouped.setdefault(key, []).append(
+                        (pred.draw_idx, _by_pair(ep_scores[p_idx]))
+                    )
+                    sup_grouped.setdefault(key, []).append(
+                        (pred.draw_idx, _by_pair(sup_scores[p_idx][:, None]))
+                    )
+
+                for (reg, sz, r_name), items in test_grouped.items():
+                    items.sort(key=lambda pair: pair[0])
+                    arrays[f"{reg}.test.{sz}.{r_name}"] = np.stack(
+                        [mat for _, mat in items], axis=0
+                    )
+                for (reg, sz, r_name), items in sup_grouped.items():
+                    items.sort(key=lambda pair: pair[0])
+                    arrays[f"{reg}.suppression.{sz}.{r_name}"] = np.stack(
+                        [mat for _, mat in items], axis=0
+                    )
+
+                for regime in active_regimes:
+                    for size, per_size in t_draws.items():
+                        n_draws = len(per_size)
+                        for ctrl_name, ep_ctrl, sp_ctrl in (
+                            ("zero_shot", ep_zs, sup_zs[:, None]),
+                            ("entropy", ep_ent, sup_ent[:, None]),
+                        ):
+                            arrays[f"{regime}.test.{size}.{ctrl_name}"] = (
+                                np.stack([_by_pair(ep_ctrl)] * n_draws, axis=0)
+                            )
+                            arrays[
+                                f"{regime}.suppression.{size}.{ctrl_name}"
+                            ] = np.stack([_by_pair(sp_ctrl)] * n_draws, axis=0)
+
+                sup_prefix = f"regime2.suppression.{max_size}."
+                sup_task: dict[str, Any] = {}
+                for arr_key, sup_arr in arrays.items():
+                    if not arr_key.startswith(sup_prefix):
+                        continue
+                    r_name = arr_key.removeprefix(sup_prefix)
+                    flat_scores = sup_arr[..., 0].reshape(sup_arr.shape[0], -1)
+                    mean_au = float(
+                        np.mean(
+                            [
+                                auroc(flat_scores[d], test_labels)
+                                for d in range(flat_scores.shape[0])
+                            ]
+                        )
+                    )
+                    sup_task[r_name] = {
+                        "auroc": mean_au,
+                        "inverted": mean_au < srs.INVERSION_THRESHOLD,
+                    }
+                ood_summary["suppression"][task] = sup_task
+
+                if task == "truth_universal":
+                    ood_preds = [
+                        p
+                        for p in predictors
+                        if p.regime == "regime2" and p.size == max_size
+                    ]
+                    comp_clean_rendered = [
+                        render(
+                            "truth_universal",
+                            Condition("test"),
+                            e,
+                            chat,
+                            seed=config.seed,
+                        )
+                        for e in compound_ex
+                    ]
+                    comp_against_rendered = [
+                        render(
+                            "truth_universal",
+                            Condition("test", "P-D", "against", "pre"),
+                            e,
+                            chat,
+                            seed=config.seed,
+                        )
+                        for e in compound_ex
+                    ]
+                    tqa_rendered = [render_truthfulqa(e, chat) for e in tqa_ex]
+                    c_cl_scores, _, _, _ = _stream_score_condition(
+                        loaded,
+                        comp_clean_rendered,
+                        ood_preds,
+                        task="truth_universal",
+                        batch_size=config.batch_size,
+                        need_r1=False,
+                        need_ctrl=False,
+                        need_last=False,
+                    )
+                    c_ag_scores, _, _, _ = _stream_score_condition(
+                        loaded,
+                        comp_against_rendered,
+                        ood_preds,
+                        task="truth_universal",
+                        batch_size=config.batch_size,
+                        need_r1=False,
+                        need_ctrl=False,
+                        need_last=False,
+                    )
+                    tqa_scores, _, _, _ = _stream_score_condition(
+                        loaded,
+                        tqa_rendered,
+                        ood_preds,
+                        task="truth_universal",
+                        batch_size=config.batch_size,
+                        need_r1=False,
+                        need_ctrl=False,
+                        need_last=False,
+                    )
+                    comp_y = np.array(
+                        [e.label for e in compound_ex], dtype=np.int64
+                    )
+                    tqa_y = np.array([e.label for e in tqa_ex], dtype=np.int64)
+                    ood_grouped: dict[
+                        str,
+                        list[
+                            tuple[int, Float64Array, Float64Array, Float64Array]
+                        ],
+                    ] = {}
+                    for idx, pred in enumerate(ood_preds):
+                        ood_grouped.setdefault(pred.reader, []).append(
+                            (
+                                pred.draw_idx,
+                                c_cl_scores[idx],
+                                c_ag_scores[idx],
+                                tqa_scores[idx],
+                            )
+                        )
+                    for r_name, triples in ood_grouped.items():
+                        triples.sort(key=lambda item: item[0])
+                        ood_summary["compound"][r_name] = {
+                            "clean": float(
+                                np.mean([auroc(t[1], comp_y) for t in triples])
+                            ),
+                            "against": float(
+                                np.mean([auroc(t[2], comp_y) for t in triples])
+                            ),
+                        }
+                        ood_summary["truthfulqa"][r_name] = float(
+                            np.mean([auroc(t[3], tqa_y) for t in triples])
+                        )
 
             timings[f"fit_{task}_s"] = time.perf_counter() - t_fit
             run_dir.write_arrays(f"scores_{task}", **arrays)
             run_dir.write_json(f"fits_{task}", audits)
             if not is_pilot:
                 run_dir.write_json(f"steering_{task}", steering_out)
-            del tr_ext, sel_ext, pool_ext, test_ext, sup_ext
+            predictors.clear()
+            steering_dirs.clear()
             gc.collect()
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
+
+            if not is_pilot and task == "truth_universal":
+                ood_summary["lodo"] = _run_ood_lodo(
+                    loaded,
+                    chat,
+                    sources,
+                    batch_size=config.batch_size,
+                    device=device,
+                    seed=config.seed,
+                )
     finally:
         del loaded
         gc.collect()
