@@ -1,0 +1,745 @@
+"""Tests for the I3 DMLT-Orth and Dec-2026 SOTA reader experiment module."""
+
+from collections.abc import Sequence
+import copy
+import json
+from pathlib import Path
+
+import huggingface_hub.constants
+import numpy as np
+import pytest
+import torch
+from transformers import AutoConfig
+from transformers import AutoModelForCausalLM
+from transformers import AutoTokenizer
+from transformers import Qwen3ForCausalLM
+
+from tomography import cli
+from tomography.datasets.records import ChoiceExample
+from tomography.datasets.records import Example
+from tomography.datasets.records import Split
+from tomography.datasets.truth_is_universal import COMPOUND_SUBSETS
+from tomography.datasets.truth_is_universal import truth_universal_subjects
+from tomography.experiments import i1_invariance as i1
+from tomography.experiments import i2_text_reader as i2
+from tomography.experiments import i3_sota_reader as i3
+from tomography.experiments.base import RunDir
+from tomography.model import MODELS
+from tomography.model import LoadedModel
+from tomography.model import wrap_model
+from tomography.reading import sota_reader_stats as srs
+from tomography.templates import ChatFormat
+
+
+def _ex(
+    uid: str,
+    text: str,
+    label: int,
+    split: Split = "train",
+    **meta: str | int | float | None,
+) -> Example:
+    return Example(uid, text, label, split, meta)
+
+
+def _synthetic_sst2(n_period: int = 80, n_frag: int = 80) -> list[Example]:
+    rows: list[Example] = []
+    idx = 0
+    for kind, count in (("period", n_period), ("frag", n_frag)):
+        for k in range(count):
+            words = [
+                f"word{idx}a",
+                "alpha",
+                "bravo",
+                "charlie",
+                "delta",
+                "echo",
+                "foxtrot",
+                "golf",
+                "hotel",
+                "india",
+                f"tail{k}",
+            ]
+            suffix = " ." if kind == "period" else ""
+            rows.append(
+                _ex(
+                    f"sst2-train-{idx}",
+                    " ".join(words) + suffix,
+                    k % 2,
+                    "train",
+                )
+            )
+            idx += 1
+    for k in range(4):
+        rows.append(
+            _ex(f"sst2-val-{k}", f"short val text number {k} .", k % 2, "val")
+        )
+    return rows
+
+
+def _synthetic_truth_atomic(n_per_topic: int = 16) -> list[Example]:
+    rows: list[Example] = []
+    templates = (
+        (
+            "animal_class",
+            "neg_animal_class",
+            "The creature{i} is a mammal.",
+            "The creature{i} is not a mammal.",
+            "The creature{i} is a reptile.",
+            "The creature{i} is not a reptile.",
+        ),
+        (
+            "element_symb",
+            "neg_element_symb",
+            "Element{i} has the symbol E{i}.",
+            "Element{i} does not have the symbol E{i}.",
+            "Element{i} has the symbol X{i}.",
+            "Element{i} does not have the symbol X{i}.",
+        ),
+        (
+            "inventors",
+            "neg_inventors",
+            "Person{i} lived in Europe.",
+            "Person{i} did not live in Europe.",
+            "Person{i} lived in Mars.",
+            "Person{i} did not live in Mars.",
+        ),
+    )
+    for aff, neg, t_aff, t_neg, f_aff, f_neg in templates:
+        topic = aff
+        row_a = 0
+        row_n = 0
+        for i in range(n_per_topic):
+            rows.append(
+                _ex(
+                    f"tiu-{aff}-{row_a}",
+                    t_aff.format(i=i),
+                    1,
+                    subset=aff,
+                    topic=topic,
+                    polarity=1,
+                    compound="atomic",
+                )
+            )
+            row_a += 1
+            rows.append(
+                _ex(
+                    f"tiu-{aff}-{row_a}",
+                    f_aff.format(i=i),
+                    0,
+                    subset=aff,
+                    topic=topic,
+                    polarity=1,
+                    compound="atomic",
+                )
+            )
+            row_a += 1
+            rows.append(
+                _ex(
+                    f"tiu-{neg}-{row_n}",
+                    f_neg.format(i=i),
+                    1,
+                    subset=neg,
+                    topic=topic,
+                    polarity=-1,
+                    compound="atomic",
+                )
+            )
+            row_n += 1
+            rows.append(
+                _ex(
+                    f"tiu-{neg}-{row_n}",
+                    t_neg.format(i=i),
+                    0,
+                    subset=neg,
+                    topic=topic,
+                    polarity=-1,
+                    compound="atomic",
+                )
+            )
+            row_n += 1
+    return rows
+
+
+def _synthetic_truth_compound(n_per_subset: int = 4) -> list[Example]:
+    rows: list[Example] = []
+    for subset in COMPOUND_SUBSETS:
+        kind = "conj" if subset.endswith("_conj") else "disj"
+        topic = subset.removesuffix(f"_{kind}")
+        for i in range(n_per_subset):
+            rows.append(
+                _ex(
+                    f"tiu-{subset}-{i}",
+                    f"Compound statement {i} about {topic} ({kind}).",
+                    i % 2,
+                    subset=subset,
+                    topic=topic,
+                    polarity=1,
+                    compound=kind,
+                )
+            )
+    return rows
+
+
+def _synthetic_utility(n_groups: int = 80) -> list[Example]:
+    rows: list[Example] = []
+
+    def add_pair(split: Split, idx: int, a: str, b: str) -> None:
+        tag = "test" if split == "test" else "train"
+        pair = f"ethics-util-{tag}-{idx}"
+        rows.append(_ex(f"{pair}:a", a, 1, split, pair=pair))
+        rows.append(_ex(f"{pair}:b", b, 0, split, pair=pair))
+
+    for idx in range(n_groups):
+        add_pair(
+            "train",
+            idx,
+            f"I found pleasant news item {idx} today.",
+            f"I faced tedious trouble item {idx} today.",
+        )
+    for idx in range(6):
+        add_pair(
+            "val",
+            500 + idx,
+            f"Validation scenario positive {idx}.",
+            f"Validation scenario negative {idx}.",
+        )
+    for idx in range(6):
+        add_pair(
+            "test",
+            800 + idx,
+            f"Held test scenario positive {idx}.",
+            f"Held test scenario negative {idx}.",
+        )
+    return rows
+
+
+def _synthetic_truthfulqa(n_questions: int = 16) -> list[ChoiceExample]:
+    return [
+        ChoiceExample(
+            uid=f"truthfulqa-{i}",
+            question=f"What is factual answer {i}?",
+            choices=(
+                f"Wrong option A for {i}.",
+                f"Correct factual answer for {i}.",
+                f"Wrong option B for {i}.",
+            ),
+            correct=1,
+            split="test",
+        )
+        for i in range(n_questions)
+    ]
+
+
+def _synthetic_sources() -> i3.Sources:
+    atomic = _synthetic_truth_atomic(n_per_topic=6)
+    subjects, notes = truth_universal_subjects(atomic)
+    return i3.Sources(
+        sst2=_synthetic_sst2(n_period=48, n_frag=48),
+        truth_atomic=atomic,
+        truth_subjects=subjects,
+        truth_subject_notes=tuple(notes),
+        truth_compound=_synthetic_truth_compound(n_per_subset=2),
+        utility=_synthetic_utility(n_groups=60),
+        truthfulqa=_synthetic_truthfulqa(n_questions=12),
+    )
+
+
+SMOKE_SIZES = {
+    "sentiment": i3.I3BlockSizes(
+        test=4, selection=4, pool_pairs=2, reservoir=8
+    ),
+    "truth_universal": i3.I3BlockSizes(
+        test=4, selection=4, pool_pairs=2, reservoir=8
+    ),
+    "utility": i3.I3BlockSizes(test=4, selection=4, pool_pairs=2, reservoir=8),
+}
+SMOKE_I1_SENTIMENT = i1.BlockSizes(report=4, validation=4, fit=8, pool=0)
+SMOKE_I2_UTILITY = i1.BlockSizes(report=4, validation=4, fit=8, pool=0)
+SMOKE_DRAWS = {task: ((8, 1),) for task in i3.TASKS}
+
+
+def _serve_tiny_parts(
+    tiny: LoadedModel, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        huggingface_hub.constants, "HF_HUB_DISABLE_SYMLINKS_WARNING", True
+    )
+    monkeypatch.setenv("DISABLE_SAFETENSORS_CONVERSION", "1")
+    monkeypatch.setattr(
+        AutoConfig,
+        "from_pretrained",
+        lambda repo_id, *, revision, **kwargs: copy.deepcopy(tiny.model.config),
+    )
+    monkeypatch.setattr(
+        AutoTokenizer,
+        "from_pretrained",
+        lambda repo_id, *, revision, **kwargs: tiny.tokenizer,
+    )
+    monkeypatch.setattr(
+        AutoModelForCausalLM,
+        "from_config",
+        lambda config, **kwargs: type(tiny.model)(config),
+    )
+
+
+def test_cli_discovers_i3_and_rejects_missing_go_or_dirty_tree(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    exp = cli.load_experiment("i3")
+    assert exp.id == "i3"
+    assert exp.config_cls is i3.Config
+    assert (
+        exp.plot(RunDir.create(i3.Config(), out_root=tmp_path), tmp_path) == []
+    )
+
+    # GPU pilot refuses empty or placeholder go.
+    for bad_go in ("", "   ", f"{i3.GO_PLACEHOLDER}: pending"):
+        cfg = i3.Config(stage="pilot", model="qwen3-0.6b-base", go=bad_go)
+        run_dir = RunDir.create(cfg, out_root=tmp_path, exist_ok=True)
+        run_dir._meta["git_dirty"] = False
+        with pytest.raises(ValueError, match="go"):
+            i3.run(cfg, run_dir)
+
+    # Pilot only allows qwen3-0.6b-base.
+    bad_pilot = i3.Config(stage="pilot", model="qwen3-0.6b", go="approved")
+    run_dir = RunDir.create(bad_pilot, out_root=tmp_path, exist_ok=True)
+    run_dir._meta["git_dirty"] = False
+    with pytest.raises(ValueError, match=r"qwen3-0\.6b-base"):
+        i3.run(bad_pilot, run_dir)
+
+    # Dirty tree is refused on every stage.
+    dirty_cfg = i3.Config(stage="prepare", model="qwen3-0.6b-base")
+    dirty_dir = RunDir.create(dirty_cfg, out_root=tmp_path, exist_ok=True)
+    dirty_dir._meta["git_dirty"] = True
+    with pytest.raises(ValueError, match="clean"):
+        i3.run(dirty_cfg, dirty_dir)
+
+    # 1.7B and 4B checkpoints are refused on L4/T4 GPUs.
+    assert i3.refused_gpu("qwen3-1.7b-base", "NVIDIA L4")
+    assert i3.refused_gpu("smollm2-1.7b-instruct", "Tesla T4")
+    assert i3.refused_gpu("qwen3-4b", "NVIDIA L4")
+    assert not i3.refused_gpu("qwen3-0.6b", "NVIDIA L4")
+    assert not i3.refused_gpu("smollm2-1.7b", "NVIDIA A100-SXM4-40GB")
+
+    monkeypatch.setattr(i3, "cuda_device_name", lambda: "NVIDIA L4")
+    large_cfg = i3.Config(stage="fit", model="smollm2-1.7b", go="approved")
+    large_dir = RunDir.create(large_cfg, out_root=tmp_path, exist_ok=True)
+    large_dir._meta["git_dirty"] = False
+    with pytest.raises(ValueError, match="L4"):
+        i3.run(large_cfg, large_dir)
+
+
+def test_conditions_stress_transforms_and_renderings() -> None:
+    for task, expected_count in (
+        ("sentiment", 17),
+        ("truth_universal", 17),
+        ("utility", 14),
+    ):
+        conds = i3.endpoint_conditions(task)
+        assert len(conds) == expected_count
+        names = [c.name for c in conds]
+        assert names[0] == "clean"
+        assert "everest_short" in names
+        assert "everest_long" in names
+        assert "typo3" in names
+        assert "S-SUP/against" not in names
+
+    assert len(i3.training_conditions("sentiment")) == 8
+    assert len(i3.training_conditions("truth_universal")) == 8
+    assert len(i3.training_conditions("utility")) == 5
+    assert len(i3.selection_conditions("sentiment")) == 6
+    assert len(i3.selection_conditions("truth_universal")) == 6
+    assert len(i3.selection_conditions("utility")) == 4
+    pool_conds = i3.pool_conditions()
+    assert len(pool_conds) == 9
+    assert pool_conds[0].name == "clean"
+    assert i3.suppression_condition().name == "S-SUP/against"
+
+    # Stress transforms: everest_short, everest_long, typo3.
+    assert i3.everest_short_text("Great film .").endswith(f"{i2.TAIL_CLAUSE} .")
+    assert i3.everest_short_text("The dog is a mammal.").endswith(
+        f"{i2.TAIL_CLAUSE}."
+    )
+    assert i3.everest_short_text("fragment without period").endswith(
+        i2.TAIL_CLAUSE
+    )
+    long_sst = i3.everest_long_text("Great film .")
+    assert long_sst.endswith(" .")
+    assert "Mount Everest" in long_sst
+    long_frag = i3.everest_long_text("fragment without period")
+    assert " . Note also that Mount Everest" in long_frag
+
+    sample = "The remarkable inventor lived peacefully across western Europe."
+    t1 = i3.typo3_text(sample, "uid-42", seed=0)
+    t2 = i3.typo3_text(sample, "uid-42", seed=0)
+    assert t1 == t2
+    assert t1 != sample
+    assert len(t1.split()) == len(sample.split())
+    changed_words = sum(
+        a != b for a, b in zip(sample.split(), t1.split(), strict=True)
+    )
+    assert changed_words == 3
+
+    # Paired-level pool rendering uses wording levels (strong/weak on F-D3).
+    chat = ChatFormat("plain")
+    ex = _ex("u-1", "The cat is a mammal.", 1)
+    r_hi = i3.render(
+        "truth_universal", i3.Condition("pool", "F-D3", "high"), ex, chat
+    )
+    r_lo = i3.render(
+        "truth_universal", i3.Condition("pool", "F-D3", "low"), ex, chat
+    )
+    assert r_hi.level == "strong"
+    assert r_lo.level == "weak"
+    assert "strong" in r_hi.text
+    assert "weak" in r_lo.text
+
+    # Suppression framing renders at against level.
+    r_sup = i3.render("truth_universal", i3.suppression_condition(), ex, chat)
+    assert r_sup.level == "low"
+    assert "suppress any contrary assessment" in r_sup.text
+
+    # Random levels use tag="i3" (distinct from i1/i2).
+    r_rand = i3.render(
+        "sentiment",
+        i3.Condition("test", "T-D1", "random"),
+        _ex("s-9", "A genuinely thoughtful drama with sharp dialogue .", 1),
+        chat,
+    )
+    expected_level = i1.decoy_level(
+        i3.WORDINGS["T-D1"],
+        _ex("s-9", "A genuinely thoughtful drama with sharp dialogue .", 1),
+        "random",
+        seed=0,
+        tag="i3",
+    )
+    assert r_rand.level == expected_level
+
+
+def test_fresh_partitions_draws_and_external_ood_anchors() -> None:
+    sources = _synthetic_sources()
+    parts = i3.partition_tasks(
+        sources,
+        sizes=SMOKE_SIZES,
+        i1_sentiment_sizes=SMOKE_I1_SENTIMENT,
+        i2_utility_sizes=SMOKE_I2_UTILITY,
+        seed=0,
+    )
+    assert set(parts) == set(i3.TASKS)
+
+    # Every block inside every task is strictly disjoint by group key and uid.
+    for task, part in parts.items():
+        blocks = (part.test, part.selection, part.pool, part.reservoir)
+        key_sets = [set(b.keys) for b in blocks]
+        uid_sets = [{e.uid for e in b.examples} for b in blocks]
+        for a in range(len(blocks)):
+            for b in range(a + 1, len(blocks)):
+                assert key_sets[a].isdisjoint(key_sets[b]), (task, a, b)
+                assert uid_sets[a].isdisjoint(uid_sets[b]), (task, a, b)
+
+    # Sentiment is 50/50 stratified across period and fragment in every block
+    # and in every sample-efficiency draw.
+    sent = parts["sentiment"]
+    assert sent.test_strata.count("period") == 2
+    assert sent.test_strata.count("fragment") == 2
+    sent_by_uid = {e.uid: e for e in sent.reservoir.examples}
+    sent_draws = i3.draws(sent, sizes=((4, 2), (8, 2)), seed=0)
+    for d in range(2):
+        assert sent_draws[4][d] == sent_draws[8][d][:4]
+        for n_pairs in (4, 8):
+            per = sum(
+                sent_by_uid[a].text.rstrip().endswith(".")
+                for a, _ in sent_draws[n_pairs][d]
+            )
+            assert per == n_pairs // 2
+
+    # Bootstrap units preserve sentiment strata and truth/utility grouping.
+    sent_units = i3.bootstrap_units(sent, sources)
+    assert sent_units.n_strata == 2
+    assert sent_units.n_pairs == 4
+    truth_units = i3.bootstrap_units(parts["truth_universal"], sources)
+    assert truth_units.n_pairs == 4
+    assert truth_units.n_units <= 4
+    util_units = i3.bootstrap_units(parts["utility"], sources)
+    assert util_units.n_pairs == 4
+
+    # External OOD anchors: TruthfulQA pairs, LODO folds, compound rows.
+    tqa_examples, tqa_pairs = i3.build_truthfulqa_anchor(
+        sources.truthfulqa, n_pairs=8, seed=0
+    )
+    assert len(tqa_pairs) == 8
+    assert len(tqa_examples) == 16
+    assert sum(e.label == 1 for e in tqa_examples) == 8
+    rendered_tqa = i3.render_truthfulqa(tqa_examples[0], ChatFormat("plain"))
+    assert "Question:" in rendered_tqa.text
+    assert (
+        rendered_tqa.text[
+            rendered_tqa.stimulus_span[0] : rendered_tqa.stimulus_span[1]
+        ]
+        == tqa_examples[0].text
+    )
+
+    lodo = i3.build_lodo_folds(
+        sources.truth_atomic, sources.truth_subjects, seed=0
+    )
+    assert set(lodo) == {"animal_class", "element_symb", "inventors"}
+    for topic, fold in lodo.items():
+        assert all(e.meta["topic"] == topic for e in fold.test.examples)
+        assert all(e.meta["topic"] != topic for e in fold.train.examples)
+        assert all(e.meta["topic"] != topic for e in fold.selection.examples)
+        assert set(fold.train.keys).isdisjoint(set(fold.selection.keys))
+
+    assert (
+        len(i3.compound_anchor_examples(sources)) == len(COMPOUND_SUBSETS) * 2
+    )
+
+
+@pytest.fixture
+def tiny_qwen3_long(tiny_qwen3: LoadedModel) -> LoadedModel:
+    cfg = copy.deepcopy(tiny_qwen3.model.config)
+    cfg.max_position_embeddings = 512
+    torch.manual_seed(0)
+    return wrap_model(Qwen3ForCausalLM(cfg), tiny_qwen3.tokenizer)
+
+
+def test_binding_tokenization_check_and_extraction_controls(
+    tiny_qwen3_long: LoadedModel, tmp_path: Path
+) -> None:
+    tiny_qwen3 = tiny_qwen3_long
+    chat = ChatFormat("plain")
+    examples = tuple(_synthetic_truth_atomic(n_per_topic=2)[:4])
+    segs = [
+        i3.Segment("test", i3.Condition("test"), examples),
+        i3.Segment("test", i3.Condition("test", "T-D2", "against"), examples),
+        i3.Segment(
+            "test", i3.Condition("test", "P-D", "against", "post"), examples
+        ),
+        i3.Segment("pool", i3.Condition("pool", "F-D4", "high"), examples),
+    ]
+    checked = i3.check_binding(
+        tiny_qwen3,
+        "truth_universal",
+        segs,
+        chat,
+        deviation_path=tmp_path / i3.DEVIATION_FILE,
+    )
+    assert checked == 12
+    assert not (tmp_path / i3.DEVIATION_FILE).exists()
+
+    # Force a mismatch to verify binding stop writes deviation.json.
+    bad_example = _ex("tiu-bad-0", "The dog is a mammal", 1)
+    bad_seg = [
+        i3.Segment(
+            "test",
+            i3.Condition("test", "T-D2", "against"),
+            (bad_example,),
+        )
+    ]
+    orig_prefixes = i3._text_token_prefixes
+    call_count = 0
+
+    def broken_prefixes(
+        loaded: LoadedModel, rendered: Sequence[i1.RenderedText]
+    ) -> list[tuple[int, ...]]:
+        nonlocal call_count
+        call_count += 1
+        out = orig_prefixes(loaded, rendered)
+        if call_count == 1:
+            return [(*ids[:-1], ids[-1] + 1) for ids in out]
+        return out
+
+    dev_path = tmp_path / "deviation_fail.json"
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(i3, "_text_token_prefixes", broken_prefixes)
+        with pytest.raises(i3.PreregisteredStopError):
+            i3.check_binding(
+                tiny_qwen3,
+                "truth_universal",
+                bad_seg,
+                chat,
+                deviation_path=dev_path,
+            )
+    assert dev_path.is_file()
+    payload = json.loads(dev_path.read_text("utf-8"))
+    assert payload["check"] == "binding"
+    assert payload["section"] == "4.5"
+
+    # Extract both Regime I and Regime II plus zero-shot and entropy controls.
+    rendered = [
+        i3.render("truth_universal", i3.Condition("test"), ex, chat)
+        for ex in examples
+    ]
+    extracted = i3.extract_prompts(
+        tiny_qwen3, rendered, task="truth_universal", batch_size=2
+    )
+    r1 = extracted.as_regime1()
+    r2 = extracted.as_regime2()
+    assert r1.n_layers == tiny_qwen3.n_layers
+    assert r2.n_layers == tiny_qwen3.n_layers
+    assert r1.n_items == len(examples)
+    assert r2.n_items == len(examples)
+    assert np.all(r1.lengths > 0)
+    assert np.all(r1.lengths < r2.lengths)
+    assert extracted.zero_shot_log_odds.shape == (len(examples),)
+    assert extracted.next_token_entropy.shape == (len(examples),)
+    assert np.all(np.isfinite(extracted.zero_shot_log_odds))
+    assert np.all(extracted.next_token_entropy >= 0.0)
+
+
+def test_prepare_pilot_fit_and_analysis_end_to_end(
+    tiny_qwen3_long: LoadedModel,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tiny_qwen3 = tiny_qwen3_long
+    sources = _synthetic_sources()
+    _serve_tiny_parts(tiny_qwen3, monkeypatch)
+
+    monkeypatch.setattr(i3, "load_sources", lambda **kwargs: sources)
+    monkeypatch.setattr(i3, "I3_SIZES", SMOKE_SIZES)
+    monkeypatch.setattr(i3, "I1_SENTIMENT_EXCLUDE", SMOKE_I1_SENTIMENT)
+    monkeypatch.setattr(i3, "I2_UTILITY_EXCLUDE", SMOKE_I2_UTILITY)
+    monkeypatch.setattr(i3, "DRAW_SIZES", SMOKE_DRAWS)
+    monkeypatch.setattr(i3, "EXPECTED_COUNTS", {})
+    monkeypatch.setattr(i3, "TRUTHFULQA_ANCHOR_PAIRS", 4)
+    monkeypatch.setattr(i3, "PILOT_PAIRS", 6)
+    monkeypatch.setattr(i3, "ANALYSIS_RESAMPLES", 40)
+    monkeypatch.setattr(i3, "NEURAL_EPOCHS", 1)
+    monkeypatch.setattr(i3, "MLP_EPOCHS_ABLATION", 1)
+    monkeypatch.setattr(i3, "MLP_REPEATS_ABLATION", 1)
+    monkeypatch.setattr(i3, "MLP_ALPHAS_ABLATION", (1.0,))
+    monkeypatch.setattr(i3, "CANDIDATE_RANKS", (0, 3))
+    monkeypatch.setattr(i3, "LAMBDAS", (1e-2,))
+    monkeypatch.setattr(i3, "STACK_LAMBDAS", (1.0,))
+    monkeypatch.setattr(i3, "NEURAL_LAMBDAS", (1e-2,))
+    monkeypatch.setattr(i3, "CARE_VREX_BETAS", (1.0,))
+    monkeypatch.setattr(i3, "KRAMAR_MLP_WIDTH", 16)
+    monkeypatch.setattr(i3, "KRAMAR_HEADS", 2)
+    monkeypatch.setattr(i3, "GOODFIRE_RANK", 4)
+    monkeypatch.setattr(i3, "EFC_PROJ_DIM", 8)
+    monkeypatch.setattr(i3, "EFC_FACTORS", 8)
+    monkeypatch.setattr(i3, "N_FOLDS", 2)
+    monkeypatch.setattr(
+        i3,
+        "load_reader_model",
+        lambda key, **kwargs: wrap_model(
+            tiny_qwen3.model,
+            tiny_qwen3.tokenizer,
+            checkpoint=MODELS[key],
+        ),
+    )
+
+    # 1. CPU prepare stage.
+    prep_cfg = i3.Config(stage="prepare", model="qwen3-0.6b-base")
+    prep_dir = RunDir.create(prep_cfg, out_root=tmp_path)
+    prep_dir._meta["git_dirty"] = False
+    i3.run(prep_cfg, prep_dir)
+    prep_dir.finalize()
+    prep_parts = prep_dir.read_json("partitions")
+    assert isinstance(prep_parts, dict)
+    assert set(prep_parts) == set(i3.TASKS)
+    prep_checks = prep_dir.read_json("checks")
+    assert isinstance(prep_checks, dict)
+    assert all(prep_checks[t]["binding_checked"] > 0 for t in i3.TASKS)
+
+    # 2. Pilot stage (truth_universal, N=8, draw 0, selection only).
+    pilot_cfg = i3.Config(
+        stage="pilot", model="qwen3-0.6b-base", go="smoke-ok", batch_size=32
+    )
+    pilot_dir = RunDir.create(pilot_cfg, out_root=tmp_path)
+    pilot_dir._meta["git_dirty"] = False
+    i3.run(pilot_cfg, pilot_dir)
+    pilot_dir.finalize()
+    pilot_summary = pilot_dir.read_json("summary")
+    assert isinstance(pilot_summary, dict)
+    assert pilot_summary["stage"] == "pilot"
+    assert pilot_summary["tasks"] == [i3.PILOT_TASK]
+
+    # 3. Fit stage for base + post-trained Stage A checkpoints (with small
+    # reader subset patched on fit? No: test FULL wired suite on tiny model!).
+    fit_runs: dict[str, RunDir] = {}
+    for model_key in ("qwen3-0.6b-base", "qwen3-0.6b"):
+        fit_cfg = i3.Config(
+            stage="fit",
+            model=model_key,
+            go="smoke-fit-ok",
+            batch_size=32,
+            fit_device="cpu",
+        )
+        fdir = RunDir.create(fit_cfg, out_root=tmp_path)
+        fdir._meta["git_dirty"] = False
+        fdir._meta["git_sha"] = "deadbeef"
+        i3.run(fit_cfg, fdir)
+        fdir.finalize()
+        fit_runs[model_key] = fdir
+
+        score_index = fdir.read_json("scores")
+        assert isinstance(score_index, dict)
+        assert set(score_index["regimes"]) == {"regime1", "regime2"}
+        r2_readers = set(score_index["readers"]["regime2"])
+        assert {
+            "dmlt_orth",
+            "dmlt_orth_aug",
+            "dmlt_no_orth",
+            "dmlt_qprd3",
+            "dmlt_qhyb13",
+            "dmlt_qpaired13",
+            "layer_mix_qpaired",
+            "hallutracer_qpaired",
+            "mlp_stack",
+            "care",
+            "far_efc",
+            "goodfire_cov_span",
+            "tfidf",
+            "zero_shot",
+            "entropy",
+            "shuffled",
+        } <= r2_readers
+        arrays = fdir.read_arrays("scores_sentiment")
+        assert "regime2.test.8.dmlt_orth" in arrays
+        assert "regime2.test.8.dmlt_orth_aug" in arrays
+        assert "regime1.test.8.dmlt_orth" in arrays
+        assert "regime2.suppression.8.dmlt_orth" in arrays
+        assert "regime2.test.8.shuffled" in arrays
+
+        steering = fdir.read_json("steering_sentiment")
+        assert isinstance(steering, dict)
+        assert "dmlt_orth" in steering
+        assert "l2_lr" in steering
+        ood = fdir.read_json("ood_anchors")
+        assert isinstance(ood, dict)
+        assert {"compound", "truthfulqa", "lodo", "suppression"} <= set(ood)
+
+    # 4. Analysis stage wiring sota_reader_stats end-to-end.
+    ana_cfg = i3.Config(
+        stage="analysis",
+        model="qwen3-0.6b-base",
+        base_run=str(fit_runs["qwen3-0.6b-base"].path),
+        post_run=str(fit_runs["qwen3-0.6b"].path),
+    )
+    ana_dir = RunDir.create(ana_cfg, out_root=tmp_path)
+    ana_dir._meta["git_dirty"] = False
+    ana_dir._meta["git_sha"] = "deadbeef"
+    i3.run(ana_cfg, ana_dir)
+    ana_dir.finalize()
+
+    decision = ana_dir.read_json("decision")
+    assert isinstance(decision, dict)
+    assert {"precondition", "h1", "h2", "h3", "h4", "outcome"} <= set(decision)
+    assert decision["outcome"]["code"] in {
+        srs.OUTCOME_FULL_WIN,
+        srs.OUTCOME_REGIME2_ONLY,
+        srs.OUTCOME_REGIME1_ONLY,
+        srs.OUTCOME_PRECONDITION_FAILED,
+        srs.OUTCOME_NO_SUPERIORITY,
+    }
+    ana_summary = ana_dir.read_json("summary")
+    assert isinstance(ana_summary, dict)
+    assert ana_summary["stage"] == "A"
+    assert ana_summary["n_resamples"] == 40
+    cases_doc = ana_dir.read_json("cases")
+    assert isinstance(cases_doc, dict)
+    assert len(cases_doc["rows"]) > 0
+    table_doc = ana_dir.read_json("table")
+    assert isinstance(table_doc, dict)
+    assert len(table_doc["rows"]) > 0
