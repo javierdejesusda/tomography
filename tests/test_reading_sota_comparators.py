@@ -3,8 +3,10 @@ import pytest
 import torch
 
 from tomography.reading import sota_comparators
+from tomography.reading.dmlt_orth import OrthogonalBasis
 from tomography.reading.dmlt_orth import TokenSequences
 from tomography.reading.dmlt_orth import build_paired_subspace
+from tomography.reading.dmlt_orth import fit_layer_standardizer
 from tomography.reading.metrics import auroc
 from tomography.reading.sota_comparators import (
     calibrate_false_positive_threshold,
@@ -730,3 +732,196 @@ def test_neural_comparators_chunked_grad_accumulation_matches_full_batch() -> (
             fit_full.report_scores[0],
             atol=1e-4,
         ), fit_full.name
+
+
+def test_inplace_standardize_and_project_match_reference() -> None:
+    tr_s, _, _, _, sel_s, _, _, _ = _make_synthetic_dataset(
+        seed=31,
+        n_layers=6,
+        d_model=10,
+        n_train_pairs=10,
+        n_sel_pairs=6,
+        n_test_pairs=4,
+        n_renderings=2,
+        min_len=3,
+        max_len=8,
+    )
+    std = fit_layer_standardizer(tr_s, np.arange(0, tr_s.n_items, 2))
+    raw_last = tr_s.last_tokens()
+    ref_std = std.transform_array(raw_last)
+
+    buf_std = raw_last.copy()
+    got_std = sota_comparators._transform_array_inplace(std, buf_std)
+    assert got_std is buf_std
+    np.testing.assert_allclose(got_std, ref_std, atol=1e-12, rtol=1e-12)
+
+    pool_high = np.zeros((6, 8, 2, 10))
+    pool_low = np.zeros_like(pool_high)
+    pool_high[:, :, 0, 1] = 3.0
+    pool_low[:, :, 0, 1] = -3.0
+    basis = build_paired_subspace(pool_high, pool_low, np.ones(6), max_rank=2)
+    ref_proj = basis.project_array(ref_std)
+
+    buf_proj = ref_std.copy()
+    got_proj = sota_comparators._project_array_inplace(basis, buf_proj)
+    assert got_proj is buf_proj
+    np.testing.assert_allclose(got_proj, ref_proj, atol=1e-12, rtol=1e-12)
+
+    empty_basis = OrthogonalBasis.empty(6, 10)
+    buf_empty = ref_std.copy()
+    got_empty = sota_comparators._project_array_inplace(empty_basis, buf_empty)
+    assert got_empty is buf_empty
+    np.testing.assert_allclose(got_empty, ref_std, atol=1e-12, rtol=1e-12)
+
+    with pytest.raises(ValueError, match="float64"):
+        sota_comparators._transform_array_inplace(
+            std,
+            tr_s.last_tokens_f32(),  # type: ignore[arg-type]
+        )
+    with pytest.raises(ValueError, match="float64"):
+        sota_comparators._project_array_inplace(
+            basis,
+            tr_s.last_tokens_f32(),  # type: ignore[arg-type]
+        )
+
+    std_no_raw, raw_none, tr_std, sel_std = (
+        sota_comparators._standardize_last_tokens(
+            tr_s, sel_s, 2, return_raw=False
+        )
+    )
+    assert raw_none is None
+    np.testing.assert_allclose(
+        tr_std, std_no_raw.transform_array(tr_s.last_tokens()), atol=1e-12
+    )
+    np.testing.assert_allclose(
+        sel_std, std_no_raw.transform_array(sel_s.last_tokens()), atol=1e-12
+    )
+
+    _, raw_none_b, tr_proj, sel_proj = (
+        sota_comparators._standardize_last_tokens(
+            tr_s, sel_s, 2, basis=basis, return_raw=False
+        )
+    )
+    assert raw_none_b is None
+    np.testing.assert_allclose(tr_proj, ref_proj, atol=1e-12, rtol=1e-12)
+    np.testing.assert_allclose(
+        sel_proj,
+        basis.project_array(std_no_raw.transform_array(sel_s.last_tokens())),
+        atol=1e-12,
+        rtol=1e-12,
+    )
+
+    std_raw, raw_f32, tr_from_raw, sel_from_raw = (
+        sota_comparators._standardize_last_tokens(
+            tr_s, sel_s, 2, basis=basis, return_raw=True
+        )
+    )
+    assert raw_f32 is not None
+    assert raw_f32.dtype == np.float32
+    np.testing.assert_array_equal(raw_f32, tr_s.last_tokens_f32())
+    np.testing.assert_allclose(
+        tr_from_raw,
+        basis.project_array(std_raw.transform_array(raw_f32)),
+        atol=1e-12,
+        rtol=1e-12,
+    )
+    np.testing.assert_allclose(sel_from_raw, sel_proj, atol=1e-12, rtol=1e-12)
+
+
+def test_logistic_stack_layer_chunk_parity_and_validation() -> None:
+    tr_s, tr_y, tr_p, tr_t, sel_s, sel_y, test_s, _ = _make_synthetic_dataset(
+        seed=37,
+        n_layers=6,
+        d_model=10,
+        n_train_pairs=12,
+        n_sel_pairs=8,
+        n_test_pairs=8,
+        n_renderings=2,
+        min_len=4,
+        max_len=10,
+    )
+    fit_chunk1 = fit_logistic_stack(
+        tr_s,
+        tr_y,
+        tr_p,
+        tr_t,
+        sel_s,
+        sel_y,
+        n_train_renderings=2,
+        n_sel_conditions=2,
+        reports=[(test_s, 2)],
+        lambdas=(1e-2, 1e-1),
+        n_folds=3,
+        fold_seed=0,
+        layer_chunk=1,
+    )
+    fit_all = fit_logistic_stack(
+        tr_s,
+        tr_y,
+        tr_p,
+        tr_t,
+        sel_s,
+        sel_y,
+        n_train_renderings=2,
+        n_sel_conditions=2,
+        reports=[(test_s, 2)],
+        lambdas=(1e-2, 1e-1),
+        n_folds=3,
+        fold_seed=0,
+        layer_chunk=6,
+    )
+    fit_auto = fit_logistic_stack(
+        tr_s,
+        tr_y,
+        tr_p,
+        tr_t,
+        sel_s,
+        sel_y,
+        n_train_renderings=2,
+        n_sel_conditions=2,
+        reports=[(test_s, 2)],
+        lambdas=(1e-2, 1e-1),
+        n_folds=3,
+        fold_seed=0,
+    )
+    for cand in (fit_chunk1, fit_auto):
+        assert cand.params == fit_all.params
+        np.testing.assert_allclose(
+            cand.criterion, fit_all.criterion, atol=1e-12, rtol=1e-12
+        )
+        np.testing.assert_allclose(
+            cand.select_scores, fit_all.select_scores, atol=1e-12, rtol=1e-12
+        )
+        np.testing.assert_allclose(
+            cand.report_scores[0],
+            fit_all.report_scores[0],
+            atol=1e-12,
+            rtol=1e-12,
+        )
+        assert cand.layer_weights is not None
+        assert fit_all.layer_weights is not None
+        np.testing.assert_allclose(
+            cand.layer_weights, fit_all.layer_weights, atol=1e-12, rtol=1e-12
+        )
+        np.testing.assert_allclose(
+            cand.score_sequences(test_s),
+            fit_all.score_sequences(test_s),
+            atol=1e-12,
+            rtol=1e-12,
+        )
+
+    with pytest.raises(ValueError, match="layer_chunk"):
+        fit_logistic_stack(
+            tr_s,
+            tr_y,
+            tr_p,
+            tr_t,
+            sel_s,
+            sel_y,
+            n_train_renderings=2,
+            n_sel_conditions=2,
+            lambdas=(1e-2,),
+            n_folds=3,
+            fold_seed=0,
+            layer_chunk=0,
+        )

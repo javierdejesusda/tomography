@@ -33,12 +33,14 @@ from tomography.reading.dmlt_orth import LAMBDAS
 from tomography.reading.dmlt_orth import N_FOLDS
 from tomography.reading.dmlt_orth import SCORE_CHUNK_ITEMS
 from tomography.reading.dmlt_orth import SLACK
+from tomography.reading.dmlt_orth import Float32Array
 from tomography.reading.dmlt_orth import Float64Array
 from tomography.reading.dmlt_orth import FloatArray
 from tomography.reading.dmlt_orth import IntArray
 from tomography.reading.dmlt_orth import LayerStandardizer
 from tomography.reading.dmlt_orth import OrthogonalBasis
 from tomography.reading.dmlt_orth import TokenSequences
+from tomography.reading.dmlt_orth import _resolve_layer_chunk
 from tomography.reading.dmlt_orth import fit_l2_logistic_weights
 from tomography.reading.dmlt_orth import fit_layer_standardizer
 from tomography.reading.dmlt_orth import trajectory_stats
@@ -195,20 +197,61 @@ def _fit_clean_standardizer(
     return fit_layer_standardizer(train_seqs, clean_idx)
 
 
+def _transform_array_inplace(
+    std: LayerStandardizer, arr: Float64Array
+) -> Float64Array:
+    """Standardizes `(L, ..., d)` float64 activations in place per layer."""
+    if arr.dtype != np.float64:
+        raise ValueError(f"arr must be float64, got {arr.dtype}")
+    if arr.ndim < 2 or arr.shape[0] != std.mean.shape[0]:
+        raise ValueError(
+            f"arr shape {arr.shape} disagrees with {std.mean.shape[0]} layers"
+        )
+    extra = (1,) * (arr.ndim - 2)
+    for layer in range(arr.shape[0]):
+        arr[layer] -= std.mean[layer].reshape(*extra, std.mean.shape[1])
+        arr[layer] /= std.rms[layer]
+    return arr
+
+
+def _project_array_inplace(
+    basis: OrthogonalBasis, arr: Float64Array
+) -> Float64Array:
+    """Projects out `Q_l` in place per layer on `(L, ..., d)` float64."""
+    if arr.dtype != np.float64:
+        raise ValueError(f"arr must be float64, got {arr.dtype}")
+    if arr.ndim < 2 or arr.shape[0] != basis.n_layers:
+        raise ValueError(
+            f"arr shape {arr.shape} disagrees with {basis.n_layers} layers"
+        )
+    for layer, q in enumerate(basis.bases):
+        if q.shape[1] > 0:
+            arr[layer] -= (arr[layer] @ q) @ q.T
+    return arr
+
+
 def _standardize_last_tokens(
     train_seqs: TokenSequences,
     select_seqs: TokenSequences,
     n_train_renderings: int,
     basis: OrthogonalBasis | None = None,
-) -> tuple[LayerStandardizer, Float64Array, Float64Array, Float64Array]:
+    *,
+    return_raw: bool = False,
+) -> tuple[LayerStandardizer, Float32Array | None, Float64Array, Float64Array]:
     """Fits clean standardizer and returns standardized last tokens only."""
     std = _fit_clean_standardizer(train_seqs, n_train_renderings)
-    raw_tr_last = train_seqs.last_tokens()
-    tr_last = std.transform_array(raw_tr_last)
-    sel_last = std.transform_array(select_seqs.last_tokens())
+    raw_tr_last: Float32Array | None
+    if return_raw:
+        raw_tr_last = train_seqs.last_tokens_f32()
+        tr_last = np.array(raw_tr_last, dtype=np.float64)
+    else:
+        raw_tr_last = None
+        tr_last = train_seqs.last_tokens()
+    _transform_array_inplace(std, tr_last)
+    sel_last = _transform_array_inplace(std, select_seqs.last_tokens())
     if basis is not None:
-        tr_last = basis.project_array(tr_last)
-        sel_last = basis.project_array(sel_last)
+        _project_array_inplace(basis, tr_last)
+        _project_array_inplace(basis, sel_last)
     return std, raw_tr_last, tr_last, sel_last
 
 
@@ -330,6 +373,8 @@ def _fit_per_layer_anchor_lr(
     n_sel_conditions: int,
     lambdas: Sequence[float],
     device: str,
+    *,
+    layer_chunk: int | None = None,
 ) -> tuple[
     Float64Array,
     Float64Array,
@@ -343,7 +388,12 @@ def _fit_per_layer_anchor_lr(
     n_sel = int(select_labels.size)
     lam_arr = np.asarray(lambdas, dtype=np.float64)
     grid_w, grid_b = fit_l2_logistic_weights(
-        tr_last, row_labels, lam_arr, per_layer=False, device=device
+        tr_last,
+        row_labels,
+        lam_arr,
+        per_layer=False,
+        device=device,
+        layer_chunk=layer_chunk,
     )
     sel_grid = (
         np.einsum("lnd,lgd->lgn", sel_last, grid_w) + grid_b[:, :, None]
@@ -421,6 +471,7 @@ def fit_l2_lr(
             device,
         )
     )
+    del tr_last
     layer = pick_layer(crit_best, lam_best)
     w_raw, b_raw = _fold_single_layer(
         std, basis, layer, w_best[layer], float(b_best[layer])
@@ -481,9 +532,16 @@ def fit_diff_mean(
         train_seqs, select_seqs, n_train_renderings
     )
     row_y = np.repeat(y_tr, n_train_renderings)
-    directions = tr_last[:, row_y == 1, :].mean(axis=1) - tr_last[
-        :, row_y == 0, :
-    ].mean(axis=1)
+    pos_mask = row_y == 1
+    neg_mask = row_y == 0
+    directions = np.empty(
+        (train_seqs.n_layers, train_seqs.d_model), dtype=np.float64
+    )
+    for layer_i in range(train_seqs.n_layers):
+        directions[layer_i] = tr_last[layer_i, pos_mask, :].mean(
+            axis=0
+        ) - tr_last[layer_i, neg_mask, :].mean(axis=0)
+    del tr_last
     sel_scores = np.einsum("lnd,ld->ln", sel_last, directions).reshape(
         train_seqs.n_layers, y_sel.size, n_sel_conditions
     )
@@ -608,6 +666,7 @@ def fit_layer_mix(
             device,
         )
     )
+    del tr_last
     n_layers = train_seqs.n_layers
     k_win = min(window, n_layers)
     best_start = max(
@@ -693,6 +752,7 @@ def fit_hallutracer(
             device,
         )
     )
+    del tr_last
     means, scales = _layer_logit_stats(tr_scores)
     sel_std = (sel_scores - means[:, None, None]) / scales[:, None, None]
     sel_avg = sel_std.mean(axis=0)
@@ -727,6 +787,7 @@ def fit_logistic_stack(
     lambdas: Sequence[float] = LAMBDAS,
     n_folds: int = N_FOLDS,
     fold_seed: int = 0,
+    layer_chunk: int | None = None,
     device: str = "cpu",
 ) -> ComparatorFit:
     """Fits `logistic + stack_lr` (Nordby et al. 2026) at the anchor token.
@@ -744,10 +805,15 @@ def fit_logistic_stack(
         lambdas: Per-layer and stacker L2 penalty grid.
         n_folds: Cross-fitting fold count.
         fold_seed: Seed for `cluster_pair_folds`.
+        layer_chunk: Optional maximum layers solved simultaneously per chunk.
+            When None, adapts to keep each chunk within `LOGISTIC_CHUNK_BYTES`.
         device: Torch device.
 
     Returns:
         Fitted `ComparatorFit` named `"logistic_stack"`.
+
+    Raises:
+        ValueError: If `layer_chunk` is less than 1 or input shapes disagree.
     """
     y_tr, y_sel = _check_seq_inputs(
         train_seqs,
@@ -758,9 +824,12 @@ def fit_logistic_stack(
         n_sel_conditions,
         reports,
     )
+    if layer_chunk is not None and layer_chunk < 1:
+        raise ValueError(f"layer_chunk must be >= 1, got {layer_chunk}")
     std, raw_tr_last, tr_last, sel_last = _standardize_last_tokens(
-        train_seqs, select_seqs, n_train_renderings
+        train_seqs, select_seqs, n_train_renderings, return_raw=True
     )
+    assert raw_tr_last is not None
     row_y = np.repeat(y_tr, n_train_renderings)
     w_best, b_best, lam_best, _, _, sel_layer = _fit_per_layer_anchor_lr(
         tr_last,
@@ -770,9 +839,12 @@ def fit_logistic_stack(
         n_sel_conditions,
         lambdas,
         device,
+        layer_chunk=layer_chunk,
     )
+    del tr_last
 
     n_layers = train_seqs.n_layers
+    d_model = train_seqs.d_model
     oof = np.empty((row_y.size, n_layers), dtype=np.float64)
     folds = mr.cluster_pair_folds(
         pair_matrix(pairs), texts, n_folds=n_folds, seed=fold_seed
@@ -784,12 +856,36 @@ def fit_logistic_stack(
             held_t[:, None] * n_train_renderings + offsets[None, :]
         ).ravel()
         f_std = fit_layer_standardizer(train_seqs, fit_t * n_train_renderings)
-        f_tr = f_std.transform_array(raw_tr_last[:, fit_r, :])
-        f_he = f_std.transform_array(raw_tr_last[:, held_r, :])
-        fw, fb = fit_l2_logistic_weights(
-            f_tr, row_y[fit_r], lam_best, per_layer=True, device=device
+        eff_chunk = _resolve_layer_chunk(
+            n_layers, int(fit_r.size), d_model, 8, layer_chunk
         )
-        oof[held_r] = (np.einsum("lnd,ld->ln", f_he, fw) + fb[:, None]).T
+        for c_start in range(0, n_layers, eff_chunk):
+            c_end = min(c_start + eff_chunk, n_layers)
+            k_c = c_end - c_start
+            f_tr = np.empty((k_c, fit_r.size, d_model), dtype=np.float64)
+            f_he = np.empty((k_c, held_r.size, d_model), dtype=np.float64)
+            for pos, layer_i in enumerate(range(c_start, c_end)):
+                mu_l = f_std.mean[layer_i]
+                rms_l = f_std.rms[layer_i]
+                f_tr[pos] = raw_tr_last[layer_i, fit_r, :]
+                f_tr[pos] -= mu_l
+                f_tr[pos] /= rms_l
+                f_he[pos] = raw_tr_last[layer_i, held_r, :]
+                f_he[pos] -= mu_l
+                f_he[pos] /= rms_l
+            fw, fb = fit_l2_logistic_weights(
+                f_tr,
+                row_y[fit_r],
+                lam_best[c_start:c_end],
+                per_layer=True,
+                device=device,
+                layer_chunk=eff_chunk,
+            )
+            oof[held_r, c_start:c_end] = (
+                np.einsum("lnd,ld->ln", f_he, fw) + fb[:, None]
+            ).T
+            del f_tr, f_he
+    del raw_tr_last
 
     oof_mean = np.asarray(oof.mean(axis=0), dtype=np.float64)
     oof_dev = np.asarray(oof.std(axis=0), dtype=np.float64)
@@ -1024,10 +1120,11 @@ def fit_attention_probe(
 
     # Mean-token L2 LR provides a non-zero initial value head so queries get
     # immediate non-zero gradients instead of stalling at the zero saddle.
-    tr_mean_std = std.transform_array(train_seqs.mean_tokens())
+    tr_mean_std = _transform_array_inplace(std, train_seqs.mean_tokens())
     init_w, init_b = fit_l2_logistic_weights(
         tr_mean_std, row_y, (1e-2,), per_layer=False, device=device
     )
+    del tr_mean_std
 
     def score_batch(
         x: torch.Tensor,
@@ -1858,10 +1955,11 @@ def fit_goodfire_rolling_max(
     std = _fit_clean_standardizer(train_seqs, n_train_renderings)
     row_y = np.repeat(y_tr, n_train_renderings)
     lam_arr = np.asarray(lambdas, dtype=np.float64)
-    tr_mean_std = std.transform_array(train_seqs.mean_tokens())
+    tr_mean_std = _transform_array_inplace(std, train_seqs.mean_tokens())
     grid_w, grid_b = fit_l2_logistic_weights(
         tr_mean_std, row_y, lam_arr, per_layer=False, device=device
     )
+    del tr_mean_std
     n_layers = train_seqs.n_layers
     w_raw_grid = np.asarray(grid_w / std.rms[:, None, None], dtype=np.float64)
     b_raw_grid = np.asarray(
