@@ -1111,3 +1111,134 @@ def test_fit_stage_streaming_cleanup_and_pilot_clean_only(
     assert dir_chunked.read_json("ood_anchors") == dir_full.read_json(
         "ood_anchors"
     )
+
+
+def test_fit_stage_phase_split_disk_footprint_and_mmap_tracking(
+    tiny_qwen3_long: LoadedModel,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 1. Dict-based memmap tracking closes and removes released handles.
+    mm_dir = tmp_path / "mmap_track"
+    mm_dir.mkdir()
+    mm_path = mm_dir / "sample.dat"
+    mm = np.memmap(mm_path, dtype=np.float32, mode="w+", shape=(2, 3))
+    tracked: dict[int, Any] = {}
+    i3._track_mmap(tracked, mm)
+    assert id(mm) in tracked
+    i3._release_mmap(tracked, mm)
+    assert tracked == {}
+    del mm
+    gc.collect()
+    mm_path.unlink()
+    assert not mm_path.exists()
+
+    # 2. Phase 1/2 split: no upfront tr_0..7.dat, and both tr_clean.dat and
+    # sel_*.dat are unlinked before tr_aug_draw.dat is created.
+    sources = _synthetic_sources()
+    _patch_fast_i3(tiny_qwen3_long, sources, monkeypatch)
+    monkeypatch.setattr(i3, "TASKS", ("truth_universal",))
+    monkeypatch.setattr(
+        i3, "DRAW_SIZES", {**SMOKE_DRAWS, "truth_universal": ((4, 1), (8, 1))}
+    )
+    monkeypatch.setattr(
+        i3,
+        "CLEAN_READERS",
+        ("dmlt_orth", "l2_lr", "tfidf", "zero_shot", "entropy", "shuffled"),
+    )
+    monkeypatch.setattr(
+        i3,
+        "AUG_READERS",
+        ("dmlt_orth_aug", "l2_lr_aug", "care", "tfidf_aug"),
+    )
+
+    scratch_root = tmp_path / "phase_scratch"
+    scratch_root.mkdir()
+    orig_tempdir = tempfile.TemporaryDirectory
+
+    def tracked_tempdir(**kwargs: Any) -> tempfile.TemporaryDirectory[str]:
+        kwargs["dir"] = scratch_root
+        return orig_tempdir(**kwargs)
+
+    monkeypatch.setattr(tempfile, "TemporaryDirectory", tracked_tempdir)
+
+    orig_extract = i3.extract_prompts
+    orig_fit_suite = i3._fit_comparator_suite
+    seen_cache_names: list[str] = []
+    before_aug_extract_files: list[list[str]] = []
+    during_aug_fit_files: list[list[str]] = []
+
+    def _active_dat_names() -> list[str]:
+        return sorted(p.name for p in scratch_root.rglob("*.dat"))
+
+    def spy_extract(
+        loaded: LoadedModel,
+        rendered: Sequence[i1.RenderedText],
+        *,
+        task: str,
+        layers: Sequence[int] | None = None,
+        batch_size: int = 8,
+        cache_path: Path | None = None,
+    ) -> i3.ExtractedPrompts:
+        if cache_path is not None:
+            seen_cache_names.append(cache_path.name)
+            if cache_path.name == "tr_aug_draw.dat":
+                before_aug_extract_files.append(_active_dat_names())
+        return orig_extract(
+            loaded,
+            rendered,
+            task=task,
+            layers=layers,
+            batch_size=batch_size,
+            cache_path=cache_path,
+        )
+
+    def spy_fit_suite(**kwargs: Any) -> Any:
+        if kwargs.get("suffix") == "_aug":
+            during_aug_fit_files.append(_active_dat_names())
+        return orig_fit_suite(**kwargs)
+
+    monkeypatch.setattr(i3, "extract_prompts", spy_extract)
+    monkeypatch.setattr(i3, "_fit_comparator_suite", spy_fit_suite)
+
+    fit_cfg = i3.Config(
+        stage="fit",
+        model="qwen3-0.6b-base",
+        go="phase-split-check",
+        batch_size=4,
+        fit_device="cpu",
+    )
+    fdir = RunDir.create(fit_cfg, out_root=tmp_path)
+    fdir._meta["git_dirty"] = False
+    fdir._meta["git_sha"] = "deadbeef"
+    i3.run(fit_cfg, fdir)
+
+    assert list(scratch_root.iterdir()) == []
+    assert "tr_clean.dat" in seen_cache_names
+    assert not any(
+        name.startswith("tr_") and name[3:-4].isdigit()
+        for name in seen_cache_names
+    ), seen_cache_names
+    assert len(before_aug_extract_files) == 2
+    assert before_aug_extract_files == [
+        ["sel_packed_regime2.dat"],
+        ["sel_packed_regime2.dat"],
+    ]
+    assert during_aug_fit_files == [
+        ["sel_packed_regime2.dat", "tr_aug_draw.dat"],
+        ["sel_packed_regime2.dat", "tr_aug_draw.dat"],
+    ]
+
+    score_index = fdir.read_json("scores")
+    assert isinstance(score_index, dict)
+    assert score_index["conditions"]["truth_universal"]["training"] == [
+        c.name for c in i3.training_conditions("truth_universal")
+    ]
+    arrays = fdir.read_arrays("scores_truth_universal")
+    for size in (4, 8):
+        assert f"regime1.test.{size}.dmlt_orth" in arrays
+        assert f"regime2.test.{size}.dmlt_orth" in arrays
+        assert f"regime2.test.{size}.dmlt_orth_aug" in arrays
+        assert f"regime2.test.{size}.care" in arrays
+        assert f"regime2.test.{size}.tfidf_aug" in arrays
+    assert "regime2.test.4.shuffled" in arrays

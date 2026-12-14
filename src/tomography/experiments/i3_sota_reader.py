@@ -1611,6 +1611,17 @@ def _close_memmap(arr: Any) -> None:
         cur = getattr(cur, "base", None)
 
 
+def _track_mmap(tracked: dict[int, Any], arr: Any) -> None:
+    """Registers an active memmap-backed array by object id."""
+    tracked[id(arr)] = arr
+
+
+def _release_mmap(tracked: dict[int, Any], arr: Any) -> None:
+    """Closes a memmap-backed array and removes it from `tracked`."""
+    _close_memmap(arr)
+    tracked.pop(id(arr), None)
+
+
 @dataclass(frozen=True, eq=False)
 class ExtractedPrompts:
     """Compact single-pass per-token activations and logit controls.
@@ -3249,7 +3260,7 @@ def _run_ood_lodo(
     chunk_size = max(1, TEST_SCORE_CHUNK)
     with tempfile.TemporaryDirectory(prefix="i3_lodo_") as tmp_root:
         tmp_dir = Path(tmp_root)
-        tracked_mmaps: list[Any] = []
+        tracked_mmaps: dict[int, Any] = {}
         clean_ext: ExtractedPrompts | None = None
         try:
             clean_path = tmp_dir / "clean_all.dat"
@@ -3265,7 +3276,7 @@ def _run_ood_lodo(
                 batch_size=batch_size,
                 cache_path=clean_path,
             )
-            tracked_mmaps.append(clean_ext.full_data)
+            _track_mmap(tracked_mmaps, clean_ext.full_data)
             clean_all = clean_ext.as_regime2()
 
             for topic, fold in folds.items():
@@ -3279,13 +3290,13 @@ def _run_ood_lodo(
                     [uid_to_idx[e.uid] for e in tr_ex],
                     cache_path=tr_path,
                 )
-                tracked_mmaps.append(tr_seqs.data)
+                _track_mmap(tracked_mmaps, tr_seqs.data)
                 sel_seqs = _pack_text_major(
                     [clean_all],
                     [uid_to_idx[e.uid] for e in sel_ex],
                     cache_path=sel_path,
                 )
-                tracked_mmaps.append(sel_seqs.data)
+                _track_mmap(tracked_mmaps, sel_seqs.data)
 
                 y_tr = np.array([e.label for e in tr_ex], dtype=np.int64)
                 p_tr = np.repeat(
@@ -3320,8 +3331,8 @@ def _run_ood_lodo(
                 dmlt_scorer = _make_dmlt_scorer(fit_d)
                 lr_scorer = fit_lr.score_sequences
 
-                _close_memmap(tr_seqs.data)
-                _close_memmap(sel_seqs.data)
+                _release_mmap(tracked_mmaps, tr_seqs.data)
+                _release_mmap(tracked_mmaps, sel_seqs.data)
                 del tr_seqs, sel_seqs
                 gc.collect()
                 tr_path.unlink(missing_ok=True)
@@ -3372,8 +3383,8 @@ def _run_ood_lodo(
                 out[topic] = {"dmlt_no_orth": d_au, "l2_lr": lr_au}
         finally:
             if clean_ext is not None:
-                _close_memmap(clean_ext.full_data)
-            for mm_obj in tracked_mmaps:
+                _release_mmap(tracked_mmaps, clean_ext.full_data)
+            for mm_obj in list(tracked_mmaps.values()):
                 _close_memmap(mm_obj)
             tracked_mmaps.clear()
             clean_ext = None
@@ -3442,11 +3453,9 @@ def _fit_stage(run_dir: RunDir, config: Config, cuda: str | None) -> None:
             part = partitions[task]
             t_draws = task_plans[task]
             tr_conds = training_conditions(task)
-            active_tr_conds = (
-                tuple(c for c in tr_conds if c.name == "clean")
-                if is_pilot
-                else tr_conds
-            )
+            clean_tr_cond = tr_conds[0]
+            assert clean_tr_cond.name == "clean"
+            active_tr_conds = (clean_tr_cond,) if is_pilot else tr_conds
             sel_conds = selection_conditions(task)
             pl_conds = pool_conditions()
             ep_conds = endpoint_conditions(task)
@@ -3492,25 +3501,28 @@ def _fit_stage(run_dir: RunDir, config: Config, cuda: str | None) -> None:
 
             with tempfile.TemporaryDirectory(prefix=f"i3_{task}_") as tmp_root:
                 tmp_dir = Path(tmp_root)
-                tr_ext: dict[str, ExtractedPrompts] = {}
+                tr_clean_path_full = tmp_dir / "tr_clean.dat"
+                tr_clean_ext: ExtractedPrompts | None = None
                 sel_ext: dict[str, ExtractedPrompts] = {}
-                tracked_mmaps: list[Any] = []
+                sel_paths: list[Path] = []
+                tracked_mmaps: dict[int, Any] = {}
                 try:
-                    for ci, c in enumerate(active_tr_conds):
-                        ext = extract_prompts(
-                            loaded,
-                            [
-                                render(task, c, e, chat, seed=config.seed)
-                                for e in res_ex
-                            ],
-                            task=task,
-                            batch_size=config.batch_size,
-                            cache_path=tmp_dir / f"tr_{ci}.dat",
-                        )
-                        tr_ext[c.name] = ext
-                        tracked_mmaps.append(ext.full_data)
+                    tr_clean_ext = extract_prompts(
+                        loaded,
+                        [
+                            render(
+                                task, clean_tr_cond, e, chat, seed=config.seed
+                            )
+                            for e in res_ex
+                        ],
+                        task=task,
+                        batch_size=config.batch_size,
+                        cache_path=tr_clean_path_full,
+                    )
+                    _track_mmap(tracked_mmaps, tr_clean_ext.full_data)
 
                     for ci, c in enumerate(sel_conds):
+                        sel_c_path = tmp_dir / f"sel_{ci}.dat"
                         ext = extract_prompts(
                             loaded,
                             [
@@ -3519,10 +3531,11 @@ def _fit_stage(run_dir: RunDir, config: Config, cuda: str | None) -> None:
                             ],
                             task=task,
                             batch_size=config.batch_size,
-                            cache_path=tmp_dir / f"sel_{ci}.dat",
+                            cache_path=sel_c_path,
                         )
                         sel_ext[c.name] = ext
-                        tracked_mmaps.append(ext.full_data)
+                        sel_paths.append(sel_c_path)
+                        _track_mmap(tracked_mmaps, ext.full_data)
 
                     pool_tokens: dict[
                         str, tuple[Float64Array, Float64Array]
@@ -3556,6 +3569,16 @@ def _fit_stage(run_dir: RunDir, config: Config, cuda: str | None) -> None:
                                 axis=1,
                             )
 
+                    r_clean = (
+                        PILOT_READERS
+                        if is_pilot
+                        else tuple(
+                            r
+                            for r in CLEAN_READERS
+                            if r not in ("zero_shot", "entropy", "shuffled")
+                        )
+                    )
+
                     for regime in active_regimes:
                         pool_high, pool_low, pool_clean = _pool_tensors(
                             pool_tokens, regime
@@ -3569,7 +3592,7 @@ def _fit_stage(run_dir: RunDir, config: Config, cuda: str | None) -> None:
                                 s_seq = sel_ext[c.name].as_regime1(
                                     cache_path=r1_path
                                 )
-                                tracked_mmaps.append(s_seq.data)
+                                _track_mmap(tracked_mmaps, s_seq.data)
                             else:
                                 s_seq = sel_ext[c.name].as_regime2()
                             sel_per_cond.append(s_seq)
@@ -3578,10 +3601,13 @@ def _fit_stage(run_dir: RunDir, config: Config, cuda: str | None) -> None:
                         sel_seqs = _pack_text_major(
                             sel_per_cond, cache_path=sel_pack_path
                         )
-                        tracked_mmaps.append(sel_seqs.data)
+                        _track_mmap(tracked_mmaps, sel_seqs.data)
+                        sel_texts = _pack_texts_major(
+                            [sel_ext[c.name].texts(regime) for c in sel_conds]
+                        )
                         if sel_r1_paths:
                             for s_seq in sel_per_cond:
-                                _close_memmap(s_seq.data)
+                                _release_mmap(tracked_mmaps, s_seq.data)
                             sel_per_cond.clear()
                             gc.collect()
                             for r1_path in sel_r1_paths:
@@ -3589,34 +3615,26 @@ def _fit_stage(run_dir: RunDir, config: Config, cuda: str | None) -> None:
                         else:
                             sel_per_cond.clear()
 
-                        sel_texts = _pack_texts_major(
-                            [sel_ext[c.name].texts(regime) for c in sel_conds]
-                        )
+                        if regime == "regime2":
+                            for ext_item in sel_ext.values():
+                                _release_mmap(tracked_mmaps, ext_item.full_data)
+                            sel_ext.clear()
+                            gc.collect()
+                            for sel_c_path in sel_paths:
+                                sel_c_path.unlink(missing_ok=True)
+                            sel_paths.clear()
 
+                        assert tr_clean_ext is not None
                         tr_r1_path: Path | None = None
                         if regime == "regime1":
                             tr_r1_path = tmp_dir / "tr_clean_r1.dat"
-                            tr_clean_base = tr_ext["clean"].as_regime1(
+                            tr_clean_base = tr_clean_ext.as_regime1(
                                 cache_path=tr_r1_path
                             )
-                            tracked_mmaps.append(tr_clean_base.data)
+                            _track_mmap(tracked_mmaps, tr_clean_base.data)
                         else:
-                            tr_clean_base = tr_ext["clean"].as_regime2()
-
-                        r_clean = (
-                            PILOT_READERS
-                            if is_pilot
-                            else tuple(
-                                r
-                                for r in CLEAN_READERS
-                                if r not in ("zero_shot", "entropy", "shuffled")
-                            )
-                        )
-                        r_aug = (
-                            ()
-                            if (is_pilot or regime == "regime1")
-                            else AUG_READERS
-                        )
+                            tr_clean_base = tr_clean_ext.as_regime2()
+                        tr_clean_all_texts = tr_clean_ext.texts(regime)
 
                         for size, per_size in t_draws.items():
                             n_draws = len(per_size)
@@ -3658,10 +3676,9 @@ def _fit_stage(run_dir: RunDir, config: Config, cuda: str | None) -> None:
                                     item_idx,
                                     cache_path=tr_clean_path,
                                 )
-                                tracked_mmaps.append(tr_clean_seqs.data)
+                                _track_mmap(tracked_mmaps, tr_clean_seqs.data)
                                 tr_clean_texts = [
-                                    tr_ext["clean"].texts(regime)[i]
-                                    for i in item_idx
+                                    tr_clean_all_texts[i] for i in item_idx
                                 ]
                                 (
                                     clean_res,
@@ -3691,57 +3708,6 @@ def _fit_stage(run_dir: RunDir, config: Config, cuda: str | None) -> None:
                                 )
                                 combined = dict(clean_res)
                                 draw_preds = dict(clean_preds)
-
-                                if r_aug:
-                                    tr_aug_path = tmp_dir / "tr_aug_draw.dat"
-                                    tr_aug_seqs = _pack_text_major(
-                                        [
-                                            tr_ext[c.name].as_regime2()
-                                            for c in tr_conds
-                                        ],
-                                        item_idx,
-                                        cache_path=tr_aug_path,
-                                    )
-                                    tracked_mmaps.append(tr_aug_seqs.data)
-                                    tr_aug_texts = _pack_texts_major(
-                                        [
-                                            tr_ext[c.name].texts(regime)
-                                            for c in tr_conds
-                                        ],
-                                        item_idx,
-                                    )
-                                    (
-                                        aug_res,
-                                        _,
-                                        aug_preds,
-                                    ) = _fit_comparator_suite(
-                                        train_seqs=tr_aug_seqs,
-                                        train_texts=tr_aug_texts,
-                                        labels=y_tr,
-                                        pairs=p_tr,
-                                        raw_texts=raw_tr,
-                                        select_seqs=sel_seqs,
-                                        select_texts=sel_texts,
-                                        select_labels=sel_labels,
-                                        n_train_renderings=len(tr_conds),
-                                        n_sel_conditions=len(sel_conds),
-                                        reports=(),
-                                        report_texts=(),
-                                        pool_high=pool_high,
-                                        pool_low=pool_low,
-                                        pool_clean=pool_clean,
-                                        readers=r_aug,
-                                        suffix="_aug",
-                                        seed=d_seed + 17,
-                                        fold_seed=f_seed,
-                                        device=device,
-                                    )
-                                    combined.update(aug_res)
-                                    draw_preds.update(aug_preds)
-                                    _close_memmap(tr_aug_seqs.data)
-                                    del tr_aug_seqs
-                                    gc.collect()
-                                    tr_aug_path.unlink(missing_ok=True)
 
                                 # Shuffled-label sanity control (section 5.5).
                                 run_shuf = (
@@ -3796,7 +3762,7 @@ def _fit_stage(run_dir: RunDir, config: Config, cuda: str | None) -> None:
                                         None,
                                     )
 
-                                _close_memmap(tr_clean_seqs.data)
+                                _release_mmap(tracked_mmaps, tr_clean_seqs.data)
                                 del tr_clean_seqs
                                 gc.collect()
                                 tr_clean_path.unlink(missing_ok=True)
@@ -3846,23 +3812,162 @@ def _fit_stage(run_dir: RunDir, config: Config, cuda: str | None) -> None:
                                     f"{regime}.selection.{size}.{r_name}"
                                 ] = np.stack(stack_list, axis=0)
 
-                        _close_memmap(sel_seqs.data)
-                        del sel_seqs
-                        if tr_r1_path is not None:
-                            _close_memmap(tr_clean_base.data)
+                        if regime == "regime1":
+                            _release_mmap(tracked_mmaps, sel_seqs.data)
+                            del sel_seqs
+                            assert tr_r1_path is not None
+                            _release_mmap(tracked_mmaps, tr_clean_base.data)
                             del tr_clean_base
+                            gc.collect()
+                            sel_pack_path.unlink(missing_ok=True)
+                            tr_r1_path.unlink(missing_ok=True)
+                            continue
+
+                        # Release clean reservoir cache before Phase 2 so only
+                        # sel_packed_regime2.dat remains alongside each draw.
+                        del tr_clean_base
+                        _release_mmap(tracked_mmaps, tr_clean_ext.full_data)
+                        tr_clean_ext = None
+                        gc.collect()
+                        tr_clean_path_full.unlink(missing_ok=True)
+
+                        if not is_pilot and AUG_READERS:
+                            for size, per_size in t_draws.items():
+                                aug_sel_buf: dict[str, list[Float64Array]] = {}
+                                for draw_idx, draw_pairs in enumerate(per_size):
+                                    uids = [
+                                        u for pair in draw_pairs for u in pair
+                                    ]
+                                    y_tr = np.array(
+                                        [by_uid[u].label for u in uids],
+                                        dtype=np.int64,
+                                    )
+                                    p_tr = np.repeat(
+                                        np.arange(
+                                            len(draw_pairs), dtype=np.int64
+                                        ),
+                                        2,
+                                    )
+                                    raw_tr = [by_uid[u].text for u in uids]
+                                    d_seed = derive_seed(
+                                        config.seed,
+                                        STUDY_TAG,
+                                        task,
+                                        regime,
+                                        size,
+                                        draw_idx,
+                                    )
+                                    f_seed = derive_seed(
+                                        config.seed,
+                                        STUDY_TAG,
+                                        task,
+                                        regime,
+                                        size,
+                                        draw_idx,
+                                        "folds",
+                                    )
+                                    rendered_aug = [
+                                        render(
+                                            task,
+                                            c,
+                                            by_uid[u],
+                                            chat,
+                                            seed=config.seed,
+                                        )
+                                        for u in uids
+                                        for c in tr_conds
+                                    ]
+                                    tr_aug_path = tmp_dir / "tr_aug_draw.dat"
+                                    tr_aug_ext = extract_prompts(
+                                        loaded,
+                                        rendered_aug,
+                                        task=task,
+                                        batch_size=config.batch_size,
+                                        cache_path=tr_aug_path,
+                                    )
+                                    _track_mmap(
+                                        tracked_mmaps, tr_aug_ext.full_data
+                                    )
+                                    tr_aug_seqs = tr_aug_ext.as_regime2()
+                                    tr_aug_texts = tr_aug_ext.texts(regime)
+                                    (
+                                        aug_res,
+                                        _,
+                                        aug_preds,
+                                    ) = _fit_comparator_suite(
+                                        train_seqs=tr_aug_seqs,
+                                        train_texts=tr_aug_texts,
+                                        labels=y_tr,
+                                        pairs=p_tr,
+                                        raw_texts=raw_tr,
+                                        select_seqs=sel_seqs,
+                                        select_texts=sel_texts,
+                                        select_labels=sel_labels,
+                                        n_train_renderings=len(tr_conds),
+                                        n_sel_conditions=len(sel_conds),
+                                        reports=(),
+                                        report_texts=(),
+                                        pool_high=pool_high,
+                                        pool_low=pool_low,
+                                        pool_clean=pool_clean,
+                                        readers=AUG_READERS,
+                                        suffix="_aug",
+                                        seed=d_seed + 17,
+                                        fold_seed=f_seed,
+                                        device=device,
+                                    )
+                                    del tr_aug_seqs
+                                    _release_mmap(
+                                        tracked_mmaps, tr_aug_ext.full_data
+                                    )
+                                    del tr_aug_ext
+                                    gc.collect()
+                                    tr_aug_path.unlink(missing_ok=True)
+
+                                    for r_name, (
+                                        s_arr,
+                                        _,
+                                        audit,
+                                    ) in aug_res.items():
+                                        aug_sel_buf.setdefault(
+                                            r_name, []
+                                        ).append(_by_pair(s_arr))
+                                        audits.setdefault(
+                                            regime, {}
+                                        ).setdefault(str(size), {}).setdefault(
+                                            str(draw_idx), {}
+                                        )[r_name] = audit
+                                        if r_name in aug_preds:
+                                            seq_fn, text_fn = aug_preds[r_name]
+                                            predictors.append(
+                                                _FittedPredictor(
+                                                    regime=regime,
+                                                    size=size,
+                                                    draw_idx=draw_idx,
+                                                    reader=r_name,
+                                                    seq_fn=seq_fn,
+                                                    text_fn=text_fn,
+                                                )
+                                            )
+
+                                for r_name, stack_list in aug_sel_buf.items():
+                                    arrays[
+                                        f"{regime}.selection.{size}.{r_name}"
+                                    ] = np.stack(stack_list, axis=0)
+
+                        _release_mmap(tracked_mmaps, sel_seqs.data)
+                        del sel_seqs
                         gc.collect()
                         sel_pack_path.unlink(missing_ok=True)
-                        if tr_r1_path is not None:
-                            tr_r1_path.unlink(missing_ok=True)
                 finally:
-                    for ext_map in (tr_ext, sel_ext):
-                        for ext_item in ext_map.values():
-                            _close_memmap(ext_item.full_data)
-                    for mm_obj in tracked_mmaps:
-                        _close_memmap(mm_obj)
-                    tr_ext.clear()
+                    if tr_clean_ext is not None:
+                        _release_mmap(tracked_mmaps, tr_clean_ext.full_data)
+                        tr_clean_ext = None
+                    for ext_item in sel_ext.values():
+                        _release_mmap(tracked_mmaps, ext_item.full_data)
                     sel_ext.clear()
+                    for mm_obj in list(tracked_mmaps.values()):
+                        _close_memmap(mm_obj)
                     tracked_mmaps.clear()
                     gc.collect()
 
