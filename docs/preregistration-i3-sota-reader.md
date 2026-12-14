@@ -663,6 +663,15 @@ Deviations: none at the time of writing.
   before `np.memmap` allocation, explicit regime-order check and `fit_device`
   metadata logging, Stage A/B scratch-disk layout calibration from real pilot
   `df -h` and token counts, and 3-lambda batching in `fit_ema_max`.
+- **Pre-merge CI fix (`2026-12-14`, commit `a8bd633f`, zero GPU results seen):**
+  Linux CI (`test (4)`) exposed an Armijo ULP-floor rejection in
+  `dmlt_orth.fit_shrunk_stack` when the true objective decrease (`~5e-20`) fell
+  below float64 ULP precision (`~1.1e-16`), causing premature `L-BFGS-B`
+  termination (`ftol=1e-15`) and a `4.19e-11` `select_scores` drift under
+  `layer_chunk=1` vs `layer_chunk=L`. Fixed by accepting geometric gradient-norm
+  decay (`< 0.9 * cur_gnorm`) within `16 * eps * max(1, |cur_loss|)` and setting
+  fallback `ftol=0.0`, with a 32-seed regression test and independent code
+  review approval.
 
 ## 10. Compute plan and GPU approval gate
 
