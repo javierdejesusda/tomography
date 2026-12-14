@@ -143,7 +143,11 @@ def _qwen3(
 
 
 def _llama(
-    key: str, repo_id: str, revision: str, post_trained: bool
+    key: str,
+    repo_id: str,
+    revision: str,
+    post_trained: bool,
+    license: str = "Llama 3.2 Community License",
 ) -> CheckpointSpec:
     return CheckpointSpec(
         key=key,
@@ -151,7 +155,7 @@ def _llama(
         revision=revision,
         arch="llama",
         post_trained=post_trained,
-        license="Llama 3.2 Community License",
+        license=license,
         dtype="bfloat16",
         chat_format="template" if post_trained else "plain",
     )
@@ -226,6 +230,20 @@ MODELS: Mapping[str, CheckpointSpec] = MappingProxyType(
                 "meta-llama/Llama-3.2-1B-Instruct",
                 "9213176726f574b556790deb65791e0c5aa438b6",
                 post_trained=True,
+            ),
+            _llama(
+                "smollm2-1.7b",
+                "HuggingFaceTB/SmolLM2-1.7B",
+                "effd688a12921b4cc83e3312b6feb579f70f9c71",
+                post_trained=False,
+                license="Apache-2.0",
+            ),
+            _llama(
+                "smollm2-1.7b-instruct",
+                "HuggingFaceTB/SmolLM2-1.7B-Instruct",
+                "31b70e2e869a7173562077fd711b654946d38674",
+                post_trained=True,
+                license="Apache-2.0",
             ),
         )
     }
