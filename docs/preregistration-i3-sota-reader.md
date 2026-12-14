@@ -720,6 +720,67 @@ Deviations: none at the time of writing.
   - Fresh-context independent code review at `479f7502` and diff re-check of
     `479f7502..c9d1287a` both approved for merge with zero blocking findings.
 
+### 2026-12-14 - Colab L4 timing pilot (`qwen3-0.6b-base`) and Stage A calibration
+
+- **User approval:** `2026-12-14 user approved L4 pilot` (recorded in
+  `results/i3/qwen3-0.6b-base/9b9e51b177da/config.json` and `run_log.json`).
+- **Results seen at time of entry:** selection-block-only pilot on
+  `qwen3-0.6b-base` `truth_universal` (`N = 64`, draw 0, Regime II clean, 5
+  pilot readers). Zero test-block, zero OOD anchor, zero Stage A-D, and zero
+  hypothesis-test results have been run or seen.
+- **Merged code SHA and runtime verification:**
+  - PR #289 merged locally onto `main` @ `7a3abdafaf08da0845c5c394b5e752bbc82471d9`
+    (`main` CI run `49287344209` 15/15 green).
+  - Pilot artifact: `results/i3/qwen3-0.6b-base/9b9e51b177da/` (`git_sha =
+    7a3abdafaf08da0845c5c394b5e752bbc82471d9`, `git_dirty = false`, `device =
+    cuda:0 (NVIDIA L4)`, `fit_device = cuda`, `torch = 2.14.1+cu130`,
+    `started_at = 2026-12-14T12:50:04+00:00`, `finished_at =
+    2026-12-14T12:52:47+00:00`).
+  - Binding check: `640 / 640` passed (`0` deviation records).
+- **Operational notes observed on Colab L4:**
+  - Locked `torch==2.14.1+cu130` runs natively on Colab L4 (driver `580.82.07`,
+    CUDA `13.0`, `23,034 MiB` VRAM, `52 GiB` RAM, `12` vCPUs, `uv sync
+    --locked` in `24-33s`).
+  - Colab Jupyter exports `MPLBACKEND=module://matplotlib_inline.backend_inline`,
+    which is absent from the project `.venv`. An initial L4 attempt on
+    `ass1a1` exited pre-execution at `1m18s` on `matplotlib` import and was
+    stopped cleanly; exporting `MPLBACKEND=Agg` in the Colab runner script
+    resolved this with zero repo changes.
+  - Colab L4 scratch-disk size varied by zone: `ass1a1` provided `236 GiB`
+    (`332 MB/s` `fdatasync` write), whereas `ase1b0` provided `113 GiB`
+    (`105 GiB` free after `uv sync` + checkpoint download, `284 MB/s`
+    `fdatasync` write, `3.6 GB/s` `iflag=direct` read).
+  - Live L4 marginal billing rate: `2.73` compute units/hr (`tomography-i3-pilot`
+    cleanly stopped after completion; `~0.55-0.62` CCU spent across both short
+    pilot sessions; zero active `tomography-*` sessions verified).
+- **Measured pilot throughput, VRAM, and selection-block metrics:**
+  - Peak GPU VRAM: `6,800 / 23,034 MiB` (`29.5%` at `batch_size = 8`).
+  - Wall times: `extract_truth_universal_s = 43.43s` (`125,457` tokens across
+    `2,816` prompts -> `2,889.0 tok/s` effective extraction including `lm_head`
+    zero-shot log-odds/entropy and memmap writes), `fit_truth_universal_s =
+    99.14s`, `total_s = 163.23s` (`PILOT_WALL_S = 172s`).
+  - Post-pilot `_make_ema_stream_loader` benchmark (`qwen3-0.6b-base`, float32,
+    `batch_size = 8`, `256` rendered `sentiment` prompts, `14,056` tokens/epoch):
+    `5,479.7 tok/s` cold (with tokenization), `6,289.2 tok/s` warm (cached
+    tokens, `4` epochs in `8.940s`).
+  - Selection-block criterion (`truth_universal`, `N = 64`, Regime II clean,
+    draw 0): `dmlt_orth = 0.6086` (`selected_rank = 3`, `stack_lambda = 10.0`),
+    `dmlt_no_orth = 0.5737`, `l2_lr = 0.5705`, `layer_mix = 0.5685`,
+    `hallutracer = 0.5651`.
+- **Stage A calibration and stop gate:**
+  - On a `236 GiB` L4 VM (`~228 GiB` free), every Stage A draw (`truth_universal`,
+    `utility`, and `sentiment` up to `N = 2048`) fits monolithically with zero
+    sharded draws and zero `ema_max_aug` streaming overhead: extraction subtotal
+    is `1.83h` (`5.00 CCU`) for `qwen3-0.6b-base` and `1.99h` (`5.42 CCU`) for
+    `qwen3-0.6b`.
+  - On a `113 GiB` L4 VM (`~105 GiB` free), `sentiment N = 2048` (x3 draws) and
+    `utility N = 2048` (x3 draws) trigger sharded mode, adding `18.67h`
+    (`qwen3-0.6b-base`) / `20.21h` (`qwen3-0.6b`) of 50-epoch `ema_max_aug`
+    streaming at `batch_size = 8` (extraction + EMA streaming subtotal `22.62h`
+    / `61.74 CCU` and `24.49h` / `66.86 CCU`), risking Colab session timeouts.
+  - Stopped cleanly before Stage A pending explicit user approval and decision
+    on `236 GiB` VM disk gating, `batch_size`, and Stage A GPU plan.
+
 ## 10. Compute plan and GPU approval gate
 
 - All GPU runs execute on Colab using the Google AI Ultra account compute
