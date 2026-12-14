@@ -1,0 +1,1523 @@
+"""Depth-Fused Multi-Scale Linear-Trajectory Probe with Orthogonalization.
+
+Implements `DMLT-Orth` from sections 5.1 to 5.3 of
+`docs/preregistration-i3-sota-reader.md`:
+
+- Scalar-RMS per-layer standardization on clean training activations.
+- Unlabeled paired-level decoy-subspace orthogonalization (`Q_paired_k`)
+  with a clean-CV rank guard, plus ablation subspace builders (`Q_prd3`,
+  `Q_hyb13`).
+- Per-layer convex L2 logistic trajectory direction on `[z_last, z_mean]`,
+  four per-layer trajectory summary statistics (`last`, `mean`,
+  `rolling_max_W`, `spread`), 5-fold pair/group OOF cross-fitting, and
+  convex prior-shrunk depth fusion (`ShrunkStack`).
+"""
+
+from collections.abc import Mapping
+from collections.abc import Sequence
+from dataclasses import dataclass
+from types import MappingProxyType
+
+import numpy as np
+from numpy.typing import NDArray
+from scipy.linalg import cho_factor
+from scipy.linalg import cho_solve
+from scipy.optimize import minimize
+from scipy.special import expit
+import torch
+import torch.nn.functional as fn
+
+from tomography.reading import multireadout as mr
+from tomography.reading.invariance import pair_matrix
+from tomography.reading.metrics import auroc
+from tomography.reading.text_reader import pick_grid
+from tomography.reading.text_reader import worst_condition_auroc
+
+FloatArray = NDArray[np.floating]
+Float64Array = NDArray[np.float64]
+Float32Array = NDArray[np.float32]
+IntArray = NDArray[np.int64]
+
+LAMBDAS: tuple[float, ...] = (1e-4, 1e-3, 1e-2, 1e-1, 1.0)
+STACK_LAMBDAS: tuple[float, ...] = (0.01, 0.1, 1.0, 10.0, 100.0)
+CANDIDATE_RANKS: tuple[int, ...] = (0, 3, 6, 10, 13)
+ROLLING_WINDOW = 10
+CLEAN_GUARD_TOL = 0.005
+SLACK = 1e-12
+RMS_FLOOR = 1e-6
+SVD_TOL = 1e-10
+N_FOLDS = 5
+STAT_NAMES: tuple[str, ...] = ("last", "mean", "rolling_max", "spread")
+
+
+@dataclass(frozen=True, eq=False)
+class TokenSequences:
+    """Ragged per-token activations across layers.
+
+    Attributes:
+        data: Float32 token rows of shape `(L, total_tokens, d)`.
+        offsets: Int64 prefix offsets of shape `(n_items + 1,)`, strictly
+            increasing with `offsets[0] == 0` and `offsets[-1] == total_tokens`.
+    """
+
+    data: Float32Array
+    offsets: IntArray
+
+    def __post_init__(self) -> None:
+        """Validates shapes and monotonically increasing offsets.
+
+        Raises:
+            ValueError: If shapes disagree or an item has zero tokens.
+        """
+        data = np.asarray(self.data, dtype=np.float32)
+        offsets = np.asarray(self.offsets, dtype=np.int64)
+        if data.ndim != 3:
+            raise ValueError(f"data must be 3D (L, T, d), got {data.shape}")
+        if offsets.ndim != 1 or offsets.size < 2:
+            raise ValueError("offsets must be 1D with at least 2 entries")
+        if int(offsets[0]) != 0 or int(offsets[-1]) != data.shape[1]:
+            raise ValueError(
+                "offsets must start at 0 and end at total token count"
+            )
+        if np.any(np.diff(offsets) <= 0):
+            raise ValueError("every item must have at least one token")
+        object.__setattr__(self, "data", data)
+        object.__setattr__(self, "offsets", offsets)
+
+    @property
+    def n_layers(self) -> int:
+        """Number of layers `L`."""
+        return int(self.data.shape[0])
+
+    @property
+    def n_items(self) -> int:
+        """Number of sequences."""
+        return int(self.offsets.size - 1)
+
+    @property
+    def d_model(self) -> int:
+        """Hidden width `d`."""
+        return int(self.data.shape[2])
+
+    @property
+    def lengths(self) -> IntArray:
+        """Token count `T_i` per sequence, shape `(n_items,)`."""
+        return np.asarray(np.diff(self.offsets), dtype=np.int64)
+
+    @classmethod
+    def from_lists(cls, sequences: Sequence[FloatArray]) -> "TokenSequences":
+        """Packs a sequence of `(L, T_i, d)` arrays into one `TokenSequences`.
+
+        Args:
+            sequences: Non-empty sequence of `(L, T_i, d)` arrays.
+
+        Returns:
+            Packed `TokenSequences`.
+
+        Raises:
+            ValueError: If `sequences` is empty or shapes are inconsistent.
+        """
+        if not sequences:
+            raise ValueError("sequences must be non-empty")
+        arrays = [np.asarray(seq, dtype=np.float32) for seq in sequences]
+        first = arrays[0]
+        if first.ndim != 3:
+            raise ValueError(f"each sequence must be 3D, got {first.shape}")
+        n_layers, _, d_model = first.shape
+        lengths: list[int] = []
+        for idx, arr in enumerate(arrays):
+            if arr.ndim != 3 or (arr.shape[0], arr.shape[2]) != (
+                n_layers,
+                d_model,
+            ):
+                raise ValueError(
+                    f"sequence {idx} shape {arr.shape} disagrees with "
+                    f"({n_layers}, T, {d_model})"
+                )
+            if arr.shape[1] < 1:
+                raise ValueError(f"sequence {idx} has zero tokens")
+            lengths.append(int(arr.shape[1]))
+        offsets = np.zeros(len(arrays) + 1, dtype=np.int64)
+        np.cumsum(lengths, out=offsets[1:])
+        data = np.concatenate(arrays, axis=1)
+        return cls(data=data, offsets=offsets)
+
+    @classmethod
+    def from_single_token(cls, features: FloatArray) -> "TokenSequences":
+        """Wraps single-token activations `(L, n, d)` as `T_i = 1` sequences.
+
+        Args:
+            features: Activations of shape `(L, n, d)`.
+
+        Returns:
+            Packed `TokenSequences` with unit lengths.
+
+        Raises:
+            ValueError: If `features` is not 3D or has zero items.
+        """
+        arr = np.asarray(features, dtype=np.float32)
+        if arr.ndim != 3 or arr.shape[1] == 0:
+            raise ValueError(
+                f"features must be 3D with n >= 1, got {arr.shape}"
+            )
+        offsets = np.arange(arr.shape[1] + 1, dtype=np.int64)
+        return cls(data=arr, offsets=offsets)
+
+    def slice_items(
+        self, indices: Sequence[int] | IntArray
+    ) -> "TokenSequences":
+        """Extracts a subset of sequences in the requested item order.
+
+        Args:
+            indices: Item indices into `0..n_items-1`.
+
+        Returns:
+            A new `TokenSequences` containing only the selected items.
+
+        Raises:
+            ValueError: If `indices` is empty or out of bounds.
+        """
+        idx_arr = np.asarray(indices, dtype=np.int64)
+        if idx_arr.ndim != 1 or idx_arr.size == 0:
+            raise ValueError("indices must be a non-empty 1D sequence")
+        if int(idx_arr.min()) < 0 or int(idx_arr.max()) >= self.n_items:
+            raise ValueError("indices out of bounds")
+        starts = self.offsets[idx_arr]
+        ends = self.offsets[idx_arr + 1]
+        lengths = ends - starts
+        new_offsets = np.zeros(idx_arr.size + 1, dtype=np.int64)
+        np.cumsum(lengths, out=new_offsets[1:])
+        total = int(new_offsets[-1])
+        out = np.empty((self.n_layers, total, self.d_model), dtype=np.float32)
+        for pos, (src_a, src_b, dst_a, dst_b) in enumerate(
+            zip(starts, ends, new_offsets[:-1], new_offsets[1:], strict=True)
+        ):
+            del pos
+            out[:, dst_a:dst_b, :] = self.data[:, src_a:src_b, :]
+        return TokenSequences(data=out, offsets=new_offsets)
+
+    def last_tokens(self) -> Float64Array:
+        """Returns the last token of each sequence, shape `(L, n_items, d)`."""
+        last_idx = self.offsets[1:] - 1
+        return np.asarray(self.data[:, last_idx, :], dtype=np.float64)
+
+    def mean_tokens(self) -> Float64Array:
+        """Returns deterministic mean tokens of shape `(L, n_items, d)`."""
+        data64 = np.asarray(self.data, dtype=np.float64)
+        sums = np.add.reduceat(data64, self.offsets[:-1], axis=1)
+        return np.asarray(sums / self.lengths[None, :, None], dtype=np.float64)
+
+
+@dataclass(frozen=True, eq=False)
+class LayerStandardizer:
+    """Isotropic per-layer scalar-RMS standardizer (section 5.1).
+
+    Attributes:
+        mean: Per-dimension clean training mean, shape `(L, d)`.
+        rms: Scalar RMS norm per layer, shape `(L,)`, floored at `1.0` when
+            at most `eps`.
+    """
+
+    mean: Float64Array
+    rms: Float64Array
+
+    def transform_array(self, arr: FloatArray) -> Float64Array:
+        """Standardizes an array whose axis 0 is layers and last axis is `d`.
+
+        Args:
+            arr: Activations of shape `(L, ..., d)`.
+
+        Returns:
+            Standardized float64 array of the same shape.
+        """
+        arr64 = np.asarray(arr, dtype=np.float64)
+        extra = (1,) * (arr64.ndim - 2)
+        mean = self.mean.reshape(self.mean.shape[0], *extra, self.mean.shape[1])
+        rms = self.rms.reshape(self.rms.shape[0], *extra, 1)
+        return np.asarray((arr64 - mean) / rms, dtype=np.float64)
+
+    def transform(self, seqs: TokenSequences) -> TokenSequences:
+        """Standardizes every token of `seqs` in float64, returned as float32.
+
+        Args:
+            seqs: Input token sequences.
+
+        Returns:
+            Standardized `TokenSequences`.
+        """
+        transformed = self.transform_array(seqs.data).astype(np.float32)
+        return TokenSequences(data=transformed, offsets=seqs.offsets.copy())
+
+
+def fit_layer_standardizer(
+    seqs: TokenSequences,
+    clean_indices: Sequence[int] | IntArray | None = None,
+    *,
+    eps: float = RMS_FLOOR,
+) -> LayerStandardizer:
+    """Computes per-layer mean and scalar RMS strictly on clean training tokens.
+
+    Args:
+        seqs: Training token sequences.
+        clean_indices: Optional item indices of clean renderings. Uses all
+            items when None.
+        eps: Floor below which scalar RMS falls back to `1.0`.
+
+    Returns:
+        Fitted `LayerStandardizer`.
+    """
+    source = seqs if clean_indices is None else seqs.slice_items(clean_indices)
+    data64 = np.asarray(source.data, dtype=np.float64)
+    mean = data64.mean(axis=1)
+    centered = data64 - mean[:, None, :]
+    rms = np.sqrt(np.mean(centered * centered, axis=(1, 2)))
+    safe_rms = np.where(rms > eps, rms, 1.0)
+    return LayerStandardizer(
+        mean=np.asarray(mean, dtype=np.float64),
+        rms=np.asarray(safe_rms, dtype=np.float64),
+    )
+
+
+@dataclass(frozen=True, eq=False)
+class OrthogonalBasis:
+    """Per-layer orthonormal projection basis `Q_l` of shape `(d, r_l)`.
+
+    Attributes:
+        bases: Tuple of `L` float64 matrices with orthonormal columns.
+    """
+
+    bases: tuple[Float64Array, ...]
+
+    @property
+    def n_layers(self) -> int:
+        """Number of layers `L`."""
+        return len(self.bases)
+
+    @property
+    def ranks(self) -> tuple[int, ...]:
+        """Actual retained rank per layer."""
+        return tuple(int(q.shape[1]) for q in self.bases)
+
+    @classmethod
+    def empty(cls, n_layers: int, d_model: int) -> "OrthogonalBasis":
+        """Builds a zero-rank basis across all layers."""
+        return cls(
+            tuple(
+                np.zeros((d_model, 0), dtype=np.float64)
+                for _ in range(n_layers)
+            )
+        )
+
+    def truncate(self, rank: int) -> "OrthogonalBasis":
+        """Returns a basis truncated to at most `rank` columns per layer.
+
+        Args:
+            rank: Non-negative maximum rank.
+
+        Returns:
+            Truncated `OrthogonalBasis`.
+
+        Raises:
+            ValueError: If `rank < 0`.
+        """
+        if rank < 0:
+            raise ValueError(f"rank must be non-negative, got {rank}")
+        return OrthogonalBasis(
+            tuple(np.asarray(q[:, :rank], dtype=np.float64) for q in self.bases)
+        )
+
+    def project_array(self, arr: FloatArray) -> Float64Array:
+        """Projects out `Q_l` along the last axis for each layer `l`.
+
+        Args:
+            arr: Standardized activations of shape `(L, ..., d)`.
+
+        Returns:
+            Projected float64 activations of identical shape.
+        """
+        arr64 = np.asarray(arr, dtype=np.float64)
+        out = np.empty_like(arr64)
+        for layer, q in enumerate(self.bases):
+            if q.shape[1] == 0:
+                out[layer] = arr64[layer]
+            else:
+                proj = (arr64[layer] @ q) @ q.T
+                out[layer] = arr64[layer] - proj
+        return out
+
+    def project_sequences(self, seqs: TokenSequences) -> TokenSequences:
+        """Projects every token sequence onto `Q_l^perp` per layer.
+
+        Args:
+            seqs: Standardized token sequences.
+
+        Returns:
+            Orthogonalized `TokenSequences` in float32.
+        """
+        projected = self.project_array(seqs.data).astype(np.float32)
+        return TokenSequences(data=projected, offsets=seqs.offsets.copy())
+
+
+def _top_right_singular_vectors(
+    rows: Float64Array, max_rank: int, svd_tol: float
+) -> Float64Array:
+    """Computes uncentered thin SVD right singular vectors of `rows`."""
+    d_model = rows.shape[1]
+    if max_rank <= 0 or rows.size == 0:
+        return np.zeros((d_model, 0), dtype=np.float64)
+    _, singular_values, vt = np.linalg.svd(rows, full_matrices=False)
+    if singular_values.size == 0:
+        return np.zeros((d_model, 0), dtype=np.float64)
+    s_max = float(singular_values[0])
+    if s_max <= 0.0:
+        return np.zeros((d_model, 0), dtype=np.float64)
+    valid = int(np.sum(singular_values > svd_tol * s_max))
+    keep = min(max_rank, valid)
+    return np.asarray(vt[:keep].T.copy(), dtype=np.float64)
+
+
+def _append_orthonormal(
+    q_base: Float64Array, q_extra: Float64Array, k_extra: int
+) -> Float64Array:
+    """Appends up to `k_extra` orthonormalized columns from `q_extra`."""
+    cols = [q_base[:, j].copy() for j in range(q_base.shape[1])]
+    added = 0
+    for j in range(q_extra.shape[1]):
+        if added >= k_extra:
+            break
+        vec = q_extra[:, j].copy()
+        for _ in range(2):
+            for col in cols:
+                vec -= float(np.dot(col, vec)) * col
+        norm = float(np.linalg.norm(vec))
+        if norm > 1e-8:
+            cols.append(vec / norm)
+            added += 1
+    if not cols:
+        return np.zeros((q_base.shape[0], 0), dtype=np.float64)
+    return np.stack(cols, axis=1)
+
+
+def _check_pool_pair(
+    pool_high: FloatArray, pool_low: FloatArray, rms: FloatArray
+) -> tuple[Float64Array, Float64Array, Float64Array]:
+    high = np.asarray(pool_high, dtype=np.float64)
+    low = np.asarray(pool_low, dtype=np.float64)
+    rms64 = np.asarray(rms, dtype=np.float64)
+    if high.ndim != 4 or high.shape != low.shape:
+        raise ValueError(
+            "pool_high and pool_low must have matching 4D shape (L, M, W, d)"
+        )
+    if rms64.shape != (high.shape[0],) or not np.all(rms64 > 0.0):
+        raise ValueError("rms must be positive of shape (L,)")
+    return high, low, rms64
+
+
+def build_paired_subspace(
+    pool_high: FloatArray,
+    pool_low: FloatArray,
+    rms: FloatArray,
+    *,
+    max_rank: int = 13,
+    svd_tol: float = SVD_TOL,
+) -> OrthogonalBasis:
+    """Builds unlabeled paired-level contrast subspace `Q_paired` (section 5.2).
+
+    Forms `d_{l, i, w} = (h_l(text_i, w, high) - h_l(text_i, w, low)) / rms_l`
+    and takes uncentered thin SVD across all `M * W` contrast rows per layer.
+
+    Args:
+        pool_high: Final-token activations at `high` levels, `(L, M, W, d)`.
+        pool_low: Final-token activations at `low` levels, `(L, M, W, d)`.
+        rms: Per-layer scalar RMS norms, `(L,)`.
+        max_rank: Maximum number of singular vectors retained per layer.
+        svd_tol: Relative singular value threshold (`s_j > svd_tol * s_max`).
+
+    Returns:
+        `OrthogonalBasis` with up to `max_rank` orthonormal columns per layer.
+    """
+    high, low, rms64 = _check_pool_pair(pool_high, pool_low, rms)
+    n_layers, m_pool, n_wordings, d_model = high.shape
+    bases: list[Float64Array] = []
+    for layer in range(n_layers):
+        diff = (high[layer] - low[layer]) / rms64[layer]
+        rows = diff.reshape(m_pool * n_wordings, d_model)
+        bases.append(_top_right_singular_vectors(rows, max_rank, svd_tol))
+    return OrthogonalBasis(tuple(bases))
+
+
+def build_prd3_subspace(
+    pool_high: FloatArray,
+    pool_low: FloatArray,
+    rms: FloatArray,
+    *,
+    rank: int = 3,
+    svd_tol: float = SVD_TOL,
+) -> OrthogonalBasis:
+    """Builds the `Q_prd3` ablation from wording-averaged paired contrasts.
+
+    Args:
+        pool_high: Final-token activations at `high` levels, `(L, M, W, d)`.
+        pool_low: Final-token activations at `low` levels, `(L, M, W, d)`.
+        rms: Per-layer scalar RMS norms, `(L,)`.
+        rank: Maximum rank retained (default 3).
+        svd_tol: Relative singular value threshold.
+
+    Returns:
+        `OrthogonalBasis` of rank at most `min(rank, W)`.
+    """
+    high, low, rms64 = _check_pool_pair(pool_high, pool_low, rms)
+    bases: list[Float64Array] = []
+    for layer in range(high.shape[0]):
+        # Average across pool texts per wording: shape (W, d).
+        mean_diff = (high[layer] - low[layer]).mean(axis=0) / rms64[layer]
+        bases.append(_top_right_singular_vectors(mean_diff, rank, svd_tol))
+    return OrthogonalBasis(tuple(bases))
+
+
+def build_hyb13_subspace(
+    pool_high: FloatArray,
+    pool_low: FloatArray,
+    pool_clean: FloatArray,
+    rms: FloatArray,
+    *,
+    rank_prd: int = 3,
+    rank_total: int = 13,
+    pool_wrapped: FloatArray | None = None,
+    svd_tol: float = SVD_TOL,
+) -> OrthogonalBasis:
+    """Builds the legacy Stage 1 `Q_hyb13` ablation (`h(wrapped) - h(clean)`).
+
+    Combines `Q_prd3` with top right singular vectors of wording-centered
+    `(h(wrapped) - h(clean)) / rms` projected onto `Q_prd3^perp`.
+
+    Args:
+        pool_high: Final-token activations at `high` levels, `(L, M, W, d)`.
+        pool_low: Final-token activations at `low` levels, `(L, M, W, d)`.
+        pool_clean: Clean pool activations, `(L, M, d)`.
+        rms: Per-layer scalar RMS norms, `(L,)`.
+        rank_prd: Rank of the leading wording-mean block (default 3).
+        rank_total: Total target rank (default 13).
+        pool_wrapped: Optional wrapped pool activations `(L, M, W', d)`. When
+            None, concatenates `pool_high` and `pool_low` along axis 2.
+        svd_tol: Relative singular value threshold.
+
+    Returns:
+        `OrthogonalBasis` of rank at most `rank_total`.
+    """
+    high, low, rms64 = _check_pool_pair(pool_high, pool_low, rms)
+    clean = np.asarray(pool_clean, dtype=np.float64)
+    if clean.shape != (high.shape[0], high.shape[1], high.shape[3]):
+        raise ValueError("pool_clean must have shape (L, M, d)")
+    wrapped = (
+        np.concatenate([high, low], axis=2)
+        if pool_wrapped is None
+        else np.asarray(pool_wrapped, dtype=np.float64)
+    )
+    prd = build_prd3_subspace(high, low, rms64, rank=rank_prd, svd_tol=svd_tol)
+    k_extra = max(0, rank_total - rank_prd)
+    bases: list[Float64Array] = []
+    for layer in range(high.shape[0]):
+        q_prd = prd.bases[layer]
+        diff_z = (wrapped[layer] - clean[layer][:, None, :]) / rms64[layer]
+        centered = diff_z - diff_z.mean(axis=0, keepdims=True)
+        resid_rows = centered.reshape(-1, high.shape[3])
+        if q_prd.shape[1] > 0:
+            resid_rows = resid_rows - (resid_rows @ q_prd) @ q_prd.T
+        q_res = _top_right_singular_vectors(
+            resid_rows, rank_total, svd_tol=svd_tol
+        )
+        bases.append(_append_orthonormal(q_prd, q_res, k_extra=k_extra))
+    return OrthogonalBasis(tuple(bases))
+
+
+def select_guarded_rank(
+    rank_clean: Mapping[int, float],
+    rank_worst: Mapping[int, float],
+    *,
+    clean_tol: float = CLEAN_GUARD_TOL,
+    slack: float = SLACK,
+) -> int:
+    """Applies the clean-CV non-inferiority rank guard (section 5.2).
+
+    A rank `k > 0` is eligible only if `A_sel(k, clean) >= A_sel(0, clean) -
+    clean_tol`. Among eligible ranks, selects the `k` maximizing
+    `rank_worst[k]` with ties within `slack` broken toward smaller `k`.
+
+    Args:
+        rank_clean: Selection clean AUROC keyed by candidate rank `k`.
+        rank_worst: Selection worst-condition AUROC keyed by candidate rank `k`.
+        clean_tol: Maximum permitted clean selection AUROC drop (default 0.005).
+        slack: Tie-breaking tolerance on worst-condition AUROC (default 1e-12).
+
+    Returns:
+        Selected candidate rank `k`.
+
+    Raises:
+        ValueError: If `rank_clean` and `rank_worst` keys disagree or lack 0
+            when positive ranks are evaluated.
+    """
+    if not rank_clean or set(rank_clean) != set(rank_worst):
+        raise ValueError("rank_clean and rank_worst must have matching keys")
+    ranks = sorted(rank_clean)
+    if len(ranks) == 1:
+        return ranks[0]
+    if 0 not in rank_clean:
+        raise ValueError("rank 0 baseline is required for the clean-CV guard")
+    clean_floor = float(rank_clean[0]) - clean_tol - slack
+    eligible = [0] + [
+        k for k in ranks if k > 0 and float(rank_clean[k]) >= clean_floor
+    ]
+    best_worst = max(float(rank_worst[k]) for k in eligible)
+    for k in eligible:
+        if float(rank_worst[k]) >= best_worst - slack:
+            return k
+    return 0
+
+
+def fit_l2_logistic_weights(
+    x: FloatArray,
+    labels: IntArray,
+    lambdas: Sequence[float] | FloatArray,
+    *,
+    per_layer: bool = False,
+    device: str = "cpu",
+    max_iter: int = 50,
+    tol: float = 1e-8,
+) -> tuple[Float64Array, Float64Array]:
+    """Fits batched L2 logistic regression and returns exact `(w, b)`.
+
+    Minimizes `(1 / n) sum_i log(1 + exp(-y_i (x_i @ w + b))) + 0.5 * lam *
+    ||w||_2^2` via Newton-CG. Every iterate lies strictly in `rowspace(X)`,
+    preserving orthogonality to any projected-out subspace `Q`.
+
+    Args:
+        x: Features of shape `(L, n, d)`.
+        labels: Binary 0/1 labels of shape `(n,)`.
+        lambdas: Positive L2 penalties `(G,)` when `per_layer=False`, or `(L,)`
+            when `per_layer=True`.
+        per_layer: Fit one penalty per layer instead of a shared grid.
+        device: Torch device (`"cpu"`, `"cuda"`, or `"auto"`).
+        max_iter: Maximum outer Newton iterations.
+        tol: Infinity-norm tolerance on the mean-loss gradient.
+
+    Returns:
+        Tuple `(weights, biases)` in float64 with shapes `(L, G, d)` and
+        `(L, G)` when `per_layer=False`, or `(L, d)` and `(L,)` when
+        `per_layer=True`.
+
+    Raises:
+        ValueError: If input dimensions, labels, or penalties are invalid.
+    """
+    x_np = np.asarray(x)
+    if x_np.ndim != 3:
+        raise ValueError(f"x must be 3D (L, n, d), got {x_np.shape}")
+    k_layers, n_train, width = x_np.shape
+    y_np = np.asarray(labels, dtype=np.int64)
+    if y_np.shape != (n_train,) or not np.isin(y_np, (0, 1)).all():
+        raise ValueError("labels must be binary 1D of length n")
+    if y_np.min() == y_np.max():
+        raise ValueError("labels must contain both classes 0 and 1")
+    lam_arr = np.asarray(lambdas, dtype=np.float64)
+    if lam_arr.ndim != 1 or lam_arr.size == 0 or not (lam_arr > 0.0).all():
+        raise ValueError("lambdas must be positive 1D floats")
+    if per_layer and lam_arr.size != k_layers:
+        raise ValueError(
+            f"per_layer=True expects {k_layers} lambdas, got {lam_arr.size}"
+        )
+
+    dev = torch.device(
+        ("cuda" if torch.cuda.is_available() else "cpu")
+        if device == "auto"
+        else device
+    )
+    use_f64 = dev.type == "cpu"
+    mat_dtype = torch.float64 if use_f64 else torch.float32
+    prev_tf32 = torch.backends.cuda.matmul.allow_tf32
+    if dev.type == "cuda":
+        torch.backends.cuda.matmul.allow_tf32 = False
+    try:
+        x_t = torch.as_tensor(x_np, dtype=mat_dtype, device=dev)
+        x_tr = x_t.transpose(1, 2).contiguous()
+        y_t = torch.as_tensor(y_np, dtype=torch.float64, device=dev).view(
+            1, n_train, 1
+        )
+        y_sign = 2.0 * y_t - 1.0
+        n_models = 1 if per_layer else int(lam_arr.size)
+        # Scale penalty by n_train so summed data loss matches mean-loss lam.
+        alpha_arr = lam_arr * float(n_train)
+        if per_layer:
+            alpha_t = torch.as_tensor(
+                alpha_arr, dtype=torch.float64, device=dev
+            ).view(k_layers, 1, 1)
+        else:
+            alpha_t = torch.as_tensor(
+                alpha_arr, dtype=torch.float64, device=dev
+            ).view(1, 1, n_models)
+
+        w = torch.zeros(
+            (k_layers, width, n_models), dtype=torch.float64, device=dev
+        )
+        bias = torch.zeros(
+            (k_layers, 1, n_models), dtype=torch.float64, device=dev
+        )
+
+        def matmul_x(vec: torch.Tensor) -> torch.Tensor:
+            if use_f64:
+                return torch.bmm(x_t, vec)
+            return torch.bmm(x_t, vec.to(torch.float32)).to(torch.float64)
+
+        def matmul_xt(vec: torch.Tensor) -> torch.Tensor:
+            if use_f64:
+                return torch.bmm(x_tr, vec)
+            return torch.bmm(x_tr, vec.to(torch.float32)).to(torch.float64)
+
+        def loss_from_z(
+            z_val: torch.Tensor, w_val: torch.Tensor
+        ) -> torch.Tensor:
+            data_loss = fn.softplus(-y_sign * z_val).sum(dim=1)
+            reg_loss = 0.5 * alpha_t.squeeze(1) * (w_val * w_val).sum(dim=1)
+            return data_loss + reg_loss
+
+        z = torch.zeros(
+            (k_layers, n_train, n_models), dtype=torch.float64, device=dev
+        )
+        cur_loss = loss_from_z(z, w)
+        active = torch.ones((k_layers, n_models), dtype=torch.bool, device=dev)
+        scaled_tol = tol * float(n_train)
+
+        for _ in range(max_iter):
+            prob = torch.sigmoid(z)
+            diff = prob - y_t
+            gw = matmul_xt(diff) + alpha_t * w
+            gb = diff.sum(dim=1, keepdim=True)
+            gnorm_inf = torch.maximum(gw.abs().amax(dim=1), gb.abs().squeeze(1))
+            active = active & (gnorm_inf > scaled_tol)
+            if not active.any():
+                break
+
+            hes_w = torch.clamp(prob * (1.0 - prob), min=1e-12)
+            dw = torch.zeros_like(w)
+            db = torch.zeros_like(bias)
+            rw = -gw
+            rb = -gb
+            pw = rw.clone()
+            pb = rb.clone()
+            rs_old = (rw * rw).sum(dim=1) + (rb * rb).sum(dim=1)
+            g_l2 = torch.sqrt(rs_old)
+            eta = torch.minimum(torch.full_like(g_l2, 0.1), g_l2)
+            cg_tol_sq = (eta * g_l2) ** 2
+            cg_live = active.clone()
+
+            for _cg in range(40):
+                if not cg_live.any():
+                    break
+                u = matmul_x(pw) + pb
+                q = hes_w * u
+                hpw = matmul_xt(q) + alpha_t * pw
+                hpb = q.sum(dim=1, keepdim=True)
+                denom = (pw * hpw).sum(dim=1) + (pb * hpb).sum(dim=1)
+                safe_denom = torch.where(
+                    denom > 1e-30, denom, torch.ones_like(denom)
+                )
+                step_cg = torch.where(
+                    cg_live & (denom > 1e-30),
+                    rs_old / safe_denom,
+                    torch.zeros_like(rs_old),
+                )
+                step_3 = step_cg.unsqueeze(1)
+                dw = dw + step_3 * pw
+                db = db + step_3 * pb
+                rw = rw - step_3 * hpw
+                rb = rb - step_3 * hpb
+                rs_new = (rw * rw).sum(dim=1) + (rb * rb).sum(dim=1)
+                cg_live = cg_live & (rs_new > cg_tol_sq) & (denom > 1e-30)
+                safe_rs = torch.where(
+                    rs_old > 1e-30, rs_old, torch.ones_like(rs_old)
+                )
+                beta = torch.where(
+                    cg_live & (rs_old > 1e-30),
+                    rs_new / safe_rs,
+                    torch.zeros_like(rs_old),
+                ).unsqueeze(1)
+                pw = rw + beta * pw
+                pb = rb + beta * pb
+                rs_old = rs_new
+
+            dir_deriv = (gw * dw).sum(dim=1) + (gb * db).sum(dim=1)
+            bad_dir = active & (dir_deriv >= 0.0)
+            if bad_dir.any():
+                mask3 = bad_dir.unsqueeze(1)
+                dw = torch.where(mask3, -gw, dw)
+                db = torch.where(mask3, -gb, db)
+                dir_deriv = (gw * dw).sum(dim=1) + (gb * db).sum(dim=1)
+
+            dz = matmul_x(dw) + db
+            step = torch.where(
+                active, torch.ones_like(cur_loss), torch.zeros_like(cur_loss)
+            )
+            accepted = ~active
+            for _ls in range(25):
+                if accepted.all():
+                    break
+                step3 = step.unsqueeze(1)
+                cand_w = w + step3 * dw
+                cand_z = z + step3 * dz
+                cand_loss = loss_from_z(cand_z, cand_w)
+                ok = cand_loss <= cur_loss + 1e-4 * step * dir_deriv
+                newly_ok = (~accepted) & ok
+                if newly_ok.any():
+                    m3 = newly_ok.unsqueeze(1)
+                    w = torch.where(m3, cand_w, w)
+                    bias = torch.where(m3, bias + step3 * db, bias)
+                    z = torch.where(m3, cand_z, z)
+                    cur_loss = torch.where(newly_ok, cand_loss, cur_loss)
+                    accepted = accepted | newly_ok
+                step = torch.where(accepted, step, step * 0.5)
+
+        w_np = w.permute(0, 2, 1).cpu().numpy()
+        b_np = bias.squeeze(1).cpu().numpy()
+        if per_layer:
+            return (
+                np.asarray(w_np[:, 0, :], dtype=np.float64),
+                np.asarray(b_np[:, 0], dtype=np.float64),
+            )
+        return (
+            np.asarray(w_np, dtype=np.float64),
+            np.asarray(b_np, dtype=np.float64),
+        )
+    finally:
+        if dev.type == "cuda":
+            torch.backends.cuda.matmul.allow_tf32 = prev_tf32
+
+
+def trajectory_stats(
+    scores: FloatArray,
+    offsets: IntArray,
+    *,
+    window: int = ROLLING_WINDOW,
+) -> Float64Array:
+    """Computes the 4-statistic trajectory summary per layer (section 5.2).
+
+    For each layer `l` and sequence `i`, returns `(last, mean, rolling_max_W,
+    spread)` in columns `[4*l, 4*l + 1, 4*l + 2, 4*l + 3]`.
+
+    Args:
+        scores: Per-token scores of shape `(L, total_tokens)`.
+        offsets: Sequence boundaries of shape `(n_items + 1,)`.
+        window: Rolling mean window width `W` (default 10).
+
+    Returns:
+        Summary feature matrix of shape `(n_items, 4 * L)` in float64.
+
+    Raises:
+        ValueError: If `window < 1` or shapes disagree.
+    """
+    if window < 1:
+        raise ValueError(f"window must be >= 1, got {window}")
+    sc = np.asarray(scores, dtype=np.float64)
+    offs = np.asarray(offsets, dtype=np.int64)
+    if sc.ndim != 2 or offs.ndim != 1 or offs.size < 2:
+        raise ValueError("scores must be 2D (L, T) and offsets 1D")
+    if int(offs[0]) != 0 or int(offs[-1]) != sc.shape[1]:
+        raise ValueError("offsets do not match scores length")
+    n_layers = sc.shape[0]
+    n_items = int(offs.size - 1)
+    lengths = np.diff(offs)
+    if np.any(lengths <= 0):
+        raise ValueError("every item must have at least one token")
+
+    last_vals = sc[:, offs[1:] - 1]
+    mean_vals = np.add.reduceat(sc, offs[:-1], axis=1) / lengths[None, :]
+    expanded_mean = np.repeat(mean_vals, lengths, axis=1)
+    sq_dev = (sc - expanded_mean) ** 2
+    var_vals = np.add.reduceat(sq_dev, offs[:-1], axis=1) / lengths[None, :]
+    spread_vals = np.where(
+        lengths[None, :] > 1, np.sqrt(np.maximum(var_vals, 0.0)), 0.0
+    )
+
+    rmax_vals = mean_vals.copy()
+    long_indices = np.flatnonzero(lengths >= window)
+    if long_indices.size > 0:
+        cs = np.zeros((n_layers, sc.shape[1] + 1), dtype=np.float64)
+        np.cumsum(sc, axis=1, out=cs[:, 1:])
+        inv_w = 1.0 / float(window)
+        for idx in long_indices:
+            start = int(offs[idx])
+            end = int(offs[idx + 1])
+            win_means = (
+                cs[:, start + window : end + 1]
+                - cs[:, start : end + 1 - window]
+            ) * inv_w
+            rmax_vals[:, idx] = win_means.max(axis=1)
+
+    out = np.empty((n_items, 4 * n_layers), dtype=np.float64)
+    for layer in range(n_layers):
+        base = 4 * layer
+        out[:, base] = last_vals[layer]
+        out[:, base + 1] = mean_vals[layer]
+        out[:, base + 2] = rmax_vals[layer]
+        out[:, base + 3] = spread_vals[layer]
+    return out
+
+
+def shrunk_stack_prior(n_layers: int) -> Float64Array:
+    """Returns the depth-scale prior `p_prior` of shape `(4 * L,)` (5.2).
+
+    Places `1 / (3 L)` on each signed statistic (`last`, `mean`,
+    `rolling_max_W`) across all `L` layers and `0.0` on `spread`.
+
+    Args:
+        n_layers: Number of layers `L >= 1`.
+
+    Returns:
+        Prior vector of shape `(4 * L,)`.
+
+    Raises:
+        ValueError: If `n_layers < 1`.
+    """
+    if n_layers < 1:
+        raise ValueError(f"n_layers must be >= 1, got {n_layers}")
+    prior = np.zeros(4 * n_layers, dtype=np.float64)
+    weight = 1.0 / float(3 * n_layers)
+    for layer in range(n_layers):
+        base = 4 * layer
+        prior[base : base + 3] = weight
+    return prior
+
+
+def fit_shrunk_stack(
+    z_oof: FloatArray,
+    labels: IntArray,
+    *,
+    prior: FloatArray,
+    lam: float,
+) -> tuple[Float64Array, float]:
+    """Solves the convex `ShrunkStack` logistic problem (section 5.2).
+
+    Minimizes `(1 / n) sum_i log(1 + exp(-y_i (z_i @ w + b))) + (lam / 2) *
+    ||w - prior||_2^2` via damped Newton-Cholesky with L-BFGS-B fallback.
+
+    Args:
+        z_oof: Standardized OOF trajectory features of shape `(n, m)`.
+        labels: Binary 0/1 labels of shape `(n,)`.
+        prior: Prior weight vector of shape `(m,)`.
+        lam: Positive shrinkage strength `lambda_s`.
+
+    Returns:
+        Tuple `(weights, bias)` where `weights` has shape `(m,)`.
+
+    Raises:
+        ValueError: If shapes disagree, labels are invalid, or `lam <= 0`.
+    """
+    z = np.asarray(z_oof, dtype=np.float64)
+    y_bin = np.asarray(labels, dtype=np.int64)
+    p = np.asarray(prior, dtype=np.float64)
+    if z.ndim != 2 or y_bin.shape != (z.shape[0],) or p.shape != (z.shape[1],):
+        raise ValueError("z_oof, labels, and prior shapes disagree")
+    if lam <= 0.0:
+        raise ValueError(f"lam must be positive, got {lam}")
+    if not np.isin(y_bin, (0, 1)).all() or y_bin.min() == y_bin.max():
+        raise ValueError("labels must be binary with both classes present")
+
+    n_rows, n_feat = z.shape
+    y_signed = 2.0 * y_bin.astype(np.float64) - 1.0
+    inv_n = 1.0 / float(n_rows)
+    w = p.copy()
+    bias = 0.0
+    eye_reg = lam * np.eye(n_feat, dtype=np.float64)
+
+    def _objective(w_val: Float64Array, b_val: float) -> float:
+        margin = y_signed * (z @ w_val + b_val)
+        diff = w_val - p
+        return float(np.mean(np.logaddexp(0.0, -margin))) + 0.5 * lam * float(
+            diff @ diff
+        )
+
+    cur_loss = _objective(w, bias)
+    converged = False
+    for _ in range(40):
+        margin = y_signed * (z @ w + bias)
+        p_neg = expit(-margin)
+        p_pos = expit(margin)
+        r = -(y_signed * inv_n) * p_neg
+        gw = z.T @ r + lam * (w - p)
+        gb = float(r.sum())
+        if float(np.hypot(np.linalg.norm(gw), abs(gb))) < 1e-11:
+            converged = True
+            break
+        w_h = inv_n * p_neg * p_pos
+        zw = z * w_h[:, None]
+        hess = np.empty((n_feat + 1, n_feat + 1), dtype=np.float64)
+        hess[:n_feat, :n_feat] = zw.T @ z + eye_reg
+        h_zb = zw.sum(axis=0)
+        hess[:n_feat, n_feat] = h_zb
+        hess[n_feat, :n_feat] = h_zb
+        hess[n_feat, n_feat] = float(w_h.sum()) + 1e-12
+        grad = np.empty(n_feat + 1, dtype=np.float64)
+        grad[:n_feat] = gw
+        grad[n_feat] = gb
+        try:
+            step = -cho_solve(
+                cho_factor(hess, check_finite=False), grad, check_finite=False
+            )
+        except np.linalg.LinAlgError:
+            step = -np.linalg.lstsq(hess, grad, rcond=None)[0]
+        dw = step[:n_feat]
+        db = float(step[n_feat])
+        slope = float(grad @ step)
+        if slope >= 0.0:
+            break
+        alpha = 1.0
+        accepted = False
+        while alpha > 1e-10:
+            cand_w = w + alpha * dw
+            cand_b = bias + alpha * db
+            cand_loss = _objective(cand_w, cand_b)
+            if cand_loss <= cur_loss + 1e-4 * alpha * slope:
+                w = cand_w
+                bias = cand_b
+                cur_loss = cand_loss
+                accepted = True
+                break
+            alpha *= 0.5
+        if not accepted:
+            break
+
+    if not converged:
+
+        def _scipy_obj(
+            params: Float64Array,
+        ) -> tuple[float, Float64Array]:
+            w_cur = params[:n_feat]
+            b_cur = float(params[n_feat])
+            margin_cur = y_signed * (z @ w_cur + b_cur)
+            p_neg_cur = expit(-margin_cur)
+            r_cur = -(y_signed * inv_n) * p_neg_cur
+            diff_cur = w_cur - p
+            grad_cur = np.empty(n_feat + 1, dtype=np.float64)
+            grad_cur[:n_feat] = z.T @ r_cur + lam * diff_cur
+            grad_cur[n_feat] = float(r_cur.sum())
+            val = float(
+                np.mean(np.logaddexp(0.0, -margin_cur))
+            ) + 0.5 * lam * float(diff_cur @ diff_cur)
+            return val, grad_cur
+
+        res = minimize(
+            _scipy_obj,
+            np.append(w, bias),
+            jac=True,
+            method="L-BFGS-B",
+            options={"gtol": 1e-11, "ftol": 1e-15, "maxiter": 1000},
+        )
+        w = np.asarray(res.x[:n_feat], dtype=np.float64)
+        bias = float(res.x[n_feat])
+
+    return w, bias
+
+
+@dataclass(frozen=True, eq=False)
+class ShrunkStackFit:
+    """Fitted `ShrunkStack` depth-scale combiner.
+
+    Attributes:
+        weights: Fitted weights on standardized `4 x L` features.
+        bias: Fitted intercept.
+        lam: Selected shrinkage penalty `lambda_s`.
+        prior: Depth-scale prior `p_prior`.
+        oof_mean: OOF column means, shape `(4 * L,)`.
+        oof_std: OOF column standard deviations, shape `(4 * L,)`.
+    """
+
+    weights: Float64Array
+    bias: float
+    lam: float
+    prior: Float64Array
+    oof_mean: Float64Array
+    oof_std: Float64Array
+
+    def score(self, raw_features: FloatArray) -> Float64Array:
+        """Scores unstandardized `4 x L` trajectory features.
+
+        Args:
+            raw_features: Feature array of shape `(n, 4 * L)`.
+
+        Returns:
+            Scores of shape `(n,)`.
+        """
+        feats = np.asarray(raw_features, dtype=np.float64)
+        standardized = (feats - self.oof_mean) / self.oof_std
+        return np.asarray(
+            standardized @ self.weights + self.bias, dtype=np.float64
+        )
+
+
+@dataclass(frozen=True, eq=False)
+class DMLTOrthFit:
+    """Fitted `DMLT-Orth` reader and its selection/report scores.
+
+    Attributes:
+        standardizer: Clean-training scalar-RMS standardizer.
+        basis: Selected per-layer orthonormal basis `Q_{l, k*}`.
+        selected_rank: Chosen orthogonalization rank `k*`.
+        rank_diagnostics: Mapping `k -> {"clean": ..., "worst": ...}`.
+        layer_weights: Fitted layer weights `w_l` in standardized coordinates,
+            shape `(L, d)`.
+        layer_biases: Fitted layer intercepts `b_l`, shape `(L,)`.
+        layer_lambdas: Selected per-layer L2 penalties, shape `(L,)`.
+        layer_criteria: Per-layer selection worst AUROCs, shape `(L,)`.
+        stacker: Fitted `ShrunkStackFit`.
+        criterion: Selection worst-condition AUROC of the fitted reader.
+        select_scores: Selection scores of shape `(n_sel, C_sel)`.
+        report_scores: Report scores per block, each `(m, C_rep)`.
+        window: Rolling mean window width `W`.
+    """
+
+    standardizer: LayerStandardizer
+    basis: OrthogonalBasis
+    selected_rank: int
+    rank_diagnostics: Mapping[int, Mapping[str, float]]
+    layer_weights: Float64Array
+    layer_biases: Float64Array
+    layer_lambdas: Float64Array
+    layer_criteria: Float64Array
+    stacker: ShrunkStackFit
+    criterion: float
+    select_scores: Float64Array
+    report_scores: list[Float64Array]
+    window: int = ROLLING_WINDOW
+
+    def trajectory_features(self, seqs: TokenSequences) -> Float64Array:
+        """Computes unstandardized `4 x L` trajectory features for `seqs`.
+
+        Args:
+            seqs: Raw (unstandardized) token sequences.
+
+        Returns:
+            Array of shape `(seqs.n_items, 4 * L)`.
+        """
+        std_seqs = self.standardizer.transform(seqs)
+        proj_seqs = self.basis.project_sequences(std_seqs)
+        token_scores = _score_tokens(
+            proj_seqs.data, self.layer_weights, self.layer_biases
+        )
+        return trajectory_stats(
+            token_scores, proj_seqs.offsets, window=self.window
+        )
+
+    def score_sequences(self, seqs: TokenSequences) -> Float64Array:
+        """Scores raw token sequences end-to-end.
+
+        Args:
+            seqs: Raw token sequences.
+
+        Returns:
+            Scores of shape `(seqs.n_items,)`.
+        """
+        return self.stacker.score(self.trajectory_features(seqs))
+
+    def steering_directions(self) -> Float64Array:
+        """Returns residual-stream steering vectors `w_raw_l = w_l / rms_l`.
+
+        Returns:
+            Array of shape `(L, d)` satisfying `Q_l^T w_raw_l == 0`.
+        """
+        return np.asarray(
+            self.layer_weights / self.standardizer.rms[:, None],
+            dtype=np.float64,
+        )
+
+
+def _score_tokens(
+    data: FloatArray,
+    weights: Float64Array,
+    biases: Float64Array,
+) -> Float64Array:
+    """Scores `(L, T, d)` activations with `(L, d)` weights and `(L,)` bias."""
+    arr = np.asarray(data, dtype=np.float64)
+    return np.asarray(
+        np.einsum("ltd,ld->lt", arr, weights) + biases[:, None],
+        dtype=np.float64,
+    )
+
+
+def _design_last_and_mean(
+    seqs: TokenSequences, labels: IntArray
+) -> tuple[Float64Array, IntArray]:
+    """Stacks `[z_last, z_mean]` views unless every item is single-token."""
+    z_last = seqs.last_tokens()
+    if bool(np.all(seqs.lengths == 1)):
+        return z_last, labels
+    z_mean = seqs.mean_tokens()
+    x_both = np.concatenate([z_last, z_mean], axis=1)
+    y_both = np.concatenate([labels, labels])
+    return x_both, y_both
+
+
+def _rendering_row_indices(text_idx: IntArray, n_renderings: int) -> IntArray:
+    offsets = np.arange(n_renderings, dtype=np.int64)
+    return (text_idx[:, None] * n_renderings + offsets[None, :]).ravel()
+
+
+def _fit_part_a_for_basis(
+    train_seqs: TokenSequences,
+    labels: IntArray,
+    n_train_renderings: int,
+    folds: Sequence[tuple[IntArray, IntArray]],
+    select_seqs: TokenSequences,
+    select_labels: IntArray,
+    n_sel_conditions: int,
+    standardizer: LayerStandardizer,
+    basis: OrthogonalBasis,
+    *,
+    lambdas: Sequence[float],
+    stack_lambdas: Sequence[float],
+    window: int,
+    device: str,
+) -> tuple[
+    Float64Array,
+    Float64Array,
+    Float64Array,
+    Float64Array,
+    ShrunkStackFit,
+    float,
+    Float64Array,
+]:
+    """Fits Part A (per-layer trajectory + OOF + ShrunkStack) for one basis."""
+    n_layers = train_seqs.n_layers
+    n_texts = int(labels.size)
+    n_train_items = n_texts * n_train_renderings
+    n_sel_texts = int(select_labels.size)
+    row_labels = np.repeat(labels, n_train_renderings)
+    lam_arr = np.asarray(lambdas, dtype=np.float64)
+    n_lam = int(lam_arr.size)
+
+    train_proj = basis.project_sequences(standardizer.transform(train_seqs))
+    sel_proj = basis.project_sequences(standardizer.transform(select_seqs))
+
+    x_train, y_train = _design_last_and_mean(train_proj, row_labels)
+    grid_w, grid_b = fit_l2_logistic_weights(
+        x_train, y_train, lam_arr, per_layer=False, device=device
+    )
+
+    # Select each layer's L2 penalty on the selection block using the
+    # prior-weighted signed trajectory average (reduces to last when T=1).
+    layer_crit = np.empty((n_layers, n_lam), dtype=np.float64)
+    sel_data64 = np.asarray(sel_proj.data, dtype=np.float64)
+    for j in range(n_lam):
+        tok_scores = _score_tokens(sel_data64, grid_w[:, j, :], grid_b[:, j])
+        stats_j = trajectory_stats(tok_scores, sel_proj.offsets, window=window)
+        # Signed summary mean per layer: shape (L, n_sel, C_sel).
+        layer_summary = np.empty(
+            (n_layers, n_sel_texts, n_sel_conditions), dtype=np.float64
+        )
+        for layer in range(n_layers):
+            base = 4 * layer
+            avg_signed = stats_j[:, base : base + 3].mean(axis=1)
+            layer_summary[layer] = avg_signed.reshape(
+                n_sel_texts, n_sel_conditions
+            )
+        layer_crit[:, j] = worst_condition_auroc(layer_summary, select_labels)
+
+    best_j = pick_grid(layer_crit, lam_arr)
+    layer_idx = np.arange(n_layers)
+    chosen_lambdas = lam_arr[best_j]
+    chosen_criteria = layer_crit[layer_idx, best_j]
+    chosen_w = grid_w[layer_idx, best_j]
+    chosen_b = grid_b[layer_idx, best_j]
+
+    # Full-fit trajectory features on the selection block.
+    sel_tokens = _score_tokens(sel_data64, chosen_w, chosen_b)
+    sel_raw_feats = trajectory_stats(
+        sel_tokens, sel_proj.offsets, window=window
+    )
+
+    # Out-of-fold 4 x L trajectory features across cluster_pair_folds.
+    oof_raw = np.empty((n_train_items, 4 * n_layers), dtype=np.float64)
+    for fit_texts, held_texts in folds:
+        fit_rows = _rendering_row_indices(fit_texts, n_train_renderings)
+        held_rows = _rendering_row_indices(held_texts, n_train_renderings)
+        fold_clean_local = np.arange(
+            0, fit_rows.size, n_train_renderings, dtype=np.int64
+        )
+        fold_train_raw = train_seqs.slice_items(fit_rows)
+        fold_held_raw = train_seqs.slice_items(held_rows)
+        fold_std = fit_layer_standardizer(fold_train_raw, fold_clean_local)
+        fold_train_proj = basis.project_sequences(
+            fold_std.transform(fold_train_raw)
+        )
+        fold_held_proj = basis.project_sequences(
+            fold_std.transform(fold_held_raw)
+        )
+        x_f, y_f = _design_last_and_mean(fold_train_proj, row_labels[fit_rows])
+        w_f, b_f = fit_l2_logistic_weights(
+            x_f, y_f, chosen_lambdas, per_layer=True, device=device
+        )
+        held_tok = _score_tokens(fold_held_proj.data, w_f, b_f)
+        oof_raw[held_rows] = trajectory_stats(
+            held_tok, fold_held_proj.offsets, window=window
+        )
+
+    # Standardize OOF 4 x L features strictly on OOF training statistics.
+    oof_mean = oof_raw.mean(axis=0)
+    oof_dev = oof_raw.std(axis=0)
+    oof_std = np.where(oof_dev > 1e-8, oof_dev, 1.0)
+    z_oof = (oof_raw - oof_mean) / oof_std
+    z_sel = (sel_raw_feats - oof_mean) / oof_std
+
+    prior = shrunk_stack_prior(n_layers)
+    stack_lam_arr = np.asarray(stack_lambdas, dtype=np.float64)
+    stack_weights_list: list[Float64Array] = []
+    stack_biases_list: list[float] = []
+    sel_grid = np.empty(
+        (stack_lam_arr.size, n_sel_texts, n_sel_conditions), dtype=np.float64
+    )
+    for idx, lam_s in enumerate(stack_lam_arr):
+        w_s, b_s = fit_shrunk_stack(
+            z_oof, row_labels, prior=prior, lam=float(lam_s)
+        )
+        stack_weights_list.append(w_s)
+        stack_biases_list.append(b_s)
+        sel_grid[idx] = (z_sel @ w_s + b_s).reshape(
+            n_sel_texts, n_sel_conditions
+        )
+
+    stack_crit = worst_condition_auroc(sel_grid, select_labels)
+    best_s = int(pick_grid(stack_crit[None, :], stack_lam_arr)[0])
+    stacker = ShrunkStackFit(
+        weights=stack_weights_list[best_s],
+        bias=stack_biases_list[best_s],
+        lam=float(stack_lam_arr[best_s]),
+        prior=prior,
+        oof_mean=oof_mean,
+        oof_std=oof_std,
+    )
+    return (
+        chosen_w,
+        chosen_b,
+        chosen_lambdas,
+        chosen_criteria,
+        stacker,
+        float(stack_crit[best_s]),
+        sel_grid[best_s],
+    )
+
+
+def fit_dmlt_orth(
+    train_seqs: TokenSequences,
+    labels: IntArray,
+    pairs: IntArray,
+    texts: Sequence[str],
+    select_seqs: TokenSequences,
+    select_labels: IntArray,
+    *,
+    n_train_renderings: int = 1,
+    n_sel_conditions: int = 1,
+    pool_high: FloatArray | None = None,
+    pool_low: FloatArray | None = None,
+    fixed_basis: OrthogonalBasis | None = None,
+    candidate_ranks: Sequence[int] = CANDIDATE_RANKS,
+    reports: Sequence[tuple[TokenSequences, int]] = (),
+    lambdas: Sequence[float] = LAMBDAS,
+    stack_lambdas: Sequence[float] = STACK_LAMBDAS,
+    window: int = ROLLING_WINDOW,
+    n_folds: int = N_FOLDS,
+    fold_seed: int = 0,
+    clean_guard_tol: float = CLEAN_GUARD_TOL,
+    device: str = "cpu",
+) -> DMLTOrthFit:
+    """Fits `DMLT-Orth` (or an explicit ablation) end-to-end (section 5.2).
+
+    Args:
+        train_seqs: Training token sequences, length `len(labels) *
+            n_train_renderings` in text-major order with rendering 0 clean.
+        labels: Binary 0/1 labels of the training texts, shape `(n_train,)`.
+        pairs: Pair ids of the training texts, shape `(n_train,)`.
+        texts: Raw training texts, length `n_train`, for `cluster_pair_folds`.
+        select_seqs: Selection token sequences, length `len(select_labels) *
+            n_sel_conditions` in text-major order with condition 0 clean.
+        select_labels: Binary 0/1 labels of the selection texts.
+        n_train_renderings: Renderings per training text (`1` for clean
+            training, `K` for decoy-augmented training).
+        n_sel_conditions: Conditions per selection text (condition 0 is clean).
+        pool_high: Unlabeled pool activations at `high` levels, `(L, M, W, d)`.
+        pool_low: Unlabeled pool activations at `low` levels, `(L, M, W, d)`.
+        fixed_basis: Optional prebuilt `OrthogonalBasis` (for ablations such as
+            `Q_prd3` or `Q_hyb13`); bypasses rank guard search when provided.
+        candidate_ranks: Ranks evaluated by the clean-CV rank guard.
+        reports: Optional `(report_seqs, n_conditions)` blocks to score.
+        lambdas: Per-layer L2 logistic penalty grid.
+        stack_lambdas: `ShrunkStack` penalty grid.
+        window: Rolling mean window `W` (default 10).
+        n_folds: Number of pair/group cross-fitting folds (default 5).
+        fold_seed: Seed passed to `cluster_pair_folds`.
+        clean_guard_tol: Clean selection non-inferiority margin (default 0.005).
+        device: Torch device for layer logistic fits.
+
+    Returns:
+        Fitted `DMLTOrthFit`.
+
+    Raises:
+        ValueError: If sequence counts, shapes, or pool arguments are invalid.
+    """
+    n_texts = int(labels.size)
+    if (
+        n_train_renderings < 1
+        or train_seqs.n_items != n_texts * n_train_renderings
+    ):
+        raise ValueError(
+            "train_seqs item count must equal len(labels) * n_train_renderings"
+        )
+    if (
+        n_sel_conditions < 1
+        or select_seqs.n_items != int(select_labels.size) * n_sel_conditions
+    ):
+        raise ValueError(
+            "select_seqs item count must equal len(select_labels) * "
+            "n_sel_conditions"
+        )
+    if (
+        select_seqs.n_layers != train_seqs.n_layers
+        or select_seqs.d_model != train_seqs.d_model
+    ):
+        raise ValueError("select_seqs layers and width must match train_seqs")
+
+    clean_indices = np.arange(
+        0, train_seqs.n_items, n_train_renderings, dtype=np.int64
+    )
+    standardizer = fit_layer_standardizer(train_seqs, clean_indices)
+    folds = mr.cluster_pair_folds(
+        pair_matrix(pairs), texts, n_folds=n_folds, seed=fold_seed
+    )
+
+    if fixed_basis is not None:
+        rank_fixed = max(fixed_basis.ranks, default=0)
+        candidates: list[tuple[int, OrthogonalBasis]] = [
+            (rank_fixed, fixed_basis)
+        ]
+    else:
+        ranks_sorted = sorted(set(candidate_ranks))
+        if not ranks_sorted:
+            raise ValueError("candidate_ranks must be non-empty")
+        max_k = max(ranks_sorted)
+        if max_k > 0:
+            if pool_high is None or pool_low is None:
+                raise ValueError(
+                    "pool_high and pool_low are required when max rank > 0"
+                )
+            full_basis = build_paired_subspace(
+                pool_high, pool_low, standardizer.rms, max_rank=max_k
+            )
+        else:
+            full_basis = OrthogonalBasis.empty(
+                train_seqs.n_layers, train_seqs.d_model
+            )
+        candidates = [(k, full_basis.truncate(k)) for k in ranks_sorted]
+
+    rank_clean: dict[int, float] = {}
+    rank_worst: dict[int, float] = {}
+    rank_fits: dict[
+        int,
+        tuple[
+            OrthogonalBasis,
+            Float64Array,
+            Float64Array,
+            Float64Array,
+            Float64Array,
+            ShrunkStackFit,
+            float,
+            Float64Array,
+        ],
+    ] = {}
+    for k, basis in candidates:
+        fit_k = _fit_part_a_for_basis(
+            train_seqs,
+            labels,
+            n_train_renderings,
+            folds,
+            select_seqs,
+            select_labels,
+            n_sel_conditions,
+            standardizer,
+            basis,
+            lambdas=lambdas,
+            stack_lambdas=stack_lambdas,
+            window=window,
+            device=device,
+        )
+        sel_scores_k = fit_k[6]
+        rank_clean[k] = float(auroc(sel_scores_k[:, 0], select_labels))
+        rank_worst[k] = float(fit_k[5])
+        rank_fits[k] = (basis, *fit_k)
+
+    selected_k = select_guarded_rank(
+        rank_clean, rank_worst, clean_tol=clean_guard_tol
+    )
+    (
+        win_basis,
+        win_w,
+        win_b,
+        win_lambdas,
+        win_criteria,
+        win_stacker,
+        win_crit,
+        win_sel_scores,
+    ) = rank_fits[selected_k]
+
+    clean_floor = (
+        rank_clean[0] - clean_guard_tol - SLACK if 0 in rank_clean else -np.inf
+    )
+    diagnostics = MappingProxyType(
+        {
+            k: MappingProxyType(
+                {
+                    "clean": rank_clean[k],
+                    "worst": rank_worst[k],
+                    "eligible": float(
+                        1.0 if (k == 0 or rank_clean[k] >= clean_floor) else 0.0
+                    ),
+                }
+            )
+            for k in sorted(rank_clean)
+        }
+    )
+
+    fitted = DMLTOrthFit(
+        standardizer=standardizer,
+        basis=win_basis,
+        selected_rank=selected_k,
+        rank_diagnostics=diagnostics,
+        layer_weights=win_w,
+        layer_biases=win_b,
+        layer_lambdas=win_lambdas,
+        layer_criteria=win_criteria,
+        stacker=win_stacker,
+        criterion=win_crit,
+        select_scores=win_sel_scores,
+        report_scores=[],
+        window=window,
+    )
+    report_scores: list[Float64Array] = []
+    for rep_seqs, n_rep_conds in reports:
+        if rep_seqs.n_items % n_rep_conds != 0:
+            raise ValueError(
+                "report sequence count must be divisible by n_rep_conds"
+            )
+        rep_flat = fitted.score_sequences(rep_seqs)
+        report_scores.append(rep_flat.reshape(-1, n_rep_conds))
+
+    return DMLTOrthFit(
+        standardizer=standardizer,
+        basis=win_basis,
+        selected_rank=selected_k,
+        rank_diagnostics=diagnostics,
+        layer_weights=win_w,
+        layer_biases=win_b,
+        layer_lambdas=win_lambdas,
+        layer_criteria=win_criteria,
+        stacker=win_stacker,
+        criterion=win_crit,
+        select_scores=win_sel_scores,
+        report_scores=report_scores,
+        window=window,
+    )
