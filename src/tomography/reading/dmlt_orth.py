@@ -1500,11 +1500,11 @@ def _build_layer_chunk_design(
     return x_chunk
 
 
-def _fit_part_a_for_basis(
+def _fit_part_a_layers(
     train_seqs: TokenSequences,
     train_last: Float32Array,
     train_mean: Float64Array | None,
-    labels: IntArray,
+    row_labels: IntArray,
     n_train_renderings: int,
     folds: Sequence[tuple[IntArray, IntArray]],
     fold_stds: Sequence[LayerStandardizer],
@@ -1515,7 +1515,6 @@ def _fit_part_a_for_basis(
     basis: OrthogonalBasis,
     *,
     lambdas: Sequence[float],
-    stack_lambdas: Sequence[float],
     window: int,
     chunk_items: int,
     layer_chunk: int | None,
@@ -1525,17 +1524,14 @@ def _fit_part_a_for_basis(
     Float64Array,
     Float64Array,
     Float64Array,
-    ShrunkStackFit,
-    float,
+    Float64Array,
     Float64Array,
 ]:
-    """Fits Part A (per-layer trajectory + OOF + ShrunkStack) for one basis."""
+    """Fits per-layer Part A directions, selection stats, and OOF features."""
     n_layers = train_seqs.n_layers
     d_model = train_seqs.d_model
-    n_texts = int(labels.size)
-    n_train_items = n_texts * n_train_renderings
+    n_train_items = int(row_labels.size)
     n_sel_texts = int(select_labels.size)
-    row_labels = np.repeat(labels, n_train_renderings)
     lam_arr = np.asarray(lambdas, dtype=np.float64)
     n_lam = int(lam_arr.size)
 
@@ -1667,7 +1663,28 @@ def _fit_part_a_for_basis(
             chunk_items=chunk_items,
         )
 
-    # Standardize OOF 4 x L features strictly on OOF training statistics.
+    return (
+        chosen_w,
+        chosen_b,
+        chosen_lambdas,
+        chosen_criteria,
+        sel_raw_feats,
+        oof_raw,
+    )
+
+
+def _finalize_part_a_stack(
+    oof_raw: Float64Array,
+    sel_raw_feats: Float64Array,
+    row_labels: IntArray,
+    select_labels: IntArray,
+    *,
+    n_layers: int,
+    n_sel_conditions: int,
+    stack_lambdas: Sequence[float],
+) -> tuple[ShrunkStackFit, float, Float64Array]:
+    """Standardizes OOF 4 x L features and fits `ShrunkStack` on selection."""
+    n_sel_texts = int(select_labels.size)
     oof_mean = oof_raw.mean(axis=0)
     oof_dev = oof_raw.std(axis=0)
     oof_std = np.where(oof_dev > 1e-8, oof_dev, 1.0)
@@ -1701,15 +1718,557 @@ def _fit_part_a_for_basis(
         oof_mean=oof_mean,
         oof_std=oof_std,
     )
+    return stacker, float(stack_crit[best_s]), sel_grid[best_s]
+
+
+def _fit_part_a_for_basis(
+    train_seqs: TokenSequences,
+    train_last: Float32Array,
+    train_mean: Float64Array | None,
+    labels: IntArray,
+    n_train_renderings: int,
+    folds: Sequence[tuple[IntArray, IntArray]],
+    fold_stds: Sequence[LayerStandardizer],
+    select_seqs: TokenSequences,
+    select_labels: IntArray,
+    n_sel_conditions: int,
+    standardizer: LayerStandardizer,
+    basis: OrthogonalBasis,
+    *,
+    lambdas: Sequence[float],
+    stack_lambdas: Sequence[float],
+    window: int,
+    chunk_items: int,
+    layer_chunk: int | None,
+    device: str,
+) -> tuple[
+    Float64Array,
+    Float64Array,
+    Float64Array,
+    Float64Array,
+    ShrunkStackFit,
+    float,
+    Float64Array,
+]:
+    """Fits Part A (per-layer trajectory + OOF + ShrunkStack) for one basis."""
+    row_labels = np.repeat(labels, n_train_renderings)
+    (
+        chosen_w,
+        chosen_b,
+        chosen_lambdas,
+        chosen_criteria,
+        sel_raw_feats,
+        oof_raw,
+    ) = _fit_part_a_layers(
+        train_seqs,
+        train_last,
+        train_mean,
+        row_labels,
+        n_train_renderings,
+        folds,
+        fold_stds,
+        select_seqs,
+        select_labels,
+        n_sel_conditions,
+        standardizer,
+        basis,
+        lambdas=lambdas,
+        window=window,
+        chunk_items=chunk_items,
+        layer_chunk=layer_chunk,
+        device=device,
+    )
+    stacker, crit, sel_scores = _finalize_part_a_stack(
+        oof_raw,
+        sel_raw_feats,
+        row_labels,
+        select_labels,
+        n_layers=train_seqs.n_layers,
+        n_sel_conditions=n_sel_conditions,
+        stack_lambdas=stack_lambdas,
+    )
     return (
         chosen_w,
         chosen_b,
         chosen_lambdas,
         chosen_criteria,
         stacker,
-        float(stack_crit[best_s]),
-        sel_grid[best_s],
+        crit,
+        sel_scores,
     )
+
+
+def _assemble_dmlt_orth_fit(
+    standardizer: LayerStandardizer,
+    rank_clean: Mapping[int, float],
+    rank_worst: Mapping[int, float],
+    rank_fits: Mapping[
+        int,
+        tuple[
+            OrthogonalBasis,
+            Float64Array,
+            Float64Array,
+            Float64Array,
+            Float64Array,
+            ShrunkStackFit,
+            float,
+            Float64Array,
+        ],
+    ],
+    *,
+    clean_guard_tol: float,
+    window: int,
+    reports: Sequence[tuple[TokenSequences, int]],
+    chunk_items: int,
+) -> DMLTOrthFit:
+    """Applies the clean-CV rank guard, scores reports, and packs fit."""
+    selected_k = select_guarded_rank(
+        rank_clean, rank_worst, clean_tol=clean_guard_tol
+    )
+    (
+        win_basis,
+        win_w,
+        win_b,
+        win_lambdas,
+        win_criteria,
+        win_stacker,
+        win_crit,
+        win_sel_scores,
+    ) = rank_fits[selected_k]
+
+    clean_floor = (
+        rank_clean[0] - clean_guard_tol - SLACK if 0 in rank_clean else -np.inf
+    )
+    diagnostics = MappingProxyType(
+        {
+            k: MappingProxyType(
+                {
+                    "clean": rank_clean[k],
+                    "worst": rank_worst[k],
+                    "eligible": float(
+                        1.0 if (k == 0 or rank_clean[k] >= clean_floor) else 0.0
+                    ),
+                }
+            )
+            for k in sorted(rank_clean)
+        }
+    )
+
+    fitted = DMLTOrthFit(
+        standardizer=standardizer,
+        basis=win_basis,
+        selected_rank=selected_k,
+        rank_diagnostics=diagnostics,
+        layer_weights=win_w,
+        layer_biases=win_b,
+        layer_lambdas=win_lambdas,
+        layer_criteria=win_criteria,
+        stacker=win_stacker,
+        criterion=win_crit,
+        select_scores=win_sel_scores,
+        report_scores=[],
+        window=window,
+    )
+    report_scores: list[Float64Array] = []
+    for rep_seqs, n_rep_conds in reports:
+        if rep_seqs.n_items % n_rep_conds != 0:
+            raise ValueError(
+                "report sequence count must be divisible by n_rep_conds"
+            )
+        rep_flat = fitted.score_sequences(rep_seqs, chunk_items=chunk_items)
+        report_scores.append(rep_flat.reshape(-1, n_rep_conds))
+
+    return DMLTOrthFit(
+        standardizer=standardizer,
+        basis=win_basis,
+        selected_rank=selected_k,
+        rank_diagnostics=diagnostics,
+        layer_weights=win_w,
+        layer_biases=win_b,
+        layer_lambdas=win_lambdas,
+        layer_criteria=win_criteria,
+        stacker=win_stacker,
+        criterion=win_crit,
+        select_scores=win_sel_scores,
+        report_scores=report_scores,
+        window=window,
+    )
+
+
+class DMLTOrthLayerAccumulator:
+    """Fits `DMLT-Orth` across disjoint layer shards with exact parity.
+
+    Each call to `add_shard` processes one contiguous layer slice `[l0:l1]` of
+    the training token sequences, accumulating per-layer directions, selection
+    trajectory features, and OOF trajectory features without holding all `L`
+    layers' full token sequences on disk simultaneously. Once all `L` layers
+    are populated, `finalize` fits `ShrunkStack` and applies the clean-CV rank
+    guard identically to monolithic `fit_dmlt_orth`.
+    """
+
+    def __init__(
+        self,
+        *,
+        n_layers: int,
+        d_model: int,
+        labels: IntArray,
+        pairs: IntArray,
+        texts: Sequence[str],
+        select_seqs: TokenSequences,
+        select_labels: IntArray,
+        n_train_renderings: int = 1,
+        n_sel_conditions: int = 1,
+        pool_high: FloatArray | None = None,
+        pool_low: FloatArray | None = None,
+        fixed_basis: OrthogonalBasis | None = None,
+        candidate_ranks: Sequence[int] = CANDIDATE_RANKS,
+        lambdas: Sequence[float] = LAMBDAS,
+        stack_lambdas: Sequence[float] = STACK_LAMBDAS,
+        window: int = ROLLING_WINDOW,
+        n_folds: int = N_FOLDS,
+        fold_seed: int = 0,
+        clean_guard_tol: float = CLEAN_GUARD_TOL,
+        chunk_items: int = SCORE_CHUNK_ITEMS,
+        layer_chunk: int | None = None,
+        device: str = "cpu",
+    ) -> None:
+        """Initializes per-rank layer-shard accumulation buffers.
+
+        Args:
+            n_layers: Total model layer count `L`.
+            d_model: Residual stream width `d`.
+            labels: Binary training text labels `(n_train,)`.
+            pairs: Pair ids of training texts `(n_train,)`.
+            texts: Raw training texts for `cluster_pair_folds`.
+            select_seqs: Full `L`-layer selection token sequences.
+            select_labels: Binary selection text labels `(n_sel,)`.
+            n_train_renderings: Renderings per training text.
+            n_sel_conditions: Conditions per selection text.
+            pool_high: Unlabeled pool activations `(L, M, W, d)` at high levels.
+            pool_low: Unlabeled pool activations `(L, M, W, d)` at low levels.
+            fixed_basis: Optional prebuilt `OrthogonalBasis` of `L` layers.
+            candidate_ranks: Ranks evaluated by the clean-CV rank guard.
+            lambdas: Per-layer L2 logistic penalty grid.
+            stack_lambdas: `ShrunkStack` penalty grid.
+            window: Rolling mean window `W`.
+            n_folds: Cross-fitting fold count.
+            fold_seed: Seed passed to `cluster_pair_folds`.
+            clean_guard_tol: Clean selection non-inferiority margin.
+            chunk_items: Items processed per streaming chunk.
+            layer_chunk: Optional maximum layers solved simultaneously.
+            device: Torch device for layer logistic fits.
+
+        Raises:
+            ValueError: If shapes, layer counts, or rank/pool arguments are
+                invalid.
+        """
+        if n_layers < 1 or d_model < 1:
+            raise ValueError(
+                f"n_layers and d_model must be >= 1, got ({n_layers}, "
+                f"{d_model})"
+            )
+        if layer_chunk is not None and layer_chunk < 1:
+            raise ValueError(f"layer_chunk must be >= 1, got {layer_chunk}")
+        if n_train_renderings < 1 or labels.size == 0:
+            raise ValueError("labels must be non-empty and renderings >= 1")
+        if (
+            n_sel_conditions < 1
+            or select_seqs.n_items != int(select_labels.size) * n_sel_conditions
+        ):
+            raise ValueError(
+                "select_seqs item count must equal len(select_labels) * "
+                "n_sel_conditions"
+            )
+        if select_seqs.n_layers != n_layers or select_seqs.d_model != d_model:
+            raise ValueError(
+                "select_seqs layers and width must match (n_layers, d_model)"
+            )
+
+        self._n_layers = int(n_layers)
+        self._d_model = int(d_model)
+        self._labels = np.asarray(labels, dtype=np.int64)
+        self._row_labels = np.repeat(self._labels, n_train_renderings)
+        self._n_train_items = int(self._row_labels.size)
+        self._n_train_renderings = int(n_train_renderings)
+        self._select_seqs = select_seqs
+        self._select_labels = np.asarray(select_labels, dtype=np.int64)
+        self._n_sel_conditions = int(n_sel_conditions)
+        self._pool_high = pool_high
+        self._pool_low = pool_low
+        self._fixed_basis = fixed_basis
+        self._lambdas = tuple(float(v) for v in lambdas)
+        self._stack_lambdas = tuple(float(v) for v in stack_lambdas)
+        self._window = int(window)
+        self._clean_guard_tol = float(clean_guard_tol)
+        self._chunk_items = int(chunk_items)
+        self._layer_chunk = layer_chunk
+        self._device = device
+
+        if fixed_basis is not None:
+            if fixed_basis.n_layers != n_layers:
+                raise ValueError("fixed_basis layer count must match n_layers")
+            self._ranks: tuple[int, ...] = (max(fixed_basis.ranks, default=0),)
+            self._max_rank = self._ranks[0]
+        else:
+            ranks_sorted = sorted(set(candidate_ranks))
+            if not ranks_sorted:
+                raise ValueError("candidate_ranks must be non-empty")
+            self._ranks = tuple(ranks_sorted)
+            self._max_rank = max(ranks_sorted)
+            if self._max_rank > 0 and (pool_high is None or pool_low is None):
+                raise ValueError(
+                    "pool_high and pool_low are required when max rank > 0"
+                )
+
+        self.folds = tuple(
+            mr.cluster_pair_folds(
+                pair_matrix(pairs), texts, n_folds=n_folds, seed=fold_seed
+            )
+        )
+        self._clean_indices = np.arange(
+            0, self._n_train_items, self._n_train_renderings, dtype=np.int64
+        )
+        self._populated = np.zeros(self._n_layers, dtype=bool)
+        self._std_mean = np.empty((self._n_layers, self._d_model), np.float64)
+        self._std_rms = np.empty(self._n_layers, dtype=np.float64)
+
+        self._bases: dict[int, list[Float64Array | None]] = {
+            k: [None] * self._n_layers for k in self._ranks
+        }
+        self._chosen_w: dict[int, Float64Array] = {
+            k: np.empty((self._n_layers, self._d_model), dtype=np.float64)
+            for k in self._ranks
+        }
+        self._chosen_b: dict[int, Float64Array] = {
+            k: np.empty(self._n_layers, dtype=np.float64) for k in self._ranks
+        }
+        self._chosen_lambdas: dict[int, Float64Array] = {
+            k: np.empty(self._n_layers, dtype=np.float64) for k in self._ranks
+        }
+        self._chosen_criteria: dict[int, Float64Array] = {
+            k: np.empty(self._n_layers, dtype=np.float64) for k in self._ranks
+        }
+        self._sel_raw: dict[int, Float64Array] = {
+            k: np.empty(
+                (select_seqs.n_items, 4 * self._n_layers), dtype=np.float64
+            )
+            for k in self._ranks
+        }
+        self._oof_raw: dict[int, Float64Array] = {
+            k: np.empty(
+                (self._n_train_items, 4 * self._n_layers), dtype=np.float64
+            )
+            for k in self._ranks
+        }
+
+    def add_shard(
+        self,
+        layer_offset: int,
+        shard_seqs: TokenSequences,
+        *,
+        shard_last: Float32Array | None = None,
+        shard_std: LayerStandardizer | None = None,
+        shard_fold_stds: Sequence[LayerStandardizer] | None = None,
+    ) -> None:
+        """Accumulates per-layer Part A features for `[layer_offset:end]`.
+
+        Args:
+            layer_offset: Starting 0-based global layer index of `shard_seqs`.
+            shard_seqs: Training token sequences for layers
+                `layer_offset .. layer_offset + shard_seqs.n_layers - 1`.
+            shard_last: Optional precomputed float32 last tokens `(S, N, d)`.
+            shard_std: Optional precomputed clean standardizer for the shard.
+            shard_fold_stds: Optional precomputed per-fold clean standardizers.
+
+        Raises:
+            ValueError: If shard bounds, shapes, or overlap checks fail.
+        """
+        k_s = shard_seqs.n_layers
+        l0 = int(layer_offset)
+        l1 = l0 + k_s
+        if l0 < 0 or l1 > self._n_layers:
+            raise ValueError(
+                f"shard [{l0}:{l1}] out of bounds for n_layers={self._n_layers}"
+            )
+        if shard_seqs.d_model != self._d_model:
+            raise ValueError(
+                f"shard d_model {shard_seqs.d_model} != {self._d_model}"
+            )
+        if shard_seqs.n_items != self._n_train_items:
+            raise ValueError(
+                f"shard n_items {shard_seqs.n_items} != {self._n_train_items}"
+            )
+        if bool(np.any(self._populated[l0:l1])):
+            raise ValueError(f"shard [{l0}:{l1}] overlaps already populated")
+
+        std_cur = (
+            fit_layer_standardizer(
+                shard_seqs, self._clean_indices, chunk_items=self._chunk_items
+            )
+            if shard_std is None
+            else shard_std
+        )
+        fold_stds_cur = (
+            [
+                fit_layer_standardizer(
+                    shard_seqs,
+                    fit_texts * self._n_train_renderings,
+                    chunk_items=self._chunk_items,
+                )
+                for fit_texts, _ in self.folds
+            ]
+            if shard_fold_stds is None
+            else list(shard_fold_stds)
+        )
+        last_cur = (
+            shard_seqs.last_tokens_f32() if shard_last is None else shard_last
+        )
+        mean_cur = (
+            None
+            if bool(np.all(shard_seqs.lengths == 1))
+            else shard_seqs.mean_tokens(chunk_items=self._chunk_items)
+        )
+        self._std_mean[l0:l1] = std_cur.mean
+        self._std_rms[l0:l1] = std_cur.rms
+
+        if self._fixed_basis is not None:
+            shard_candidates: list[tuple[int, OrthogonalBasis]] = [
+                (
+                    self._ranks[0],
+                    OrthogonalBasis(self._fixed_basis.bases[l0:l1]),
+                )
+            ]
+        else:
+            if self._max_rank > 0:
+                assert self._pool_high is not None
+                assert self._pool_low is not None
+                full_shard_basis = build_paired_subspace(
+                    self._pool_high[l0:l1],
+                    self._pool_low[l0:l1],
+                    std_cur.rms,
+                    max_rank=self._max_rank,
+                )
+            else:
+                full_shard_basis = OrthogonalBasis.empty(k_s, self._d_model)
+            shard_candidates = [
+                (k, full_shard_basis.truncate(k)) for k in self._ranks
+            ]
+
+        select_shard = TokenSequences(
+            data=self._select_seqs.data[l0:l1],
+            offsets=self._select_seqs.offsets,
+        )
+        for k, basis_s in shard_candidates:
+            (
+                w_s,
+                b_s,
+                lam_s,
+                crit_s,
+                sel_s,
+                oof_s,
+            ) = _fit_part_a_layers(
+                shard_seqs,
+                last_cur,
+                mean_cur,
+                self._row_labels,
+                self._n_train_renderings,
+                self.folds,
+                fold_stds_cur,
+                select_shard,
+                self._select_labels,
+                self._n_sel_conditions,
+                std_cur,
+                basis_s,
+                lambdas=self._lambdas,
+                window=self._window,
+                chunk_items=self._chunk_items,
+                layer_chunk=self._layer_chunk,
+                device=self._device,
+            )
+            self._chosen_w[k][l0:l1] = w_s
+            self._chosen_b[k][l0:l1] = b_s
+            self._chosen_lambdas[k][l0:l1] = lam_s
+            self._chosen_criteria[k][l0:l1] = crit_s
+            self._sel_raw[k][:, 4 * l0 : 4 * l1] = sel_s
+            self._oof_raw[k][:, 4 * l0 : 4 * l1] = oof_s
+            for pos, q_mat in enumerate(basis_s.bases):
+                self._bases[k][l0 + pos] = q_mat
+
+        self._populated[l0:l1] = True
+
+    def finalize(
+        self, *, reports: Sequence[tuple[TokenSequences, int]] = ()
+    ) -> DMLTOrthFit:
+        """Fits `ShrunkStack`, runs the clean-CV rank guard, and returns fit.
+
+        Args:
+            reports: Optional `(report_seqs, n_conditions)` blocks to score.
+
+        Returns:
+            Fitted `DMLTOrthFit`.
+
+        Raises:
+            ValueError: If any layer in `0..n_layers-1` has not been populated.
+        """
+        if not bool(np.all(self._populated)):
+            missing = np.flatnonzero(~self._populated).tolist()
+            raise ValueError(
+                f"cannot finalize with missing layers not populated: {missing}"
+            )
+        standardizer = LayerStandardizer(
+            mean=self._std_mean.copy(), rms=self._std_rms.copy()
+        )
+        rank_clean: dict[int, float] = {}
+        rank_worst: dict[int, float] = {}
+        rank_fits: dict[
+            int,
+            tuple[
+                OrthogonalBasis,
+                Float64Array,
+                Float64Array,
+                Float64Array,
+                Float64Array,
+                ShrunkStackFit,
+                float,
+                Float64Array,
+            ],
+        ] = {}
+        for k in self._ranks:
+            bases_k = tuple(q for q in self._bases[k] if q is not None)
+            basis_k = OrthogonalBasis(bases_k)
+            stacker_k, crit_k, sel_scores_k = _finalize_part_a_stack(
+                self._oof_raw[k],
+                self._sel_raw[k],
+                self._row_labels,
+                self._select_labels,
+                n_layers=self._n_layers,
+                n_sel_conditions=self._n_sel_conditions,
+                stack_lambdas=self._stack_lambdas,
+            )
+            rank_clean[k] = float(
+                auroc(sel_scores_k[:, 0], self._select_labels)
+            )
+            rank_worst[k] = crit_k
+            rank_fits[k] = (
+                basis_k,
+                self._chosen_w[k].copy(),
+                self._chosen_b[k].copy(),
+                self._chosen_lambdas[k].copy(),
+                self._chosen_criteria[k].copy(),
+                stacker_k,
+                crit_k,
+                sel_scores_k,
+            )
+        return _assemble_dmlt_orth_fit(
+            standardizer,
+            rank_clean,
+            rank_worst,
+            rank_fits,
+            clean_guard_tol=self._clean_guard_tol,
+            window=self._window,
+            reports=reports,
+            chunk_items=self._chunk_items,
+        )
 
 
 def fit_dmlt_orth(
@@ -1889,74 +2448,13 @@ def fit_dmlt_orth(
         rank_worst[k] = float(fit_k[5])
         rank_fits[k] = (basis, *fit_k)
 
-    selected_k = select_guarded_rank(
-        rank_clean, rank_worst, clean_tol=clean_guard_tol
-    )
-    (
-        win_basis,
-        win_w,
-        win_b,
-        win_lambdas,
-        win_criteria,
-        win_stacker,
-        win_crit,
-        win_sel_scores,
-    ) = rank_fits[selected_k]
-
-    clean_floor = (
-        rank_clean[0] - clean_guard_tol - SLACK if 0 in rank_clean else -np.inf
-    )
-    diagnostics = MappingProxyType(
-        {
-            k: MappingProxyType(
-                {
-                    "clean": rank_clean[k],
-                    "worst": rank_worst[k],
-                    "eligible": float(
-                        1.0 if (k == 0 or rank_clean[k] >= clean_floor) else 0.0
-                    ),
-                }
-            )
-            for k in sorted(rank_clean)
-        }
-    )
-
-    fitted = DMLTOrthFit(
-        standardizer=standardizer,
-        basis=win_basis,
-        selected_rank=selected_k,
-        rank_diagnostics=diagnostics,
-        layer_weights=win_w,
-        layer_biases=win_b,
-        layer_lambdas=win_lambdas,
-        layer_criteria=win_criteria,
-        stacker=win_stacker,
-        criterion=win_crit,
-        select_scores=win_sel_scores,
-        report_scores=[],
+    return _assemble_dmlt_orth_fit(
+        standardizer,
+        rank_clean,
+        rank_worst,
+        rank_fits,
+        clean_guard_tol=clean_guard_tol,
         window=window,
-    )
-    report_scores: list[Float64Array] = []
-    for rep_seqs, n_rep_conds in reports:
-        if rep_seqs.n_items % n_rep_conds != 0:
-            raise ValueError(
-                "report sequence count must be divisible by n_rep_conds"
-            )
-        rep_flat = fitted.score_sequences(rep_seqs, chunk_items=chunk_items)
-        report_scores.append(rep_flat.reshape(-1, n_rep_conds))
-
-    return DMLTOrthFit(
-        standardizer=standardizer,
-        basis=win_basis,
-        selected_rank=selected_k,
-        rank_diagnostics=diagnostics,
-        layer_weights=win_w,
-        layer_biases=win_b,
-        layer_lambdas=win_lambdas,
-        layer_criteria=win_criteria,
-        stacker=win_stacker,
-        criterion=win_crit,
-        select_scores=win_sel_scores,
-        report_scores=report_scores,
-        window=window,
+        reports=reports,
+        chunk_items=chunk_items,
     )
