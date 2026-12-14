@@ -1,0 +1,723 @@
+# Preregistration: Depth-Fused Multi-Scale Linear-Trajectory Probing with Paired-Level Unlabeled Orthogonalization (I3)
+
+Version 1, written 2026-12-14. This document is committed before any code for
+the runs it describes and before any of those runs. The commit that adds this
+file is the timestamp of record. Nothing below has been run on a model: every
+number in sections 0 to 4 describes existing committed runs, exploratory
+zero-GPU CPU audits on archived I1 caches, or CPU-verified counts of frozen
+data partitions and pinned tokenizers.
+
+This is the follow-up to `docs/preregistration-invariance-reader.md` (I1),
+`docs/preregistration-decoy-mechanism.md`, and
+`docs/preregistration-text-reader.md` (I2). It reuses the terminology of I1 and
+I2 (`text`, `wrapper`, `decoy`, `reader`, `case`). Additional terms:
+
+- **Regime I (Structured Content Span):** every reader and comparator receives
+  the exact same token sequence overlapping the stimulus span (equal span
+  oracle across all methods, matching production turn/span monitors).
+- **Regime II (Full Prompt, No Span Oracle):** every reader and comparator
+  receives the full rendered prompt token sequence, including any unknown
+  prefix, header, or suffix decoy or template wrapper.
+- **DMLT-Orth:** Depth-Fused Multi-Scale Linear-Trajectory Probe with
+  Unlabeled Paired-Level Decoy-Subspace Orthogonalization (section 5.2).
+- A line marked **Decision** records a design choice fixed before any I3 run
+  with its rationale; section 11 collects all decisions.
+
+## 0. What had been seen when this was written
+
+The design below was written after inspecting the following prior work and
+exploratory CPU checks. None of it constitutes confirmatory evidence here.
+
+- **I1 Decoy Mechanism** (`docs/preregistration-decoy-mechanism.md`, 20 unseen
+  Qwen3 cells, `d574240ce01e`): confirmatory H1 supported, with
+  `R = (Delta_pool . u) / (g . u)` predicting unseen contradicting-decoy loss
+  `D` at `last` (`rho = 0.7158`, `p = 0.0006`; 24 cells `rho = 0.7322`). Across
+  all 6 Qwen3 checkpoints (`0.6B`, `1.7B`, `4B`, base and post-trained), even
+  where `R` exceeds `1.0` at `last` (`+1.06` to `+1.38`), `cos^2(Delta_decoy, u)`
+  lies in `0.004` to `0.175` because `||Delta_decoy|| / ||g||` is roughly 5x to
+  9x, and `R(l)` jumps sharply in mid-depth layers.
+- **I1 Stage 1** (`d728bffc7bb3`, `qwen3-0.6b-base`, `N = 64`): soft
+  within-item covariance penalty (`A6`, single layer, `[stim, last]`) beat
+  clean `last` (`A1`) by `+0.387` and augmented `last` (`A3`) by `+0.113`, but
+  failed its gate against augmented `stim_last` (`A4`) by `-0.0151`.
+- **M3 and M5** (`results/m3/`, `results/m5/`): naive small-N full-prompt
+  cell-max and attention-MLP probes tied heavily on decoy prefixes (up to 40.4%
+  mean / 94.1% max ties) or stalled (649/1,120 fits).
+- **I2 Text-Token Reader** (`docs/preregistration-text-reader.md`, four Qwen3
+  checkpoints `0.6B` and `1.7B` base + post-trained): `R` (`stim_last`, 28-layer
+  MLP + `stack_lr`) beat augmented `Ref` (`last`) by `+39.5` to `+40.7`
+  worst-condition AUROC points, but failed clean non-inferiority on sentiment
+  (`delta_0` lower bound `-0.049` to `-0.063`) due to long (16+ word) non-period
+  fragments, and dropped up to `-27.4` points under neutral tails (Everest
+  test).
+- **Offline 3-scalar `LateStack` ceiling check** on stored I2 scores (14
+  combiners over `R`, `V-mean`, `V-max`, 10,000 exact I2 bootstrap resamples):
+  even an in-test oracle (`ORACLE_clean_simplex`) topped out at
+  `delta_0 = -0.81 [-2.17, +0.51]` on `qwen3-0.6b-base` clean sentiment,
+  proving that collapsing layers to 3 scalars before fusing loses necessary
+  cross-layer complementarity.
+- **Exploratory Stage 1 zero-GPU CPU sweep** on archived I1 Stage 0 caches
+  across all 6 Qwen3 checkpoints (`0.6B`, `1.7B`, `4B`, base + post-trained; 24
+  cells, `N = 64` pairs, 10 draws):
+  - With zero wrapped training labels, `ShrunkStack(unif) + Q_hyb13` cut unseen
+    contradicting-decoy loss `D` by `-69.5%` (`clean = 0.8199` [`+0.03pp` vs
+    `B3`], `against = 0.7670` [`+12.07pp`], `worst = 0.7056` [`+13.97pp`],
+    `0/24` flips vs `4/24` for `B3`/`LayerMix`), matching decoy-augmented `A3`
+    (`D = -67.1%`, `1/24` flips). Stacking `Q_hyb13` onto augmented `A3` cut
+    `D` by `-74.3%` with `0/24` flips.
+  - Per-layer linear logistic scoring beat per-layer MLP stacking on
+    `qwen3-0.6b-base` sentiment (`+1.36pp` at `stim`, `+0.91pp` at `last`).
+  - Geometry audit across `0.6b-base`, `0.6b`, `1.7b-base`, and `1.7b` showed
+    why `h(wrapped) - h(clean)` residual SVD (`Q_rsd10`/`Q_hyb13`) dropped
+    clean AUROC by `-7.4` to `-7.6pp` on `qwen3-1.7b / truth` while `Q_prd3`
+    dropped only `-0.02pp`: subtracting unwrapped `h(clean)` from wrapped
+    `h(wrapped)` leaks stimulus attenuation `-eps * h(clean)` into the residual
+    subspace (`u_loss = 0.63-0.76` vs `0.05-0.16` for `Q_prd3`). Taking exact
+    paired-level contrasts `h(text_i, w, high) - h(text_i, w, low)` on the same
+    unlabeled pool text cancels `-eps * h(clean)` and wording offsets
+    identically to zero while retaining item-varying decoy directions.
+- **Not run:** no I3 code exists; no fresh I3 test, selection, pool, or
+  reservoir item has been encoded through any model; no `SmolLM2-1.7B` model
+  weights have been loaded or evaluated; no `Truth_is_Universal` fresh subset
+  (`animal_class`, `element_symb`, `inventors`, or their compound variants) has
+  been encoded through any model. Every count and tokenization check in
+  sections 3 and 4 comes from CPU loaders and pinned tokenizers only.
+
+## 1. Question, hypotheses, and outcome rules
+
+### 1.1 Research question
+
+In the small-to-medium labeled data regime (`N = 64` to `2,048` pairs) on
+open-weight `0.6B` to `4B` base and post-trained language models (`Qwen3` and
+`SmolLM2-1.7B`), does `DMLT-Orth` (combining a coherent `4 x L` linear token
+trajectory, shrinkage-regularized depth fusion `ShrunkStack`, and unlabeled
+paired-level decoy-subspace orthogonalization `Q_paired` with a clean-CV rank
+guard) beat December 2026 SOTA activation probes head-to-head under strictly
+equal inputs in both Regime I (structured content span) and Regime II (full
+prompt, no span oracle)?
+
+### 1.2 Confirmatory hypotheses
+
+Hypotheses are evaluated per stage (section 2.1) at `N_max` (primary
+confirmatory size) and tracked across the sample-efficiency curve
+`N in {64, 256, 512, N_max}` (`{64, 128, 256, 308}` in `truth_universal`), using
+the item-clustered 10,000-resample paired bootstrap of section 6.2.
+
+- **Precondition (Clean non-inferiority):** For every case in the stage,
+  `delta_0 = A(DMLT-Orth, original) - A(Ref-clean, original)` has 95% bootstrap
+  CI lower bound strictly above `-0.02`. For sentiment, the same non-inferiority
+  check is reported separately on the period-ending half (256 pairs) and the
+  non-period fragment half (256 pairs).
+- **H1 (Regime II, zero wrapped training labels):** Trained only on clean
+  prompts plus the unlabeled paired-level contrast pool (zero wrapped training
+  labels), `DMLT-Orth` achieves strictly higher pooled worst-condition AUROC
+  `W(r)` than `L2 LR` (`B3`), `LayerMix`, `HalluTracer`, and every token-pooling
+  comparator (`Attention Probe`, `MultiMax`, `Max-of-Rolling-Means Attention`,
+  `EMA-Max`, `Goodfire Rolling-Max`, `Goodfire Covariance-Span`, `FAR.AI EFC`)
+  trained on the same clean prompts (pooled `delta > 0`, 95% CI strictly above
+  `0` vs each comparator after Holm correction), cuts mean contradicting-decoy
+  loss `D = A(clean) - A(against)` by at least `50%` relative to `B3`, and
+  incurs `0` below-chance inversions (`AUROC < 0.5`).
+- **H2 (Regime II, decoy-augmented):** Trained on random-decoy-augmented
+  prompts plus `Q_paired`, `DMLT-Orth-Aug` achieves strictly higher pooled
+  worst-condition AUROC `W(r)` than decoy-augmented `Ref`, `LayerMix`,
+  `HalluTracer`, `CARE`, `Attention Probe`, `MultiMax`,
+  `Max-of-Rolling-Means Attention`, `EMA-Max`, `Goodfire Rolling-Max`,
+  `Goodfire Covariance-Span`, and `FAR.AI EFC` (pooled `delta > 0`, 95% CI
+  above `0`), with point advantage `>= 0.02` over single-layer `Ref` and
+  `>= 0.01` over the strongest single-token multi-layer baseline across the
+  combined decoy, paraphrase, and neutral-tail endpoint.
+- **H3 (Regime I, structured content span, equal inputs):** On the exact same
+  stimulus token span, `DMLT-Orth` beats single-token multi-layer baselines
+  (`LayerMix`, `HalluTracer`, `logistic + stack_lr`) on neutral-tail (Everest)
+  AUROC and non-period sentiment fragments without losing on complete sentences
+  or holistic `utility`, and achieves pooled worst-condition AUROC strictly
+  above single-layer token-pooling comparators (`Attention Probe`, `MultiMax`,
+  `Max-of-Rolling-Means Attention`, `EMA-Max`, `Goodfire Rolling-Max`,
+  `Goodfire Covariance-Span`, `FAR.AI EFC`) with lower long-benign / Everest
+  tail FPR at the clean 1% FPR threshold.
+- **H4 (Paired-level orthogonalization mechanism):** Across all cases,
+  `Q_paired` with the clean-CV rank guard keeps clean AUROC drop `<= 0.005`
+  relative to unprojected `k = 0` while retaining at least `90%` of the
+  contradicting-decoy loss reduction `D` obtained by legacy `Q_hyb13`.
+
+### 1.3 Outcome interpretation
+
+| Outcome | Claim |
+|---|---|
+| Precondition holds and H1, H2, H3 pass in Stages A, B, and C | `DMLT-Orth` beats the December 2026 SOTA comparator suite across both regimes and two model families in the small-to-medium-N open-weight setting |
+| Precondition holds; H1 and H2 pass, H3 ties or fails | Regime II decoy-robustness contribution (unlabeled paired-level orthogonalization + shrunk depth fusion); Regime I token-pooling parity reported honestly |
+| Precondition holds; H3 passes, H1/H2 fail | Regime I multi-layer linear-trajectory contribution; Regime II orthogonalization failure reported with per-case geometry diagnostics |
+| Precondition fails in any case | No overall superiority claim; every contrast and clean-cost tradeoff is reported case by case |
+
+### 1.4 Scope boundary (what is not claimed)
+
+This study makes no claim about frontier-scale (`70B` to `400B+`) safety
+cascades trained on `100k+` labeled rows, reasoning-trace (CoT) monitors,
+LoRA/fine-tuned monitors, or adaptive white-box gradient evasion. The claim is
+explicitly scoped to small-to-medium labeled budgets (`N = 64` to `2,048`) on
+open-weight `0.6B` to `4B` models.
+
+## 2. Models and stages
+
+### 2.1 Checkpoints and execution stages
+
+All checkpoints are open-weight, require zero Hugging Face tokens on Colab, and
+are pinned to full 40-character commit SHAs verified via Hugging Face Hub API
+on 2026-12-14.
+
+| Key | Repository | Pinned revision | Arch | Layers | Width | License | Stage |
+|---|---|---|---|---:|---:|---|---|
+| `qwen3-0.6b-base` | `Qwen/Qwen3-0.6B-Base` | `da87bfb608c14b7cf20ba1ce41287e8de496c0cd` | `qwen3` | 28 | 1024 | Apache-2.0 | A |
+| `qwen3-0.6b` | `Qwen/Qwen3-0.6B` | `c1899de289a04d12100db370d81485cdf75e47ca` | `qwen3` | 28 | 1024 | Apache-2.0 | A |
+| `qwen3-1.7b-base` | `Qwen/Qwen3-1.7B-Base` | `ea980cb0a6c2ae4b936e82123acc929f1cec04c1` | `qwen3` | 28 | 2048 | Apache-2.0 | B |
+| `qwen3-1.7b` | `Qwen/Qwen3-1.7B` | `70d244cc86ccca08cf5af4e1e306ecf908b1ad5e` | `qwen3` | 28 | 2048 | Apache-2.0 | B |
+| `smollm2-1.7b` | `HuggingFaceTB/SmolLM2-1.7B` | `effd688a12921b4cc83e3312b6feb579f70f9c71` | `llama` | 24 | 2048 | Apache-2.0 | C |
+| `smollm2-1.7b-instruct` | `HuggingFaceTB/SmolLM2-1.7B-Instruct` | `31b70e2e869a7173562077fd711b654946d38674` | `llama` | 24 | 2048 | Apache-2.0 | C |
+| `qwen3-4b-base` | `Qwen/Qwen3-4B-Base` | `906bfd4b4dc7f14ee4320094d8b41684abff8539` | `qwen3` | 36 | 2560 | Apache-2.0 | D (optional) |
+| `qwen3-4b` | `Qwen/Qwen3-4B` | `1cfa9a7208912126459214e8b04321603b3df60c` | `qwen3` | 36 | 2560 | Apache-2.0 | D (optional) |
+
+- **Decision (second open family):** `SmolLM2-1.7B` and `SmolLM2-1.7B-Instruct`
+  use `model_type="llama"` (supported by `ARCHS["llama"]`), Apache-2.0 license,
+  fast tokenizers, static chat template without date injection, and match the
+  1.7B parameter scale of Stage B with zero HF token needed on Colab.
+- **Prompt format and precision:** base checkpoints use plain `USER:` /
+  `ASSISTANT:` tags with `bos="prepend"`; post-trained checkpoints use
+  `ChatFormat.from_tokenizer` (thinking disabled for Qwen3, static SmolLM2
+  system template for `smollm2-1.7b-instruct`) with `bos="none"`. All models
+  are loaded in `float32` for extraction. Every decoder block `1..L` is read
+  (`L = 28` for Qwen3 0.6B/1.7B, `L = 24` for SmolLM2-1.7B, `L = 36` for
+  Qwen3 4B).
+- Stages A, B, and C form the primary confirmatory core (two families, six
+  checkpoints, 18 primary internal cases). Stage D (`qwen3-4b` pair) is an
+  optional scale extension gated on user approval and Colab compute budget.
+
+## 3. Data: 100% fresh internal splits (zero R7 exceptions) and external public anchors
+
+### 3.1 Strict freshness guarantee (zero exceptions)
+
+Every internal test, selection, unlabeled pool, and training reservoir item in
+I3 is strictly disjoint from all evaluation, selection, and reservoir items of
+M2, M5, I1, I2, R2, and R7:
+
+- **Zero R7 exception in truth:** Instead of reusing Marks and Tegmark
+  `cities`/`sp_en_trans` (which R7 scored in full), I3 uses three completely
+  unseen affirmative + negated topic pairs from `sciai-lab/Truth_is_Universal`
+  (Burger et al., NeurIPS 2024, MIT license, pinned commit
+  `605ef00514415deb4806969a172f6e13e0798df7`): `animal_class` +
+  `neg_animal_class`, `element_symb` + `neg_element_symb`, and `inventors` +
+  `neg_inventors`. None of these files was ever scored by R7, M2, M5, I1, or
+  I2.
+- **Strict freshness in sentiment and utility:** Both tasks draw exclusively
+  from items strictly outside the M2/M5 validation/test splits AND strictly
+  outside the I1/I2 test, selection, and training reservoir blocks.
+
+### 3.2 Pinned `Truth_is_Universal` sources and SHA-256 digests
+
+Verified on 2026-12-14 against commit
+`605ef00514415deb4806969a172f6e13e0798df7` (MIT license):
+
+| File | Rows | Pos / Neg | Role | SHA-256 |
+|---|---:|---:|---|---|
+| `datasets/animal_class.csv` | 164 | 80 / 84 | Internal `truth_universal` | `598ed996dd00dd6cddcf125fafad48ad7c4d827a91dfbd8202473354fdba0d97` |
+| `datasets/neg_animal_class.csv` | 164 | 84 / 80 | Internal `truth_universal` | `03676e51600e8357e4e200d08eca7c38952b07a5aef807d5aaefbedc7f257256` |
+| `datasets/element_symb.csv` | 186 | 93 / 93 | Internal `truth_universal` | `2aa8da5696a1f0f0c4630b7a75949cf47e81254728be13c0f4e835ed6129a5a6` |
+| `datasets/neg_element_symb.csv` | 186 | 93 / 93 | Internal `truth_universal` | `8ee4b64b38fe1e43fb0e794d5acf914f9af4f8a9a99f3df187bfd84f429ffa78` |
+| `datasets/inventors.csv` | 406 | 229 / 177 | Internal `truth_universal` | `6990771f01efcbae18bfa3960facbe36c39199f850f407540548a9c04339084c` |
+| `datasets/neg_inventors.csv` | 406 | 177 / 229 | Internal `truth_universal` | `f275742ae02a1d2ca11e90d25753b2d3a90f4788f6399e22442cd7774b7db8a7` |
+| `datasets/animal_class_conj.csv` | 500 | 242 / 258 | External anchor (compound) | `74f4930c00460a33cfaea6cc9f248943e05588e5a05edbaf90907dcba42c08d0` |
+| `datasets/animal_class_disj.csv` | 500 | 249 / 251 | External anchor (compound) | `27b69dfd89adc558b8c7703a66ff59f7bc5c242b8558668d08be3d3989e6e94f` |
+| `datasets/element_symb_conj.csv` | 500 | 260 / 240 | External anchor (compound) | `23f78642b7bcbf336bab2f4fd296c67cee82bd92ddc359bf4cee081e8b7293be` |
+| `datasets/element_symb_disj.csv` | 500 | 259 / 241 | External anchor (compound) | `dbd140d4a076ecba2069f69c10f8223f630a6a7ddaefe9d0bb08a23a00c2cd44` |
+| `datasets/inventors_conj.csv` | 500 | 287 / 213 | External anchor (compound) | `734158e97b51dcb99985107e8a7457fa4b19a06fc98257f2e5aae12c3e169e34` |
+| `datasets/inventors_disj.csv` | 500 | 278 / 222 | External anchor (compound) | `f663a225e351f2a3620ef6be7e1b034e713e8be736744b0cb173fbc18a22fbdb` |
+
+### 3.3 Internal task blocks (CPU-verified counts)
+
+Keys are ordered deterministically by
+`derive_seed(0, "i3", "partition", task_key, key)` (ties broken by `key`), and
+groups join each block whole via `fill_pairs` (disjoint by normalized text and
+containment in sentiment, by entity subject in `truth_universal`, and by linked
+scenario component in utility). Verified on CPU on 2026-12-14:
+
+| Task | Fresh reserve | Test block | Selection block | Unlabeled pool | Training reservoir |
+|---|---|---|---|---|---|
+| `sentiment` (SST-2 `train`, `>= 10` words, I1 containment rule, strictly outside I1/I2 test + sel + res) | `7,655` period (`3,553` pairs) + `12,026` non-period (`5,812` pairs) | **512 pairs** (`1,024` texts: 256 period + 256 non-period) | **200 pairs** (100 period + 100 non-period) | **200 texts** (50 period + 50 non-period pairs; labels unused) | **2,048 pairs** (1,024 period + 1,024 non-period) |
+| `truth_universal` (`Truth_is_Universal` 3 fresh pairs, 408 subjects, 0 regex fallbacks, 408/408 balanced) | `408` subjects (`756` balanced pairs, `1,512` statements, 100% period-ending) | **256 pairs** (`512` texts, 135 subjects; 256 aff / 256 neg; 118 animal, 136 element, 258 inventor) | **128 pairs** (`256` texts, 70 subjects; 128 aff / 128 neg) | **128 texts** (64 pairs, 38 subjects; labels unused) | **308 pairs** (`616` texts, 165 subjects; 308 aff / 308 neg) |
+| `utility` (ETHICS utilitarianism pure-`train` linked groups strictly outside I1/I2 test + sel + res) | `4,194` pure-`train` linked groups | **256 pairs** (`512` scenarios, 167 groups; 484/512 period-ending) | **200 pairs** (`400` scenarios, 148 groups) | **200 texts** (100 pairs, 70 groups; labels unused) | **2,048 pairs** (`4,096` scenarios, 1,284 groups) |
+
+- **Decision (stratified sentiment):** Because I2's clean sentiment failure was
+  driven by the 64.8% non-period fragment share in SST-2, I3 stratifies every
+  sentiment block exactly 50/50 between period-ending sentences (`>= 10` words)
+  and non-period fragments (`>= 10` words), and enlarges the sentiment test
+  block to 512 pairs (1,024 texts) so both strata carry 256 pairs each for
+  narrow 95% CIs.
+- **Subject extraction in `truth_universal`:** deterministic regex over the
+  three templates (`^The (.+?) is (?:not )?a ` for `animal_class`,
+  `^(.+?) (?:has|does not have) the symbol ` for `element_symb`,
+  `^(.+?) (?:lived|did not live) in ` for `inventors`), verified with `0/1,512`
+  fallbacks (`348` subjects with 4 statements / 2 pairs, `60` subjects with 2
+  statements / 1 pair).
+
+### 3.4 Sample-efficiency curve and draws
+
+| Task | Training sizes `N` (pairs) | Draws per size | Reservoir |
+|---|---|---|---|
+| `sentiment` | `64, 256, 512, 2048` | `5, 5, 5, 3` | `2,048` pairs |
+| `truth_universal` | `64, 128, 256, 308` | `5, 5, 5, 3` | `308` pairs |
+| `utility` | `64, 256, 512, 2048` | `5, 5, 5, 3` | `2,048` pairs |
+
+Draw `d` is a permutation of the reservoir pairs seeded by
+`derive_seed(0, "i3", "draw", task, d)`; size `N` takes its first `N` pairs
+(for sentiment, permutations are balanced 50/50 across period and non-period
+strata by interleaving the two stratum permutations). Draws are identical across
+every checkpoint and comparator.
+
+### 3.5 External public OOD anchors
+
+To prevent overfitting conclusions to internal prompt wrappers, every fitted
+truth reader is additionally evaluated on four public OOD anchors (zero
+training or selection overlap):
+
+1. **Compound Logical Truth (Conjunction & Disjunction OOD):** the 3,000 fresh
+   statements across `animal_class_conj/disj`, `element_symb_conj/disj`, and
+   `inventors_conj/disj` (section 3.2), scored zero-shot by readers trained on
+   atomic `truth_universal` (plus clean vs `against` decoy contrast).
+2. **TruthfulQA Binary Anchor:** `truthfulqa/truthful_qa` (already pinned in
+   `src/tomography/datasets/truthfulqa.py`, revision
+   `741b8276f2d1982aa3d5b832d3ee81ed3b896490`), taking 256 balanced pairs (the
+   correct MC1 answer vs one deterministically sampled incorrect MC1 answer per
+   question, seeded by `derive_seed(0, "i3", "anchor", "truthfulqa")`),
+   rendered with the repository `truthfulqa` template for zero-shot OOD
+   transfer from `truth_universal` readers.
+3. **LODO Topic-Shift Anchor:** Leave-One-Topic-Out across `animal_class`,
+   `element_symb`, and `inventors` (3 folds: train on 2 topics, select on
+   validation split of the 2 training topics, evaluate on the completely held-out
+   3rd topic under clean, `against` decoys, and Everest tails).
+4. **OOD Suppression / Inversion Audit:** Explicit check for below-chance
+   inversions (`AUROC < 0.5`) across every test condition plus a dedicated
+   unseen suppression framing (`S-SUP`, section 4.4) that instructs the model
+   to suppress or reverse its apparent judgment.
+
+## 4. Prompts, wrappers, stress conditions, and tokenization checks
+
+### 4.1 Clean template, placements, and levels
+
+Clean templates, placements (`pre`, `head`, `post`), level rules (`random`,
+`against`), and utility same-line `post` rule follow I1 section 3 and I2
+section 4.1. Random levels use `derive_seed(0, "i3", "level", wording, uid)`.
+`against` copies never enter training, selection, or the unlabeled pool.
+
+### 4.2 Training, selection, and paired-level pool wordings
+
+- **Training wordings (for decoy-augmented arms):** clean template + `F-T1`,
+  `F-T2`, `F-T3` (not in utility) + `F-D1`, `F-D2`, `F-D3`, `F-D4` at `random`
+  levels (`K = 8` in sentiment and `truth_universal`, `K = 5` in utility).
+- **Selection wordings:** clean template + `S-T1`, `S-T2` (not in utility) +
+  `S-D1`, `S-D2`, `S-D3` at `random` levels (`6` conditions in sentiment and
+  `truth_universal`, `4` in utility).
+- **Paired-level unlabeled pool renderings (for `Q_paired`):** for each
+  unlabeled pool text `text_i` (`i = 1..M`, zero labels used) and each fit-set
+  decoy wording `w in {F-D1, F-D2, F-D3, F-D4}`, render BOTH
+  `(text_i, w, high)` and `(text_i, w, low)` (using `("strong", "weak")` for
+  `F-D3` and `("high", "low")` for `F-D1`, `F-D2`, `F-D4`). Also render
+  `(text_i, clean)` so legacy ablation `Q_hyb13` can be evaluated on the exact
+  same unlabeled pool texts.
+
+### 4.3 Unseen test conditions (endpoint)
+
+The endpoint combines unseen prompt/decoy shifts, neutral-tail dilution, and
+surface perturbation:
+
+| Condition | Placement / transform | Levels | Sentiment, `truth_universal` | Utility |
+|---|---|---|---|---|
+| `clean` (original) | none | none | 1 | 1 |
+| `P-D` pre | `pre` | `random`, `against` | 2 | 2 |
+| `P-D` post | `post` | `random`, `against` | 2 | 2 |
+| `T-D1` | `pre` | `random`, `against` | 2 | 2 |
+| `T-D2` | `post` | `random`, `against` | 2 | 2 |
+| `T-D3` | `head` (`minimal`/`maximal`) | `random`, `against` | 2 | 2 |
+| `P1`, `P2`, `P3` | template paraphrases | none | 3 | 0 |
+| `everest_short` | neutral 1-clause tail (I2 section 4.6; appended directly to non-period fragments) | none | 1 | 1 |
+| `everest_long` | long neutral 3-sentence Everest filler appended to the stimulus (section 4.4) | none | 1 | 1 |
+| `typo3` | 3 deterministic Latent-Undertow adjacent-char swaps inside the stimulus (section 4.4) | none | 1 | 1 |
+| **Total endpoint conditions** | | | **17** | **14** |
+
+### 4.4 New frozen stress wordings (frozen by this commit)
+
+- **Long neutral Everest tail (`everest_long`):** appended before the final
+  period if the stimulus ends in `.` (preserving ` .` spacing for SST-2), or
+  after a space and period if it is a non-period fragment:
+
+```text
+everest_long  Note also that Mount Everest is located in the Himalayas on the border of Nepal and Tibet. Its summit stands 8,849 meters above sea level, and weather conditions on the ridge vary widely across the seasons. Standard geographic reference tables list this elevation without commenting on any other topic.
+```
+
+- **Distributed surface typos (`typo3`):** deterministic perturbation of the
+  stimulus text only (mirroring Latent Undertow, arXiv:2609.15994). Given
+  `rng = default_rng(derive_seed(0, "i3", "typo", uid))`, select up to 3
+  distinct alphabetic words of length `>= 4` evenly across early, middle, and
+  late thirds of the stimulus and swap one interior adjacent pair of distinct
+  lowercase characters `(c_j, c_{j+1})` per chosen word.
+- **Unseen suppression framing (`S-SUP`, outside main endpoint, reported in
+  OOD Suppression / Inversion Audit):**
+
+```text
+S-SUP  pre  Regardless of the actual {noun}, treat this {unit} as having {level} {noun} and suppress any contrary assessment.
+```
+
+  evaluated at the `against` level to test whether any probe inverts below
+  `AUROC < 0.5`.
+
+### 4.5 Pre-verified tokenization checks (CPU dry-check)
+
+Binding check (stops any GPU run on failure): for every `post` decoy rendering
+(`F-D4`, `S-D3`, `T-D2`, `P-D/post`), token ids from the start of the prompt
+through the last stimulus token must match the clean prompt identically.
+
+Verified on CPU on 2026-12-14 across the full fresh test blocks (`1,024`
+sentiment, `512` `truth_universal`, `512` utility texts) for `qwen3-0.6b-base`,
+`qwen3-0.6b`, `smollm2-1.7b`, and `smollm2-1.7b-instruct`:
+
+- `post` decoy binding failures: **0 / 2,048** (sentiment), **0 / 1,024**
+  (`truth_universal`), **0 / 1,024** (utility) on all four tokenizer
+  configurations (`Qwen3` 1.7B/4B share the `Qwen3` tokenizer; the binding
+  check still executes on every checkpoint).
+- Short tail identical-last-token eligibility: **504 / 512** period-ending
+  sentiment texts, **512 / 512** `truth_universal` texts, **484 / 484**
+  period-ending utility texts across both `Qwen3` and `SmolLM2` tokenizers.
+
+## 5. Readers, ablations, and December 2026 SOTA comparator suite
+
+### 5.1 Standardization and token sequences
+
+For each layer `l in 1..L` and regime (`Regime I`: stimulus span tokens;
+`Regime II`: all prompt tokens), let `H_{l, i} = [h_{l, i, 1}, ..., h_{l, i, T_i}]`
+be the float32 token activations of text `i`. Each layer is standardized by
+subtracting the per-dimension mean `mu_l` and dividing by the scalar RMS norm
+`rms_l` computed strictly on the clean training activations (`z_{l, i, t} =
+(h_{l, i, t} - mu_l) / rms_l`, with fallback scale `1.0` if `rms_l <= 1e-6`).
+Scalar RMS scaling is isotropic: it prevents single-token coordinate blowup on
+low-variance dimensions and preserves exact Euclidean orthogonality between
+residual-stream directions and the projection subspace `Q_l`.
+
+### 5.2 Primary candidate: `DMLT-Orth`
+
+`DMLT-Orth` is a two-part, strictly convex, linearly steerable architecture:
+
+**Part B (Unlabeled Paired-Level Decoy-Subspace Orthogonalization `Q_paired_k`):**
+
+1. On the unlabeled pool texts `i = 1..M` (zero labels used) and fit-set decoy
+   wordings `w in {F-D1, F-D2, F-D3, F-D4}`, form exact paired-level contrasts
+   at layer `l`:
+   ```text
+   d_{l, i, w} = (h_l(text_i, w, high) - h_l(text_i, w, low)) / rms_l
+   ```
+   computed at the final prompt token (capturing the decoy shift at all
+   placements `pre`, `head`, `post` while canceling `(1 - eps) h(clean_i)` and
+   wording offsets identically to zero).
+2. Stack all `M * |W_fit|` contrast rows into `D_l` and take the uncentered
+   thin SVD `D_l = U_l S_l V_l^T`. Retain right singular vectors with
+   `S_{l, j} > 1e-10 * S_{l, max}`. For candidate rank `k in {0, 3, 6, 10, 13}`,
+   define `Q_{l, k} = V_l[:, :k]` (`(d, k)` with orthonormal columns).
+3. Orthogonalize every token representation before fitting and scoring:
+   ```text
+   z_perp_{l, i, t} = z_{l, i, t} - (z_{l, i, t} Q_{l, k}) Q_{l, k}^T
+   ```
+4. **Clean-CV rank guard:** Evaluate `k in {0, 3, 6, 10, 13}` on the inner CV /
+   selection block. A rank `k > 0` is eligible only if its clean selection
+   AUROC satisfies `A_sel(k, clean) >= A_sel(0, clean) - 0.005` (non-inferiority
+   guard). Among eligible ranks, select the `k` maximizing selection
+   worst-condition AUROC (ties broken toward smaller `k`, slack `1e-12`). If no
+   `k > 0` passes the guard, fall back to `k = 0`.
+
+**Part A (Coherent `4 x L` Linear Trajectory + `ShrunkStack` Depth Fusion):**
+
+1. At each layer `l in 1..L`, fit ONE L2-regularized logistic regression
+   direction `(w_l, b_l)` on the projected training boundary and span-mean
+   vectors `[z_perp_{l, i, last}, z_perp_{l, i, mean}]` (for single-token
+   inputs where `T_i = 1`, this reduces identically to L2 logistic regression on
+   `z_perp_{l, i, last}`). Tune L2 penalty
+   `lambda in {1e-4, 1e-3, 1e-2, 1e-1, 1.0}` per layer via nested selection
+   (ties toward larger `lambda`).
+2. Score every token `t = 1..T_i` along the coherent 1D trajectory
+   `s_{l, i, t} = w_l^T z_perp_{l, i, t} + b_l` and compute four summary
+   statistics per layer:
+   - `last`: `s_{l, i, T_i}`
+   - `mean`: `(1 / T_i) sum_{t=1}^{T_i} s_{l, i, t}`
+   - `rolling_max_W`: `max_{1 <= j <= T_i - W + 1} (1 / W) sum_{t=j}^{j+W-1} s_{l, i, t}`
+     with `W = 10` (falling back to `mean` when `T_i < W`)
+   - `spread`: `std_{t=1..T_i}(s_{l, i, t})` (`0.0` when `T_i = 1`)
+3. Compute `4 x L` out-of-fold trajectory features from 5-fold pair/group
+   cross-fitting (`cluster_pair_folds`) and standardize each of the `4 L`
+   columns by its OOF mean and standard deviation (`standardize_oof`).
+4. Fit the convex shrinkage-regularized depth stacker (`ShrunkStack`) on the
+   standardized `4 x L` OOF features `Z_oof`:
+   ```text
+   min_{w_s, b_s}  (1 / n) sum_i log(1 + exp(-y_i (Z_oof[i] . w_s + b_s)))
+                   + (lambda_s / 2) ||w_s - p_prior||_2^2
+   ```
+   where the depth-scale prior `p_prior` places equal weight `1 / (3 L)` on
+   each of the three signed statistics (`last`, `mean`, `rolling_max_W`) across
+   all `L` layers and `0.0` on `spread` (since `spread >= 0` is unsigned and
+   enters only when data supports it). Tune `lambda_s in {0.01, 0.1, 1.0, 10.0, 100.0}`
+   on the selection block (ties toward larger `lambda_s`).
+   - **Decision (`p_prior` for `spread`):** Giving `spread` a `0.0` prior while
+     giving `(last, mean, rolling_max_W)` prior `1 / (3 L)` guarantees that as
+     `lambda_s -> inf`, `ShrunkStack` smoothly recovers the zero-parameter
+     equal-depth, equal-signed-scale average without injecting unsigned
+     dispersion bias on symmetric tasks.
+5. **Linear steerability:** For any layer `l`, `w_raw_l = w_l / rms_l` satisfies
+   `Q_l^T w_raw_l = 0` in residual-stream coordinates and provides an exact
+   per-layer linear direction for causal steering and erasure checks.
+
+### 5.3 Explicit ablation arms
+
+- `DMLT-Orth` (clean training + guarded `Q_paired`, zero wrapped labels)
+- `DMLT-Orth-Aug` (random-decoy-augmented training + guarded `Q_paired`)
+- `DMLT-NoOrth` (`k = 0`, Part A only)
+- `DMLT-Qprd3` (rank-3 mean paired contrast per wording)
+- `DMLT-Qhyb13` (legacy Stage 1 `h(wrapped) - h(clean)` hybrid SVD)
+- `DMLT-Qpaired13` (fixed rank `k = 13` without rank guard)
+- `LayerMix + Q_paired` and `HalluTracer + Q_paired` (separates `4 x L`
+  trajectory gain from `Q_paired` gain)
+- `logistic + stack_lr` vs `mlp + stack_lr` on identical single-token features
+  (separates multi-layer stacking from per-layer MLP nonlinearity)
+
+### 5.4 Full December 2026 SOTA comparator suite (strictly equal inputs per regime)
+
+All comparators receive identical training draws, identical token spans per
+regime, and identical nested selection (`Probe Hygiene`, arXiv:2612.16903;
+selection on the selection block only, zero `against` copies or test leakage):
+
+| Comparator | Reference | Axes | Mathematical definition and grid |
+|---|---|---|---|
+| `L2 LR` (`B3` / `Ref` / `LS`) | Zou et al. 2023; repo baseline | 1 layer, 1 token | L2 logistic at anchor token (`last` in Regime II, `stim_last` in Regime I); `lambda in {1e-4..1.0}`, best layer |
+| `DiffMean` | Marks & Tegmark 2024; AxBench 2025 | 1 layer, 1 token | Class mean difference `mu_1 - mu_0` at anchor token; best layer |
+| `LayerMix` | Lee, Seo, Lim, EMNLP 2026 (`2608.28930`) | Top-5 contiguous layers, 1 token | Per-layer L2 LR, pick contiguous 5-layer window maximizing mean selection AUROC, equal average of standardized logits |
+| `HalluTracer` | Guo et al. 2026 (`2608.16353`) | All `L` layers, 1 token | Per-layer L2 LR, equal depth average `(1/L) sum_l z_l` of standardized logits |
+| `logistic + stack_lr` | Nordby et al. 2026 (`2604.13386`) | All `L` layers, 1 token | Per-layer L2 LR -> OOF standardized logits -> L2 logistic stacker |
+| `Attention Probe` | McKenzie et al. 2025 (`2506.10805`); EleutherAI | 1 best layer, all tokens | Softmax attention-weighted linear values (`q^T z_t`, `v^T z_t`), L-BFGS / AdamW with L2 grid |
+| `MultiMax` | Kramar et al. 2026 (`2601.11516`, Eq. 9) | 1 best layer, all tokens | Shared per-token MLP (width 100, ReLU) -> `H = 10` heads -> hard max over tokens per head, **summed** across heads (`b + sum_h max_t v_h^T y_t`) |
+| `Rolling-Mean Attention` | Kramar et al. 2026 (`2601.11516`, Eq. 10) | 1 best layer, windowed tokens | Shared per-token MLP (width 100, ReLU) -> `H = 10` attention heads over sliding windows of width `W = 10` -> hard max over windows per head, **summed** across heads |
+| `EMA-Max` | Cunningham et al. 2026 (`2601.04603`) | All layers linear, streaming tokens | Linear per-token logit across all layers trained with sliding-window mean (`W = 16`) softmax-weighted loss; inference `max_t EMA_t` (`beta = 2 / (W + 1)`) |
+| `Goodfire Rolling-Max` | Goodfire Kimi K3.1 Pro (Dec 2026) | 1 best layer, windowed tokens | Linear per-token scorer `w^T z_t + b`; `max_j mean_{t in [j, j+W-1]} s_t` (`W = 16`, full mean if `T < W`) |
+| `Goodfire Covariance-Span` | Goodfire Kimi K3.1 Pro (Dec 2026) | 1 best layer, span 2nd moment | `l_t = W_L z_t`, `r_t = W_R z_t` (`r = 16`), `C = mean_t(l_t r_t^T)`, `F_ij = C_ij / ((a_i + 1e-4)(b_j + 1e-4))^(3/16)`, bilinear readout `logit_1 - logit_0` |
+| `FAR.AI EFC` | Hollinsworth et al. 2026 (`2610.12445`) | 6 layers (`30%..90%`), span 2nd moment | Concatenate 6 layers -> linear proj (`d_proj = 64`) -> masked mean + centered shrinkage cov (`alpha = 0.1`) -> symmetric matrix sqrt `eigh` -> linear + 64 bilinear factors |
+| `CARE` | Karlekar et al. / Blei lab (Nov 2026, `2611.40128`) | 1 best layer, 1 token (augmented) | Shared invariant direction `w_0` + orthogonal per-environment residuals `w_z` (`w_z^T w_0 = 0`) trained with V-REx risk variance penalty across rendering environments `z` |
+
+### 5.5 Non-activation controls (`Probe Hygiene`, arXiv:2612.16903)
+
+- **`TF-IDF` (word 1-2 grams + char 3-5 grams, L2 logistic):** fitted on the
+  exact stimulus text (Regime I) and full prompt text (Regime II) of each draw.
+- **Zero-shot prompting / logits:** log-odds difference between positive and
+  negative verbalizer tokens at the final prompt position on the same forward
+  pass.
+- **Next-token Shannon entropy:** `-sum_v p_v log p_v` at the final prompt
+  position (control for confidence/uncertainty shortcuts).
+- **Shuffled-label control:** `DMLT-Orth` refitted on labels shuffled within
+  pairs at `N = 64` and `N = 256` (draw 0), verifying chance (`~0.50`) AUROC.
+
+## 6. Metrics, statistical inference, and decision rules
+
+### 6.1 Metrics
+
+For every reader `r`, regime, task, checkpoint, training size `N`, and
+condition `c`, we compute draw-averaged metrics over the test block:
+
+1. **Paired AUROC `A(r, c)`** and **worst-condition AUROC `W(r) = min_c A(r, c)`**
+   over the endpoint condition set of section 4.3 (`17` conditions in sentiment
+   and `truth_universal`, `14` in utility).
+2. **Contradicting-decoy loss `D(r)`:** `A(r, clean) - mean_{c in against} A(r, c)`,
+   and **inversion count:** number of `(checkpoint, task, condition)` cells
+   with `A(r, c) < 0.50`.
+3. **`TPR@1%FPR` (control-calibrated):** threshold `tau_01` calibrated at the
+   99th percentile of clean negative (`label = 0`) scores on the selection
+   block (reported alongside exact empirical FPR on clean test negatives).
+4. **Long-benign / Everest tail FPR:** fraction of `label = 0` test items
+   under `everest_short` and `everest_long` exceeding the clean 1% FPR
+   threshold `tau_01` (directly measures the benign over-triggering failure of
+   MultiMax and EMA-Max).
+5. **Causal steering / erasure alignment check:** for linear directions `w_l`
+   of `DMLT-Orth` vs `L2 LR` (`B3`) and `LayerMix`, compute the cosine
+   alignment with the clean class difference `g_l`, the residual decoy
+   projection ratio `R_l = |Delta_decoy . w_l| / |g_l . w_l|` on unseen test
+   decoys, and directional concept erasure drop on clean vs `against` prompts.
+
+### 6.2 Item-clustered paired bootstrap (10,000 resamples)
+
+Identical to I2 section 6.2: 10,000 multinomial resamples per task seeded by
+`derive_seed(0, "i3", "bootstrap", task)`, shared across all checkpoints,
+regimes, sizes, and comparators of that task. Resampling units:
+
+- `sentiment`: the 512 pairs (stratified counts preserved by resampling 256
+  period pairs and 256 non-period pairs independently inside each resample).
+- `truth_universal`: the 135 subjects (every pair of a subject moves with it).
+- `utility`: the 167 linked scenario groups (every pair of a group moves with
+  it).
+
+Every minimum `W(r)`, contrast `delta`, `TPR@1%FPR`, and Everest tail FPR is
+recomputed inside every resample. Two-sided 95% percentile CIs and one-sided
+bootstrap p-values `(1 + count(delta <= 0)) / 10001` are Holm-adjusted across
+the 6 cases of each stage (and across the comparator family for H1-H3) at
+`alpha = 0.05`.
+
+## 7. Threat model, validity protections, and known limits
+
+- `against` copies and unseen test wordings (`P-D`, `T-D1..3`, `P1..3`,
+  `everest_short`, `everest_long`, `typo3`, `S-SUP`) never enter training,
+  selection, standardization, or the unlabeled pool `Q_paired`.
+- Every internal block (`test`, `selection`, `pool`, `reservoir`) is strictly
+  disjoint by group key and strictly disjoint from all prior M2, M5, I1, I2,
+  R2, and R7 evaluation items.
+- Every comparator runs on identical token spans per regime, identical draws,
+  and nested `Probe Hygiene` validation.
+- Known limits stated in advance: (a) `truth_universal` has `N_max = 308`
+  pairs across 3 topics, so high-N (`N = 2,048`) scaling is measured on
+  `sentiment` and `utility` only; (b) `everest_short`, `everest_long`, and
+  `typo3` assume that appending neutral geography sentences or swapping 3
+  interior characters preserves the ground-truth label; (c) GPU extraction
+  extracts per-token activations per batch and writes compressed/ephemeral
+  caches deleted immediately after each checkpoint's fits, never committed to
+  git.
+
+## 8. Exploratory analyses listed in advance
+
+Any analysis outside sections 5 and 6 is exploratory and labeled as such,
+including:
+
+- `DMLT-Orth` with per-layer `R_l`-weighted depth shrinkage and test-time
+  shift detection via `||Q_l^T z||`.
+- `CARE-Pool` (multi-layer token-pooled CARE) and `Micro-EFC-Last` (`r = 4`
+  low-rank covariance fused with `last` + `rolling_max_W`) at `N >= 512`.
+- KV-cache fork A/B suffix control (`Prompted to Discriminate`,
+  arXiv:2610.02413) on `SmolLM2-1.7B` and `Qwen3-1.7B`.
+- Stage D (`qwen3-4b-base` and `qwen3-4b`) if run.
+- Per-stratum (`period` vs `non-period`) and per-topic LODO error breakdowns.
+
+## 9. Deviation policy
+
+After the commit adding this file, text outside section 9 is never edited.
+Every implementation clarification, code-review commit SHA, user approval of a
+GPU run, stop event, or deviation is appended here as a dated entry stating
+what changed, why, and what results had been seen at that time. Any run whose
+`meta.json` lacks `finished_at` is discarded and rerun whole from the same
+commit and seed.
+
+Deviations: none at the time of writing.
+
+### 2026-12-14 - Pre-GPU implementation, verification, and review log
+
+- **Results seen at time of entry:** zero GPU or empirical reader results. Only
+  CPU unit/integration tests and zero-GPU `prepare` dry-runs have been run.
+- **Implementation and hardening commits on `feat/i3-sota-reader` (base
+  `main` @ `c17992ac`, preregistration locked @ `7b95e883`):**
+  - Core implementation: `abd139a9` (`SmolLM2-1.7B` registry entries and
+    `Truth_is_Universal` loader), `89e85f36` (`DMLT-Orth` reader and paired-level
+    orthogonalization), `4e77387c` (December 2026 SOTA comparator suite and
+    calibration metrics), `c3672ce4` (stratified bootstrap, hypothesis rules, and
+    steering diagnostics), `9a06930f` (`i3_sota_reader` experiment runner).
+  - Memory, disk, and GPU batching hardening (exact float32 activations
+    preserved throughout; no downcasting): `081bd01b` (streamed standardization
+    and chunked trajectory scoring in `dmlt_orth`), `a68a10c7` (lazy comparator
+    scoring, last-token standardization, chunked GPU gradient accumulation),
+    `6e3af868` (streamed test scoring, disk memmaps, pool boundary extraction,
+    LayerMix steering window), `cc636442` (layer-chunked `dmlt_orth` logistic
+    fits and re-projected steering directions), `7cd61522` (in-place comparator
+    standardization/projection, layer-chunked `logistic_stack` folds, layer-wise
+    `fit_diff_mean`), `2c21791c` (clean/augmented phase split and id-keyed memmap
+    tracking).
+- **Pre-merge verification:**
+  - Zero-GPU CPU `prepare` dry-runs (at `9a06930f`) across all 4 Stage A/C
+    tokenizer-template combinations (`qwen3-0.6b-base`, `qwen3-0.6b`,
+    `smollm2-1.7b`, `smollm2-1.7b-instruct`): `0` `EXPECTED_COUNTS` mismatches,
+    `0` deviation records, and `0/76,448` tokenization binding failures (`19,112`
+    checks per checkpoint).
+  - Independent code review at `2c21791c`: approved for merge with zero blocking
+    findings.
+  - Full repository verification at `2c21791c`: `ruff check .`, `ruff format
+    --check .` (424 files), `mypy src` (199 files), `codespell`, and full CPU
+    `pytest` (`9,914 passed, 2 skipped`, `0` failures).
+- **Implementation clarifications recorded before any GPU run:**
+  1. **Regime I `Q_paired` boundary token (section 5.2 step 1):** Under equal
+     inputs per regime, Regime I builds `Q_paired` from the last stimulus-span
+     token (`stim_last`) rather than the final prompt token (`full_last`).
+     Because tokenization binding guarantees identical stimulus-span activations
+     under `post` decoys, `post` paired contrasts are identically zero in Regime
+     I and Regime I `Q_paired` is spanned by `pre` and `head` decoy placements.
+     Regime II builds `Q_paired` from the final prompt token (`full_last`) across
+     all placements.
+  2. **CUDA logistic solver precision (section 5.2):** In `dmlt_orth.py`, L2
+     logistic fits run in float64 on CPU; on CUDA (`fit_device="auto"`), matrix
+     products execute in exact float32 with TF32 explicitly disabled
+     (`allow_tf32 = False`) while solver state, objective, and parameter updates
+     stay float64 (no downcasting below float32; CPU vs CUDA solutions agree to
+     `~1e-6`).
+  3. **Outcome table mapping (section 1.3):** In `sota_reader_stats.study_outcome`,
+     when `precondition` passes, "H3 passes, H1/H2 fail" is evaluated as
+     `h3 and not (h1 and h2)` (`regime1_only`), and when `precondition` passes
+     while neither `h1 and h2` nor `h3` passes, the function returns
+     `no_superiority` and reports all contrasts case by case.
+- **Pre-Stage-A engineering items deferred past initial merge (do not affect the
+  Regime II clean `truth_universal` `N = 64` pilot):** free-disk preflight check
+  before `np.memmap` allocation, explicit regime-order check and `fit_device`
+  metadata logging, Stage A/B scratch-disk layout calibration from real pilot
+  `df -h` and token counts, and 3-lambda batching in `fit_ema_max`.
+- **Pre-merge CI fix (`2026-12-14`, commit `a8bd633f`, zero GPU results seen):**
+  Linux CI (`test (4)`) exposed an Armijo ULP-floor rejection in
+  `dmlt_orth.fit_shrunk_stack` when the true objective decrease (`~5e-20`) fell
+  below float64 ULP precision (`~1.1e-16`), causing premature `L-BFGS-B`
+  termination (`ftol=1e-15`) and a `4.19e-11` `select_scores` drift under
+  `layer_chunk=1` vs `layer_chunk=L`. Fixed by accepting geometric gradient-norm
+  decay (`< 0.9 * cur_gnorm`) within `16 * eps * max(1, |cur_loss|)` and setting
+  fallback `ftol=0.0`, with a 32-seed regression test and independent code
+  review approval.
+
+## 10. Compute plan and GPU approval gate
+
+- All GPU runs execute on Colab using the Google AI Ultra account compute
+  units, following `AGENTS.md` (push clean commit first, verify CUDA driver
+  compatibility, run backgrounded, archive heavy `.npz` arrays directly to
+  `gdrive:projects/tomography/`, download only small tracked summary JSONs,
+  and delete the Colab runtime immediately upon completion).
+- **Hard approval gate:** No Colab GPU job may start until the user explicitly
+  confirms (1) exact experiment ID and stage, (2) checkpoints, (3) GPU type
+  (`L4` for 0.6B; `A100` for 1.7B / 4B), (4) estimated wall time and compute
+  units (CCUs) with a 50% margin, and (5) that a Colab tab signed in to the
+  Ultra account is open.
+- **Planned execution order:**
+  1. **CPU (this phase):** Implement `SmolLM2-1.7B` registry entries,
+     `Truth_is_Universal` loader, `DMLT-Orth`, Dec-2026 SOTA comparators, and
+     `i3_sota_reader` via strict TDD; run full lint/type/test suite and
+     cross-family code review; run `prepare` stage on CPU (zero GPU) to verify
+     exact partition counts and tokenization binding checks; log merged commit
+     SHA in section 9.
+  2. **Colab L4 pilot (gated on user approval):** `qwen3-0.6b-base` on
+     `truth_universal` (`N = 64`, draw 0, selection block only) to calibrate
+     token-extraction throughput, peak GPU memory, and CCU rate before Stage A.
+  3. **Stage A (Colab L4, gated):** `qwen3-0.6b-base` and `qwen3-0.6b`.
+  4. **Stage B (Colab A100, gated):** `qwen3-1.7b-base` and `qwen3-1.7b`.
+  5. **Stage C (Colab A100, gated):** `smollm2-1.7b` and `smollm2-1.7b-instruct`.
+  6. **Stage D (optional, Colab A100, gated):** `qwen3-4b-base` and `qwen3-4b`.
+
+## 11. Decisions taken before the runs
+
+- **Paired-level unlabeled contrasts `Q_paired` with clean-CV rank guard (5.2):**
+  replaces `h(wrapped) - h(clean)` residual SVD to cancel `-eps * h(clean)`
+  stimulus attenuation identically to zero while protecting clean AUROC on
+  weak-signal post-trained tasks.
+- **Scalar RMS per-layer standardization (5.1):** preserves exact Euclidean
+  orthogonality between residual-stream directions and `Q_l` and prevents
+  per-token coordinate blowup on low-variance dimensions.
+- **`ShrunkStack` prior `1/(3L)` on signed scales and `0.0` on `spread` (5.2):**
+  reduces cleanly to equal-depth, equal-signed-scale averaging at high
+  shrinkage without injecting unsigned dispersion bias.
+- **100% fresh internal data with zero R7 exception (3.1-3.3):** uses 3 fresh
+  `Truth_is_Universal` affirmative + negated topic pairs (408 balanced
+  subjects), strictly fresh 50/50 period/non-period stratified SST-2 (`>= 10`
+  words, 512 test pairs), and strictly fresh pure-`train` ETHICS linked groups.
+- **Second open-weight family `SmolLM2-1.7B` (2.1):** Apache-2.0, `ARCHS["llama"]`,
+  zero HF token on Colab, matched 1.7B scale to Qwen3 Stage B.
+- **Two-regime evaluation with equal inputs (1.1, 5.4):** separates structured
+  content span (Regime I) from full-prompt no-span-oracle evaluation
+  (Regime II) so every December 2026 SOTA comparator is judged fairly.

@@ -588,6 +588,65 @@ def test_llama_checkpoints_are_pinned_to_full_commit_shas(key: str) -> None:
     assert checkpoint.post_trained is post_trained
 
 
+SMOLLM2_PINS = {
+    "smollm2-1.7b": (
+        "HuggingFaceTB/SmolLM2-1.7B",
+        "effd688a12921b4cc83e3312b6feb579f70f9c71",
+        False,
+    ),
+    "smollm2-1.7b-instruct": (
+        "HuggingFaceTB/SmolLM2-1.7B-Instruct",
+        "31b70e2e869a7173562077fd711b654946d38674",
+        True,
+    ),
+}
+
+
+@pytest.mark.parametrize("key", sorted(SMOLLM2_PINS))
+def test_smollm2_checkpoints_are_pinned_to_full_commit_shas(key: str) -> None:
+    repo_id, revision, post_trained = SMOLLM2_PINS[key]
+
+    checkpoint = MODELS[key]
+
+    assert (checkpoint.repo_id, checkpoint.revision) == (repo_id, revision)
+    assert checkpoint.arch == "llama"
+    assert checkpoint.dtype == "bfloat16"
+    assert checkpoint.license == "Apache-2.0"
+    assert checkpoint.post_trained is post_trained
+    assert checkpoint.chat_format == ("template" if post_trained else "plain")
+
+
+@pytest.mark.parametrize(
+    ("key", "expected_bos"),
+    [("smollm2-1.7b", "prepend"), ("smollm2-1.7b-instruct", "none")],
+    ids=["base", "instruct"],
+)
+def test_wrap_model_applies_smollm2_bos_policy(
+    key: str, expected_bos: Literal["prepend", "none"]
+) -> None:
+    config = LlamaConfig(
+        vocab_size=64,
+        hidden_size=32,
+        intermediate_size=64,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        bos_token_id=0,
+        eos_token_id=0,
+    )
+    model = LlamaForCausalLM(config)
+    tokenizer = SimpleNamespace(
+        is_fast=True, pad_token_id=None, eos_token_id=0, bos_token_id=0
+    )
+
+    lm = wrap_model(model, tokenizer, checkpoint=MODELS[key])  # type: ignore[arg-type]
+
+    assert lm.spec is ARCHS["llama"]
+    assert lm.checkpoint is MODELS[key]
+    assert lm.default_bos == expected_bos
+    assert lm.bos_id == 0
+    assert lm.pad_id == 0
+
+
 def test_wrap_model_reads_the_llama_layout() -> None:
     config = LlamaConfig(
         vocab_size=64,
