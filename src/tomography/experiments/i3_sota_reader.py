@@ -27,6 +27,7 @@ from dataclasses import replace
 import datetime
 import errno
 import gc
+import hashlib
 import json
 from pathlib import Path
 import re
@@ -96,6 +97,9 @@ TASKS: tuple[TaskName, ...] = srs.TASKS
 REGIMES: tuple[Regime, ...] = ("regime1", "regime2")
 STUDY_TAG = srs.STUDY_TAG
 DEVIATION_FILE = "deviation.json"
+RESUME_DIR = "resume"
+# Keys of `ood_anchors.json` that only `truth_universal` fills.
+_TRUTH_OOD_KEYS = ("compound", "truthfulqa", "lodo")
 GO_PLACEHOLDER = "FILL IN"
 FEATURE_DTYPE = torch.float32
 TOKEN_BATCH = 256
@@ -325,7 +329,9 @@ class Config(ExperimentConfig):
     Attributes:
         stage: `"prepare"` (CPU partitions and tokenization checks), `"pilot"`
             (L4 calibration on `qwen3-0.6b-base` / `truth_universal`), `"fit"`
-            (one checkpoint), or `"analysis"` (CPU stage analysis).
+            (one checkpoint), or `"analysis"` (CPU stage analysis). `pilot`
+            and `fit` resume per task: rerunning the same command after an
+            interruption skips the tasks with a valid `resume/` marker.
         go: Explicit user approval recorded before reading data; required and
             non-placeholder on `pilot` and `fit`.
         batch_size: Prompts per forward pass.
@@ -4011,6 +4017,137 @@ def _git_dirty_outside(run_dir: RunDir) -> bool | None:
     return None if status is None else bool(status)
 
 
+def _task_marker_path(run_dir: RunDir, task: str) -> Path:
+    return run_dir.path / RESUME_DIR / f"task_{task}.json"
+
+
+def _file_sha256(path: Path) -> str:
+    with path.open("rb") as handle:
+        return hashlib.file_digest(handle, "sha256").hexdigest()
+
+
+def _write_task_marker(
+    run_dir: RunDir,
+    task: str,
+    *,
+    device: str,
+    checks: Mapping[str, Any],
+    timings: Mapping[str, Any],
+    ood: Mapping[str, Any],
+    files: Sequence[str],
+) -> Path:
+    """Records atomically that `task` finished, so a restart can skip it.
+
+    Args:
+        run_dir: The fit run directory.
+        task: The finished task.
+        device: CUDA device name, or "cpu" without CUDA.
+        checks: The task's entry of `checks.json`.
+        timings: The task's extraction and fit timings, in order.
+        ood: The task's slice of `ood_anchors.json`.
+        files: Names of the task's files in `run_dir`, hashed with sha256.
+
+    Returns:
+        The path of `resume/task_<task>.json`.
+    """
+    path = _task_marker_path(run_dir, task)
+    path.parent.mkdir(exist_ok=True)
+    marker = {
+        "task": task,
+        "git_sha": run_dir.meta.get("git_sha"),
+        "config": run_dir.config,
+        "device": device,
+        "checks": checks,
+        "timings": timings,
+        "ood": ood,
+        "files": {name: _file_sha256(run_dir.path / name) for name in files},
+    }
+    exp_base._atomic_write_json(path, exp_base._to_jsonable(marker))
+    return path
+
+
+def _read_task_marker(
+    run_dir: RunDir, task: str, *, device: str, files: Sequence[str]
+) -> dict[str, Any] | None:
+    """Returns the marker of a finished task when its files are intact.
+
+    Args:
+        run_dir: The fit run directory.
+        task: The task to look up.
+        device: CUDA device name of this session, or "cpu".
+        files: Names of the task's files the marker must cover.
+
+    Returns:
+        The marker, or None when there is none, it cannot be read, or one of
+        its files is missing or differs from its recorded sha256 (the task
+        then runs again).
+
+    Raises:
+        ValueError: If the marker comes from another commit, config or
+            device.
+    """
+    path = _task_marker_path(run_dir, task)
+    if not path.is_file():
+        return None
+    try:
+        marker = json.loads(path.read_text("utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(marker, dict) or marker.get("task") != task:
+        return None
+    expected = {
+        "git_sha": run_dir.meta.get("git_sha"),
+        "config": run_dir.config,
+        "device": device,
+    }
+    for field, want in expected.items():
+        if marker.get(field) != want:
+            raise ValueError(
+                f"resume marker {path} does not match this run: {field} is "
+                f"{marker.get(field)!r} there and {want!r} here; delete the "
+                "marker to rerun the task or use a new run directory"
+            )
+    recorded = marker.get("files")
+    if not isinstance(recorded, dict) or sorted(recorded) != sorted(files):
+        return None
+    for name, digest in recorded.items():
+        file = run_dir.path / name
+        if not file.is_file() or _file_sha256(file) != digest:
+            return None
+    return marker
+
+
+def _task_ood_slice(
+    ood_summary: Mapping[str, Any], task: str
+) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    if task in ood_summary["suppression"]:
+        out["suppression"] = ood_summary["suppression"][task]
+    if task == "truth_universal":
+        for key in _TRUTH_OOD_KEYS:
+            out[key] = ood_summary[key]
+    return out
+
+
+def _restore_task(
+    marker: Mapping[str, Any],
+    task: str,
+    *,
+    checks: dict[str, Any],
+    timings: dict[str, Any],
+    ood_summary: dict[str, Any],
+) -> None:
+    """Puts a skipped task's state back, as if it had just run."""
+    checks[task] = marker["checks"]
+    timings.update(marker["timings"])
+    ood = marker["ood"]
+    if "suppression" in ood:
+        ood_summary["suppression"][task] = ood["suppression"]
+    for key in _TRUTH_OOD_KEYS:
+        if key in ood:
+            ood_summary[key] = ood[key]
+
+
 def _guard(config: Config, run_dir: RunDir) -> str | None:
     allowed = (PILOT_MODEL,) if config.stage == "pilot" else MODELS
     if config.model not in allowed:
@@ -4420,7 +4557,27 @@ def _run_ood_lodo(
 
 
 def _fit_stage(run_dir: RunDir, config: Config, cuda: str | None) -> None:
+    """Runs the pilot or fit stage task by task.
+
+    After each task's files (and, for `truth_universal`, the LODO pass) the
+    stage writes `resume/task_<task>.json`. Rerunning the same command after
+    an interruption reuses the run directory and skips every task whose
+    marker matches the commit, config and device and whose files still have
+    the recorded sha256; its checks, timings and OOD slice come back from the
+    marker, so the end files match an uninterrupted run. A marker with a
+    missing or changed file is ignored and its task runs again.
+
+    Args:
+        run_dir: The run directory.
+        config: The I3 configuration.
+        cuda: CUDA device name, or None without CUDA.
+
+    Raises:
+        ValueError: If a marker comes from another commit, config or device,
+            or a stage setting is invalid.
+    """
     t_start = time.perf_counter()
+    marker_device = cuda or "cpu"
     is_pilot = config.stage == "pilot"
     active_regimes: tuple[Regime, ...] = ("regime2",) if is_pilot else REGIMES
     if "regime2" in active_regimes and active_regimes[-1] != "regime2":
@@ -4510,6 +4667,21 @@ def _fit_stage(run_dir: RunDir, config: Config, cuda: str | None) -> None:
                 "test": [c.name for c in ep_conds],
                 "suppression": [sup_cond.name],
             }
+            task_files = [f"scores_{task}.npz", f"fits_{task}.json"]
+            if not is_pilot:
+                task_files.append(f"steering_{task}.json")
+            marker = _read_task_marker(
+                run_dir, task, device=marker_device, files=task_files
+            )
+            if marker is not None:
+                _restore_task(
+                    marker,
+                    task,
+                    checks=checks,
+                    timings=timings,
+                    ood_summary=ood_summary,
+                )
+                continue
 
             used = {pair for per in t_draws.values() for d in per for pair in d}
             used_pairs = [p for p in part.reservoir.pairs if p in used]
@@ -5369,6 +5541,18 @@ def _fit_stage(run_dir: RunDir, config: Config, cuda: str | None) -> None:
                     device=device,
                     seed=config.seed,
                 )
+            _write_task_marker(
+                run_dir,
+                task,
+                device=marker_device,
+                checks=checks[task],
+                timings={
+                    key: timings[key]
+                    for key in (f"extract_{task}_s", f"fit_{task}_s")
+                },
+                ood=_task_ood_slice(ood_summary, task),
+                files=task_files,
+            )
     finally:
         del loaded
         gc.collect()

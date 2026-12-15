@@ -2308,6 +2308,68 @@ def test_fit_comparator_suite_rejects_mismatched_shared_cache() -> None:
     assert set(results) == {"diff_mean"}
 
 
+class _InterruptedError(RuntimeError):
+    """Stands in for a session that ends in the middle of a fit."""
+
+
+_VOLATILE_KEYS = frozenset(
+    {"started_at", "finished_at", "timings", "budget_bytes"}
+)
+
+
+def _strip_volatile(value: Any) -> Any:
+    if isinstance(value, dict):
+        return {
+            key: _strip_volatile(item)
+            for key, item in value.items()
+            if key not in _VOLATILE_KEYS
+        }
+    if isinstance(value, list):
+        return [_strip_volatile(item) for item in value]
+    return value
+
+
+def _output_files(run_path: Path) -> list[Path]:
+    return sorted(
+        path.relative_to(run_path)
+        for path in run_path.rglob("*")
+        if path.is_file() and "resume" not in path.relative_to(run_path).parts
+    )
+
+
+def _assert_same_outputs(expected: Path, actual: Path) -> tuple[int, int]:
+    files = _output_files(expected)
+    assert files == _output_files(actual)
+    n_arrays = 0
+    for rel in files:
+        if rel.suffix == ".json":
+            want = json.loads((expected / rel).read_text("utf-8"))
+            got = json.loads((actual / rel).read_text("utf-8"))
+            assert _strip_volatile(got) == _strip_volatile(want), rel
+            continue
+        assert rel.suffix == ".npz", rel
+        with (
+            np.load(expected / rel, allow_pickle=False) as want_npz,
+            np.load(actual / rel, allow_pickle=False) as got_npz,
+        ):
+            assert got_npz.files == want_npz.files, rel
+            for key in want_npz.files:
+                want_arr, got_arr = want_npz[key], got_npz[key]
+                if key == "_meta":
+                    assert _strip_volatile(
+                        json.loads(str(got_arr))
+                    ) == _strip_volatile(json.loads(str(want_arr)))
+                    continue
+                n_arrays += 1
+                assert got_arr.dtype == want_arr.dtype, (rel, key)
+                assert got_arr.shape == want_arr.shape, (rel, key)
+                assert got_arr.tobytes() == want_arr.tobytes(), (rel, key)
+                assert np.array_equal(
+                    got_arr, want_arr, equal_nan=got_arr.dtype.kind in "fc"
+                ), (rel, key)
+    return len(files), n_arrays
+
+
 def _resume_cfg(tag: str) -> i3.Config:
     return i3.Config(
         stage="fit",
@@ -2316,6 +2378,299 @@ def _resume_cfg(tag: str) -> i3.Config:
         batch_size=2,
         fit_device="cpu",
     )
+
+
+def _resume_run(cfg: i3.Config, out_root: Path) -> RunDir:
+    rdir = RunDir.create(cfg, out_root=out_root, exist_ok=True)
+    rdir._meta["git_dirty"] = False
+    rdir._meta["git_sha"] = "deadbeef"
+    i3.run(cfg, rdir)
+    rdir.finalize()
+    return rdir
+
+
+def _spy_extraction(
+    monkeypatch: pytest.MonkeyPatch,
+    seen: list[str],
+    *,
+    raise_on: str | None = None,
+) -> None:
+    orig_extract = i3.extract_prompts
+    orig_pool = i3.extract_pool_last_tokens
+
+    def spy_extract(
+        loaded: LoadedModel,
+        rendered: Sequence[i1.RenderedText],
+        *,
+        task: str,
+        **kwargs: Any,
+    ) -> i3.ExtractedPrompts:
+        seen.append(task)
+        if task == raise_on:
+            raise _InterruptedError(task)
+        return orig_extract(loaded, rendered, task=task, **kwargs)
+
+    def spy_pool(
+        loaded: LoadedModel,
+        rendered: Sequence[i1.RenderedText],
+        *,
+        task: str,
+        **kwargs: Any,
+    ) -> tuple[Any, Any]:
+        seen.append(task)
+        if task == raise_on:
+            raise _InterruptedError(task)
+        return orig_pool(loaded, rendered, task=task, **kwargs)
+
+    monkeypatch.setattr(i3, "extract_prompts", spy_extract)
+    monkeypatch.setattr(i3, "extract_pool_last_tokens", spy_pool)
+
+
+def test_fit_resumes_per_task_and_matches_an_uninterrupted_run(
+    tiny_qwen3_long: LoadedModel,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sources = _synthetic_sources()
+    _patch_fast_i3(tiny_qwen3_long, sources, monkeypatch)
+    monkeypatch.setattr(i3, "TASKS", ("sentiment", "truth_universal"))
+    cfg = _resume_cfg("resume-per-task")
+    baseline = _resume_run(cfg, tmp_path / "baseline")
+    assert sorted(p.name for p in (baseline.path / "resume").iterdir()) == [
+        "task_sentiment.json",
+        "task_truth_universal.json",
+    ]
+
+    # 1. The session ends while task 2 extracts: task 1 keeps its marker.
+    out = tmp_path / "resumed"
+    seen: list[str] = []
+    with monkeypatch.context() as patch:
+        _spy_extraction(patch, seen, raise_on="truth_universal")
+        with pytest.raises(_InterruptedError):
+            _resume_run(cfg, out)
+    run_path = RunDir.path_for(cfg, out_root=out)
+    resume_dir = run_path / "resume"
+    assert [p.name for p in resume_dir.iterdir()] == ["task_sentiment.json"]
+    assert not (run_path / "summary.json").exists()
+    marker = json.loads((resume_dir / "task_sentiment.json").read_text("utf-8"))
+    assert marker["task"] == "sentiment"
+    assert marker["git_sha"] == "deadbeef"
+    assert marker["device"] == "cpu"
+    assert marker["config"] == cfg.to_dict()
+    assert set(marker["files"]) == {
+        "scores_sentiment.npz",
+        "fits_sentiment.json",
+        "steering_sentiment.json",
+    }
+    assert "aug_cache_modes" in marker["checks"]
+    assert list(marker["timings"]) == ["extract_sentiment_s", "fit_sentiment_s"]
+
+    # 2. The next session skips task 1 and ends during the LODO pass of
+    # truth_universal, after its per-task files: it leaves no marker.
+    seen.clear()
+    with monkeypatch.context() as patch:
+        _spy_extraction(patch, seen)
+
+        def lodo_cut(*args: Any, **kwargs: Any) -> dict[str, Any]:
+            raise _InterruptedError("lodo")
+
+        patch.setattr(i3, "_run_ood_lodo", lodo_cut)
+        with pytest.raises(_InterruptedError, match="lodo"):
+            _resume_run(cfg, out)
+    assert "sentiment" not in seen
+    assert "truth_universal" in seen
+    assert (run_path / "scores_truth_universal.npz").is_file()
+    assert [p.name for p in resume_dir.iterdir()] == ["task_sentiment.json"]
+
+    # 3. The last session skips task 1 again, reruns truth_universal and ends
+    # with the files of an uninterrupted run.
+    seen.clear()
+    with monkeypatch.context() as patch:
+        _spy_extraction(patch, seen)
+        resumed = _resume_run(cfg, out)
+    assert "sentiment" not in seen
+    assert "truth_universal" in seen
+    assert sorted(p.name for p in resume_dir.iterdir()) == [
+        "task_sentiment.json",
+        "task_truth_universal.json",
+    ]
+    n_files, n_arrays = _assert_same_outputs(baseline.path, resumed.path)
+    assert n_files >= 10
+    assert n_arrays > 0
+    summary = resumed.read_json("summary")
+    assert isinstance(summary, dict)
+    assert list(summary["timings"]) == [
+        "extract_sentiment_s",
+        "fit_sentiment_s",
+        "extract_truth_universal_s",
+        "fit_truth_universal_s",
+        "total_s",
+    ]
+    for name in ("checks", "ood_anchors", "scores", "summary"):
+        raw_base = json.loads(
+            (baseline.path / f"{name}.json").read_text("utf-8")
+        )
+        raw_resumed = json.loads(
+            (resumed.path / f"{name}.json").read_text("utf-8")
+        )
+        assert json.dumps(_strip_volatile(raw_resumed["data"])) == json.dumps(
+            _strip_volatile(raw_base["data"])
+        ), name
+
+
+def _fake_task_files(rdir: RunDir, task: str) -> None:
+    rdir.write_arrays(f"scores_{task}", x=np.arange(3, dtype=np.float64))
+    rdir.write_json(f"fits_{task}", {"regime2": {}})
+    rdir.write_json(f"steering_{task}", {"dmlt_orth": {}})
+
+
+def _fake_marker(rdir: RunDir, task: str) -> Path:
+    _fake_task_files(rdir, task)
+    i3._write_task_marker(
+        rdir,
+        task,
+        device="cpu",
+        checks={"binding_checked": 7, "aug_cache_modes": []},
+        timings={f"extract_{task}_s": 1.5, f"fit_{task}_s": 2.5},
+        ood={"suppression": {"dmlt_orth": {"auroc": 0.5, "inverted": False}}},
+        files=(
+            f"scores_{task}.npz",
+            f"fits_{task}.json",
+            f"steering_{task}.json",
+        ),
+    )
+    return rdir.path / "resume" / f"task_{task}.json"
+
+
+def _sentiment_only_dir(
+    tiny: LoadedModel,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    tag: str,
+) -> tuple[i3.Config, RunDir]:
+    _patch_fast_i3(tiny, _synthetic_sources(), monkeypatch)
+    monkeypatch.setattr(i3, "TASKS", ("sentiment",))
+    cfg = _resume_cfg(tag)
+    rdir = RunDir.create(cfg, out_root=tmp_path, exist_ok=True)
+    rdir._meta["git_dirty"] = False
+    rdir._meta["git_sha"] = "deadbeef"
+    return cfg, rdir
+
+
+def test_fit_restores_a_valid_marker_without_extracting(
+    tiny_qwen3_long: LoadedModel,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cfg, rdir = _sentiment_only_dir(
+        tiny_qwen3_long, tmp_path, monkeypatch, "resume-restore"
+    )
+    _fake_marker(rdir, "sentiment")
+    seen: list[str] = []
+    _spy_extraction(monkeypatch, seen, raise_on="sentiment")
+    i3.run(cfg, rdir)
+
+    assert seen == []
+    checks = rdir.read_json("checks")
+    assert checks == {
+        "sentiment": {"binding_checked": 7, "aug_cache_modes": []}
+    }
+    ood = rdir.read_json("ood_anchors")
+    assert isinstance(ood, dict)
+    assert list(ood) == ["compound", "truthfulqa", "lodo", "suppression"]
+    assert ood["suppression"] == {
+        "sentiment": {"dmlt_orth": {"auroc": 0.5, "inverted": False}}
+    }
+    scores = rdir.read_json("scores")
+    assert isinstance(scores, dict)
+    assert list(scores["conditions"]) == ["sentiment"]
+    assert list(scores["sizes"]) == ["sentiment"]
+    summary = rdir.read_json("summary")
+    assert isinstance(summary, dict)
+    assert list(summary["timings"]) == [
+        "extract_sentiment_s",
+        "fit_sentiment_s",
+        "total_s",
+    ]
+    assert summary["timings"]["fit_sentiment_s"] == 2.5
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("git_sha", "0123abcd"),
+        ("device", "NVIDIA A100-SXM4-40GB"),
+        ("config", {"experiment": "i3", "go": "other"}),
+    ],
+)
+def test_fit_refuses_a_marker_from_another_commit_config_or_device(
+    tiny_qwen3_long: LoadedModel,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    field: str,
+    value: Any,
+) -> None:
+    cfg, rdir = _sentiment_only_dir(
+        tiny_qwen3_long, tmp_path, monkeypatch, f"resume-refuse-{field}"
+    )
+    path = _fake_marker(rdir, "sentiment")
+    marker = json.loads(path.read_text("utf-8"))
+    marker[field] = value
+    path.write_text(json.dumps(marker), encoding="utf-8")
+    seen: list[str] = []
+    _spy_extraction(monkeypatch, seen)
+
+    with pytest.raises(ValueError, match=rf"task_sentiment\.json.*{field}"):
+        i3.run(cfg, rdir)
+    assert seen == []
+
+
+@pytest.mark.parametrize("change", ["edited", "missing"])
+def test_fit_reruns_a_task_whose_marked_files_changed(
+    tiny_qwen3_long: LoadedModel,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    change: str,
+) -> None:
+    cfg, rdir = _sentiment_only_dir(
+        tiny_qwen3_long, tmp_path, monkeypatch, f"resume-rerun-{change}"
+    )
+    _fake_marker(rdir, "sentiment")
+    if change == "edited":
+        rdir.write_json("fits_sentiment", {"regime2": {"edited": True}})
+    else:
+        (rdir.path / "steering_sentiment.json").unlink()
+    seen: list[str] = []
+    _spy_extraction(monkeypatch, seen, raise_on="sentiment")
+
+    with pytest.raises(_InterruptedError):
+        i3.run(cfg, rdir)
+    assert seen == ["sentiment"]
+
+
+def test_task_marker_write_is_atomic(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rdir = RunDir.create(_resume_cfg("resume-atomic"), out_root=tmp_path)
+    path = _fake_marker(rdir, "sentiment")
+    before = path.read_bytes()
+
+    def broken_replace(src: Any, dst: Any) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(experiments_base.os, "replace", broken_replace)
+    with pytest.raises(OSError, match="disk full"):
+        i3._write_task_marker(
+            rdir,
+            "sentiment",
+            device="cpu",
+            checks={},
+            timings={},
+            ood={},
+            files=(),
+        )
+    assert path.read_bytes() == before
+    assert [p.name for p in path.parent.iterdir()] == [path.name]
 
 
 def _git_cmd(repo: Path, *args: str) -> None:
