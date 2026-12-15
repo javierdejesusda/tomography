@@ -858,6 +858,25 @@ Deviations: none at the time of writing.
   then per-task checkpoint and resume if one checkpoint still exceeds 24 h.
   Stage A relaunches only after explicit user approval.
 
+### 2026-12-15 - Timing run after per-layer chunk reuse
+
+- **Timing run:** with user approval, the `qwen3-0.6b` fit ran at `b0597b88`
+  (PR #291) on a Colab L4 (`batch_size = 8`, `fit_device = cuda`) from 19:43
+  UTC until the watcher stopped it at `sentiment`, `regime1`, `N = 2048`,
+  draw 0 (22:09 UTC). The first two allocation attempts got L4
+  `503 Service Unavailable`. Times per block against the run at `01ba9ba8`:
+  `N = 64` 26.7 min (30.2 min), `N = 256` 47 min (2 h 17 min), `N = 512`
+  66 min, 13.2 min per draw (48 min for draw 0). The 15 smaller `regime1`
+  draws took 2.4 h from the fit start, against 7.1 h at `98027e17`. About
+  7 CCU were spent.
+- **Reading:** the gain grows with `N`: 1.1x at `N = 64`, 2.9x at `N = 256`
+  and 3.6x per draw at `N = 512`. Dividing the earlier 50-80 h projection by
+  2.9 to 3.6 gives roughly 14-28 h per checkpoint, which still straddles the
+  24 h session limit. The `N = 2048` draw time was not measured. A stopped
+  fit writes no outputs, so a checkpoint must either fit one session or gain
+  per-task checkpoint and resume first.
+- **Next:** Stage A relaunches only after explicit user approval.
+
 ## 10. Compute plan and GPU approval gate
 
 - All GPU runs execute on Colab using the Google AI Ultra account compute
