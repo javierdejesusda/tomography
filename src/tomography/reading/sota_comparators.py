@@ -41,8 +41,11 @@ from tomography.reading.dmlt_orth import LayerStandardizer
 from tomography.reading.dmlt_orth import OrthogonalBasis
 from tomography.reading.dmlt_orth import TokenSequences
 from tomography.reading.dmlt_orth import _resolve_layer_chunk
+from tomography.reading.dmlt_orth import check_fold_standardizers
+from tomography.reading.dmlt_orth import check_standardizer_shape
+from tomography.reading.dmlt_orth import fit_clean_standardizer
+from tomography.reading.dmlt_orth import fit_fold_standardizers
 from tomography.reading.dmlt_orth import fit_l2_logistic_weights
-from tomography.reading.dmlt_orth import fit_layer_standardizer
 from tomography.reading.dmlt_orth import trajectory_stats
 from tomography.reading.invariance import pair_matrix
 from tomography.reading.text_reader import pick_grid
@@ -191,20 +194,13 @@ def _check_seq_inputs(
 def _fit_clean_standardizer(
     train_seqs: TokenSequences, n_train_renderings: int
 ) -> LayerStandardizer:
-    clean_idx = np.arange(
-        0, train_seqs.n_items, n_train_renderings, dtype=np.int64
-    )
-    return fit_layer_standardizer(train_seqs, clean_idx)
+    return fit_clean_standardizer(train_seqs, n_train_renderings)
 
 
 def _validate_standardizer(
     std: LayerStandardizer, n_layers: int, d_model: int
 ) -> LayerStandardizer:
-    if std.mean.shape != (n_layers, d_model) or std.rms.shape != (n_layers,):
-        raise ValueError(
-            f"standardizer shape ({std.mean.shape}, {std.rms.shape}) disagrees "
-            f"with ({n_layers}, {d_model})"
-        )
+    check_standardizer_shape(std, n_layers, d_model)
     return std
 
 
@@ -951,25 +947,22 @@ def fit_logistic_stack(
     folds = mr.cluster_pair_folds(
         pair_matrix(pairs), texts, n_folds=n_folds, seed=fold_seed
     )
-    if fold_standardizers is not None:
-        if len(fold_standardizers) != len(folds):
-            raise ValueError(
-                f"fold_standardizers length {len(fold_standardizers)} != "
-                f"{len(folds)}"
-            )
-        for f_s in fold_standardizers:
-            _validate_standardizer(f_s, n_layers, d_model)
+    if fold_standardizers is None:
+        fold_stds = fit_fold_standardizers(
+            train_seqs, folds, n_train_renderings
+        )
+    else:
+        check_fold_standardizers(
+            fold_standardizers, len(folds), n_layers, d_model
+        )
+        fold_stds = list(fold_standardizers)
     offsets = np.arange(n_train_renderings, dtype=np.int64)
     for fold_idx, (fit_t, held_t) in enumerate(folds):
         fit_r = (fit_t[:, None] * n_train_renderings + offsets[None, :]).ravel()
         held_r = (
             held_t[:, None] * n_train_renderings + offsets[None, :]
         ).ravel()
-        f_std = (
-            fit_layer_standardizer(train_seqs, fit_t * n_train_renderings)
-            if fold_standardizers is None
-            else fold_standardizers[fold_idx]
-        )
+        f_std = fold_stds[fold_idx]
         eff_chunk = _resolve_layer_chunk(
             n_layers, int(fit_r.size), d_model, 8, layer_chunk
         )
@@ -2050,11 +2043,7 @@ def fit_ema_max(
         d_model = select_seqs.d_model
         std = standardizer
 
-    if std.mean.shape != (n_layers, d_model) or std.rms.shape != (n_layers,):
-        raise ValueError(
-            f"standardizer shape ({std.mean.shape}, {std.rms.shape}) disagrees "
-            f"with ({n_layers}, {d_model})"
-        )
+    check_standardizer_shape(std, n_layers, d_model)
 
     dev = _resolve_device(device)
     row_y = np.repeat(y_tr, n_train_renderings)

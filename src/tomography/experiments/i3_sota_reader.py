@@ -3295,6 +3295,139 @@ def _fit_aug_suite_sharded(
     return results, directions, predictors
 
 
+class _ArmFitCache:
+    """Fits each clean-training statistic of one arm and draw at most once.
+
+    Each statistic is fitted lazily with exactly the arguments and code path
+    the comparators use when they fit it themselves, so sharing one instance
+    across the readers of an arm leaves every output bit-identical. Never
+    share an instance across arms, regimes, or draws.
+    """
+
+    def __init__(
+        self,
+        train_seqs: TokenSequences,
+        *,
+        pairs: NDArray[np.int64],
+        raw_texts: Sequence[str],
+        n_train_renderings: int,
+        fold_seed: int,
+    ) -> None:
+        """Binds the training inputs of one arm and draw.
+
+        Args:
+            train_seqs: Training token sequences of the arm.
+            pairs: Pair ids of the training texts.
+            raw_texts: Raw training texts for `cluster_pair_folds`.
+            n_train_renderings: Renderings per training text.
+            fold_seed: Seed passed to `cluster_pair_folds`.
+        """
+        self._seqs = train_seqs
+        self._pairs = pairs
+        self._raw_texts = raw_texts
+        self._n_train_renderings = n_train_renderings
+        self._fold_seed = fold_seed
+        self._std: dmlt.LayerStandardizer | None = None
+        self._fold_stds: list[dmlt.LayerStandardizer] | None = None
+        self._last: NDArray[np.float32] | None = None
+        self._mean: Float64Array | None = None
+
+    def check_bound_to(
+        self,
+        train_seqs: TokenSequences,
+        *,
+        pairs: NDArray[np.int64],
+        raw_texts: Sequence[str],
+        n_train_renderings: int,
+        fold_seed: int,
+    ) -> None:
+        """Raises unless this cache was built for these training inputs.
+
+        Args:
+            train_seqs: Training token sequences the caller fits on.
+            pairs: Pair ids the caller builds folds from.
+            raw_texts: Raw training texts the caller builds folds from.
+            n_train_renderings: Renderings per training text of the caller.
+            fold_seed: Fold seed of the caller.
+
+        Raises:
+            ValueError: If `train_seqs`, `pairs`, or `raw_texts` is a
+                different object, or `n_train_renderings` or `fold_seed`
+                differs.
+        """
+        for name, mine, theirs in (
+            ("train_seqs", self._seqs, train_seqs),
+            ("pairs", self._pairs, pairs),
+            ("raw_texts", self._raw_texts, raw_texts),
+        ):
+            if mine is not theirs:
+                raise ValueError(f"shared cache was built for different {name}")
+        for name, mine_v, theirs_v in (
+            (
+                "n_train_renderings",
+                self._n_train_renderings,
+                n_train_renderings,
+            ),
+            ("fold_seed", self._fold_seed, fold_seed),
+        ):
+            if mine_v != theirs_v:
+                raise ValueError(f"shared cache {name} {mine_v} != {theirs_v}")
+
+    def standardizer(self) -> dmlt.LayerStandardizer:
+        """Returns the clean full-set standardizer, fitting it once."""
+        if self._std is None:
+            self._std = dmlt.fit_clean_standardizer(
+                self._seqs, self._n_train_renderings
+            )
+        return self._std
+
+    def fold_standardizers(self) -> list[dmlt.LayerStandardizer]:
+        """Returns the per-fold clean standardizers, fitting them once."""
+        if self._fold_stds is None:
+            folds = mr.cluster_pair_folds(
+                pair_matrix(self._pairs),
+                self._raw_texts,
+                n_folds=N_FOLDS,
+                seed=self._fold_seed,
+            )
+            self._fold_stds = dmlt.fit_fold_standardizers(
+                self._seqs, folds, self._n_train_renderings
+            )
+        return self._fold_stds
+
+    def standardizer_kwargs(self) -> dict[str, Any]:
+        """Returns the shared standardizers as `fit_dmlt_orth` kwargs.
+
+        Returns:
+            Mapping with `standardizer` and `fold_standardizers`.
+        """
+        return {
+            "standardizer": self.standardizer(),
+            "fold_standardizers": self.fold_standardizers(),
+        }
+
+    def dmlt_kwargs(self) -> dict[str, Any]:
+        """Returns the standardizers and token arrays as `fit_dmlt_orth` kwargs.
+
+        Returns:
+            Mapping with `standardizer`, `fold_standardizers`, `train_last`,
+            and `train_mean`.
+        """
+        if self._last is None:
+            self._last = self._seqs.last_tokens_f32()
+            self._mean = dmlt.mean_tokens_or_none(self._seqs)
+        return {
+            **self.standardizer_kwargs(),
+            "train_last": self._last,
+            "train_mean": self._mean,
+        }
+
+    def release_tokens(self) -> None:
+        """Drops the cached last and mean token arrays."""
+        self._last = None
+        self._mean = None
+
+
 def _fit_comparator_suite(
     *,
     train_seqs: TokenSequences,
@@ -3317,22 +3450,52 @@ def _fit_comparator_suite(
     seed: int,
     fold_seed: int,
     device: str,
+    shared: _ArmFitCache | None = None,
 ) -> tuple[
     dict[str, tuple[Float64Array, list[Float64Array], dict[str, Any]]],
     dict[str, tuple[Float64Array, LayerSpan]],
     dict[str, tuple[SeqScorer | None, TextScorer | None]],
 ]:
-    """Fits the requested readers for one arm (clean or augmented)."""
+    """Fits the requested readers for one arm (clean or augmented).
+
+    Every reader receives the standardizers (and DMLT token arrays) of
+    `shared`, built here when None. The token arrays are released after the
+    last DMLT fit.
+
+    Raises:
+        ValueError: If the clean suite (`suffix == ""`) gets
+            `n_train_renderings != 1`, or `shared` was built for other
+            training inputs.
+    """
     results: dict[
         str, tuple[Float64Array, list[Float64Array], dict[str, Any]]
     ] = {}
     directions: dict[str, tuple[Float64Array, LayerSpan]] = {}
     predictors: dict[str, tuple[SeqScorer | None, TextScorer | None]] = {}
     wanted = set(readers)
-    clean_idx = np.arange(
-        0, train_seqs.n_items, n_train_renderings, dtype=np.int64
-    )
-    rms = dmlt.fit_layer_standardizer(train_seqs, clean_idx).rms
+    if suffix == "" and n_train_renderings != 1:
+        raise ValueError(
+            "clean suite requires n_train_renderings == 1, got "
+            f"{n_train_renderings}"
+        )
+    if shared is None:
+        shared = _ArmFitCache(
+            train_seqs,
+            pairs=pairs,
+            raw_texts=raw_texts,
+            n_train_renderings=n_train_renderings,
+            fold_seed=fold_seed,
+        )
+    else:
+        shared.check_bound_to(
+            train_seqs,
+            pairs=pairs,
+            raw_texts=raw_texts,
+            n_train_renderings=n_train_renderings,
+            fold_seed=fold_seed,
+        )
+    std = shared.standardizer()
+    rms = std.rms
 
     dmlt_name = f"dmlt_orth{suffix}"
     dmlt_fit: dmlt.DMLTOrthFit | None = None
@@ -3362,6 +3525,7 @@ def _fit_comparator_suite(
             n_folds=N_FOLDS,
             fold_seed=fold_seed,
             device=device,
+            **shared.dmlt_kwargs(),
         )
         if dmlt_name in wanted:
             results[dmlt_name] = (
@@ -3393,6 +3557,7 @@ def _fit_comparator_suite(
             n_folds=N_FOLDS,
             fold_seed=fold_seed,
             device=device,
+            **shared.dmlt_kwargs(),
         )
         results["dmlt_no_orth"] = (
             no_fit.select_scores,
@@ -3450,6 +3615,7 @@ def _fit_comparator_suite(
                 n_folds=N_FOLDS,
                 fold_seed=fold_seed,
                 device=device,
+                **shared.dmlt_kwargs(),
             )
             results[abl_name] = (
                 abl_fit.select_scores,
@@ -3462,6 +3628,8 @@ def _fit_comparator_suite(
             )
             predictors[abl_name] = (_make_dmlt_scorer(abl_fit), None)
 
+    shared.release_tokens()
+
     if suffix == "" and "layer_mix_qpaired" in wanted and dmlt_fit is not None:
         lm_q = sc.fit_layer_mix(
             train_seqs,
@@ -3470,6 +3638,7 @@ def _fit_comparator_suite(
             select_labels,
             n_train_renderings=1,
             n_sel_conditions=n_sel_conditions,
+            standardizer=std,
             basis=dmlt_fit.basis,
             reports=reports,
             lambdas=LAMBDAS,
@@ -3494,6 +3663,7 @@ def _fit_comparator_suite(
             select_labels,
             n_train_renderings=1,
             n_sel_conditions=n_sel_conditions,
+            standardizer=std,
             basis=dmlt_fit.basis,
             reports=reports,
             lambdas=LAMBDAS,
@@ -3544,6 +3714,7 @@ def _fit_comparator_suite(
                 select_labels,
                 n_train_renderings=n_train_renderings,
                 n_sel_conditions=n_sel_conditions,
+                standardizer=std,
                 reports=reports,
                 lambdas=LAMBDAS,
                 device=device,
@@ -3559,6 +3730,7 @@ def _fit_comparator_suite(
                 select_labels,
                 n_train_renderings=n_train_renderings,
                 n_sel_conditions=n_sel_conditions,
+                standardizer=std,
                 reports=reports,
             ),
         )
@@ -3572,6 +3744,7 @@ def _fit_comparator_suite(
                 select_labels,
                 n_train_renderings=n_train_renderings,
                 n_sel_conditions=n_sel_conditions,
+                standardizer=std,
                 reports=reports,
                 lambdas=LAMBDAS,
                 device=device,
@@ -3587,6 +3760,7 @@ def _fit_comparator_suite(
                 select_labels,
                 n_train_renderings=n_train_renderings,
                 n_sel_conditions=n_sel_conditions,
+                standardizer=std,
                 reports=reports,
                 lambdas=LAMBDAS,
                 device=device,
@@ -3604,6 +3778,8 @@ def _fit_comparator_suite(
                 select_labels,
                 n_train_renderings=n_train_renderings,
                 n_sel_conditions=n_sel_conditions,
+                standardizer=std,
+                fold_standardizers=shared.fold_standardizers(),
                 reports=reports,
                 lambdas=LAMBDAS,
                 n_folds=N_FOLDS,
@@ -3621,6 +3797,7 @@ def _fit_comparator_suite(
                 select_labels,
                 n_train_renderings=n_train_renderings,
                 n_sel_conditions=n_sel_conditions,
+                standardizer=std,
                 reports=reports,
                 lambdas=NEURAL_LAMBDAS,
                 seed=seed,
@@ -3638,6 +3815,7 @@ def _fit_comparator_suite(
                 select_labels,
                 n_train_renderings=n_train_renderings,
                 n_sel_conditions=n_sel_conditions,
+                standardizer=std,
                 reports=reports,
                 mlp_width=KRAMAR_MLP_WIDTH,
                 n_heads=KRAMAR_HEADS,
@@ -3657,6 +3835,7 @@ def _fit_comparator_suite(
                 select_labels,
                 n_train_renderings=n_train_renderings,
                 n_sel_conditions=n_sel_conditions,
+                standardizer=std,
                 reports=reports,
                 mlp_width=KRAMAR_MLP_WIDTH,
                 n_heads=KRAMAR_HEADS,
@@ -3676,6 +3855,7 @@ def _fit_comparator_suite(
                 select_labels,
                 n_train_renderings=n_train_renderings,
                 n_sel_conditions=n_sel_conditions,
+                standardizer=std,
                 reports=reports,
                 lambdas=NEURAL_LAMBDAS,
                 seed=seed,
@@ -3693,6 +3873,7 @@ def _fit_comparator_suite(
                 select_labels,
                 n_train_renderings=n_train_renderings,
                 n_sel_conditions=n_sel_conditions,
+                standardizer=std,
                 reports=reports,
                 lambdas=LAMBDAS,
                 device=device,
@@ -3708,6 +3889,7 @@ def _fit_comparator_suite(
                 select_labels,
                 n_train_renderings=n_train_renderings,
                 n_sel_conditions=n_sel_conditions,
+                standardizer=std,
                 reports=reports,
                 rank=GOODFIRE_RANK,
                 lambdas=NEURAL_LAMBDAS,
@@ -3726,6 +3908,7 @@ def _fit_comparator_suite(
                 select_labels,
                 n_train_renderings=n_train_renderings,
                 n_sel_conditions=n_sel_conditions,
+                standardizer=std,
                 reports=reports,
                 d_proj=EFC_PROJ_DIM,
                 n_factors=EFC_FACTORS,
@@ -3745,6 +3928,7 @@ def _fit_comparator_suite(
                 select_labels,
                 n_train_renderings=n_train_renderings,
                 n_sel_conditions=n_sel_conditions,
+                standardizer=std,
                 reports=reports,
                 lambdas=NEURAL_LAMBDAS,
                 vrex_betas=CARE_VREX_BETAS,
@@ -4460,6 +4644,13 @@ def _fit_stage(run_dir: RunDir, config: Config, cuda: str | None) -> None:
                                 tr_clean_texts = [
                                     tr_clean_all_texts[i] for i in item_idx
                                 ]
+                                clean_cache = _ArmFitCache(
+                                    tr_clean_seqs,
+                                    pairs=p_tr,
+                                    raw_texts=raw_tr,
+                                    n_train_renderings=1,
+                                    fold_seed=f_seed,
+                                )
                                 (
                                     clean_res,
                                     clean_dirs,
@@ -4485,6 +4676,7 @@ def _fit_stage(run_dir: RunDir, config: Config, cuda: str | None) -> None:
                                     seed=d_seed,
                                     fold_seed=f_seed,
                                     device=device,
+                                    shared=clean_cache,
                                 )
                                 combined = dict(clean_res)
                                 draw_preds = dict(clean_preds)
@@ -4531,6 +4723,7 @@ def _fit_stage(run_dir: RunDir, config: Config, cuda: str | None) -> None:
                                         n_folds=N_FOLDS,
                                         fold_seed=f_seed,
                                         device=device,
+                                        **clean_cache.standardizer_kwargs(),
                                     )
                                     combined["shuffled"] = (
                                         sh_fit.select_scores,
@@ -4542,6 +4735,7 @@ def _fit_stage(run_dir: RunDir, config: Config, cuda: str | None) -> None:
                                         None,
                                     )
 
+                                del clean_cache
                                 _release_mmap(tracked_mmaps, tr_clean_seqs.data)
                                 del tr_clean_seqs
                                 gc.collect()
