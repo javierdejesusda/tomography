@@ -1,4 +1,6 @@
 from pathlib import Path
+import runpy
+from typing import Any
 
 import numpy as np
 import pytest
@@ -6,6 +8,7 @@ from scipy.optimize import minimize
 from scipy.special import expit
 
 from tomography.reading import dmlt_orth
+from tomography.reading import multireadout as mr
 from tomography.reading.dmlt_orth import CANDIDATE_RANKS
 from tomography.reading.dmlt_orth import LAMBDAS
 from tomography.reading.dmlt_orth import STACK_LAMBDAS
@@ -20,7 +23,12 @@ from tomography.reading.dmlt_orth import fit_shrunk_stack
 from tomography.reading.dmlt_orth import select_guarded_rank
 from tomography.reading.dmlt_orth import shrunk_stack_prior
 from tomography.reading.dmlt_orth import trajectory_stats
+from tomography.reading.invariance import pair_matrix
 from tomography.reading.metrics import auroc
+
+_INPUTS = runpy.run_path(str(Path(__file__).with_name("_dmlt_inputs.py")))
+_synthetic_dmlt_inputs = _INPUTS["synthetic_dmlt_inputs"]
+_assert_dmlt_fits_identical = _INPUTS["assert_dmlt_fits_identical"]
 
 
 def _make_sequences(
@@ -1304,3 +1312,162 @@ def test_dmlt_orth_layer_accumulator_matches_monolithic_fit() -> None:
         atol=1e-12,
         rtol=1e-12,
     )
+
+
+@pytest.mark.parametrize("n_renderings", [1, 2])
+def test_clean_and_fold_standardizer_helpers_match_inline_recipes(
+    n_renderings: int,
+) -> None:
+    inp = _synthetic_dmlt_inputs(n_renderings, seed=503 + n_renderings)
+    seqs = inp["train_seqs"]
+    folds = mr.cluster_pair_folds(
+        pair_matrix(inp["pairs"]), inp["raw_texts"], n_folds=3, seed=5
+    )
+    for chunk_items in (dmlt_orth.SCORE_CHUNK_ITEMS, 3):
+        ref = fit_layer_standardizer(
+            seqs,
+            np.arange(0, seqs.n_items, n_renderings, dtype=np.int64),
+            chunk_items=chunk_items,
+        )
+        got = dmlt_orth.fit_clean_standardizer(
+            seqs, n_renderings, chunk_items=chunk_items
+        )
+        assert np.array_equal(got.mean, ref.mean)
+        assert np.array_equal(got.rms, ref.rms)
+        got_folds = dmlt_orth.fit_fold_standardizers(
+            seqs, folds, n_renderings, chunk_items=chunk_items
+        )
+        assert len(got_folds) == len(folds)
+        for f_got, (fit_t, _) in zip(got_folds, folds, strict=True):
+            f_ref = fit_layer_standardizer(
+                seqs, fit_t * n_renderings, chunk_items=chunk_items
+            )
+            assert np.array_equal(f_got.mean, f_ref.mean)
+            assert np.array_equal(f_got.rms, f_ref.rms)
+        mean = dmlt_orth.mean_tokens_or_none(seqs, chunk_items=chunk_items)
+        assert mean is not None
+        assert np.array_equal(mean, seqs.mean_tokens(chunk_items=chunk_items))
+    unit = TokenSequences.from_single_token(seqs.last_tokens_f32())
+    assert dmlt_orth.mean_tokens_or_none(unit) is None
+
+
+@pytest.mark.parametrize("n_renderings", [1, 2])
+def test_fit_dmlt_orth_precomputed_statistics_match_self_fitting(
+    n_renderings: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    inp = _synthetic_dmlt_inputs(n_renderings, seed=611 + n_renderings)
+    train_seqs = inp["train_seqs"]
+    assert not bool(np.all(train_seqs.lengths == 1))
+    pool_high = inp["pool_high"]
+    pool_low = inp["pool_low"]
+    fold_seed = 29
+    n_folds = 3
+    report = TokenSequences.from_lists(
+        [train_seqs.data[:, a:b, :] for a, b in [(0, 3), (3, 7)]]
+    )
+
+    def fit(**extra: Any) -> dmlt_orth.DMLTOrthFit:
+        kwargs: dict[str, Any] = {
+            "n_train_renderings": n_renderings,
+            "n_sel_conditions": 2,
+            "candidate_ranks": (0, 3),
+            "reports": [(report, 1)],
+            "n_folds": n_folds,
+            "fold_seed": fold_seed,
+            **extra,
+        }
+        return fit_dmlt_orth(
+            train_seqs,
+            inp["labels"],
+            inp["pairs"],
+            inp["raw_texts"],
+            inp["select_seqs"],
+            inp["select_labels"],
+            **kwargs,
+        )
+
+    clean_idx = np.arange(0, train_seqs.n_items, n_renderings, dtype=np.int64)
+    std = fit_layer_standardizer(train_seqs, clean_idx)
+    folds = mr.cluster_pair_folds(
+        pair_matrix(inp["pairs"]),
+        inp["raw_texts"],
+        n_folds=n_folds,
+        seed=fold_seed,
+    )
+    fold_stds = [
+        fit_layer_standardizer(train_seqs, fit_t * n_renderings)
+        for fit_t, _ in folds
+    ]
+    last = train_seqs.last_tokens_f32()
+    mean = train_seqs.mean_tokens()
+    basis3 = build_paired_subspace(pool_high, pool_low, std.rms, max_rank=3)
+
+    def refuse_refit(*args: object, **kwargs: object) -> None:
+        raise AssertionError("standardizer refitted despite precompute")
+
+    def refuse_tokens(*args: object, **kwargs: object) -> None:
+        raise AssertionError("token arrays recomputed despite precompute")
+
+    variants: list[dict[str, Any]] = [
+        {"pool_high": pool_high, "pool_low": pool_low},
+        {"candidate_ranks": (0,)},
+        {"fixed_basis": basis3},
+    ]
+    for variant in variants:
+        ref = fit(**variant)
+        with monkeypatch.context() as m:
+            m.setattr(dmlt_orth, "fit_layer_standardizer", refuse_refit)
+            m.setattr(TokenSequences, "last_tokens_f32", refuse_tokens)
+            m.setattr(TokenSequences, "mean_tokens", refuse_tokens)
+            got = fit(
+                standardizer=std,
+                fold_standardizers=fold_stds,
+                train_last=last,
+                train_mean=mean,
+                **variant,
+            )
+        _assert_dmlt_fits_identical(got, ref)
+        assert got.standardizer is std
+
+    bad_std = dmlt_orth.LayerStandardizer(mean=std.mean[:1], rms=std.rms[:1])
+    with pytest.raises(ValueError, match="standardizer shape"):
+        fit(candidate_ranks=(0,), standardizer=bad_std)
+    with pytest.raises(ValueError, match="fold_standardizers length"):
+        fit(candidate_ranks=(0,), fold_standardizers=fold_stds[:-1])
+    with pytest.raises(ValueError, match="standardizer shape"):
+        fit(candidate_ranks=(0,), fold_standardizers=[bad_std] * n_folds)
+    with pytest.raises(ValueError, match="train_last"):
+        fit(candidate_ranks=(0,), train_last=last.astype(np.float64))
+    with pytest.raises(ValueError, match="train_mean"):
+        fit(candidate_ranks=(0,), train_mean=mean[:, :-1, :])
+
+
+def test_fit_dmlt_orth_rejects_precomputed_mean_for_unit_lengths() -> None:
+    inp = _synthetic_dmlt_inputs(1, seed=7)
+    unit_train = TokenSequences.from_single_token(
+        inp["train_seqs"].last_tokens_f32()
+    )
+    unit_sel = TokenSequences.from_single_token(
+        inp["select_seqs"].last_tokens_f32()
+    )
+
+    def fit(**extra: Any) -> dmlt_orth.DMLTOrthFit:
+        return fit_dmlt_orth(
+            unit_train,
+            inp["labels"],
+            inp["pairs"],
+            inp["raw_texts"],
+            unit_sel,
+            inp["select_labels"],
+            n_sel_conditions=2,
+            candidate_ranks=(0,),
+            n_folds=3,
+            fold_seed=3,
+            **extra,
+        )
+
+    _assert_dmlt_fits_identical(
+        fit(train_last=unit_train.last_tokens_f32()), fit()
+    )
+    with pytest.raises(ValueError, match="train_mean"):
+        fit(train_mean=unit_train.last_tokens())

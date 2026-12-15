@@ -781,6 +781,43 @@ Deviations: none at the time of writing.
   - Stopped cleanly before Stage A pending explicit user approval and decision
     on `236 GiB` VM disk gating, `batch_size`, and Stage A GPU plan.
 
+### 2026-12-14 - First Stage A attempt stopped; per-draw statistic sharing
+
+- **Attempt:** with user approval, the `qwen3-0.6b` fit started at `98027e17`
+  on a Colab L4 at 13:58 UTC (`235.6 GiB` free on `/tmp`, `batch_size = 8`,
+  `fit_device = cuda`). The `qwen3-0.6b-base` fit never got a runtime: Colab
+  refused 30 allocation attempts (L4 `503 Service Unavailable`, then
+  `Allocation refused (precondition failed)`).
+- **Stopped at 21:58 UTC at user request.** After 7.8 h the run was on
+  `sentiment`, `regime1`, `N = 2048`, draw 0; the 15 smaller `regime1` draws
+  took 7.1 h. The projection was 50-80 h per checkpoint, past the 24 h Colab
+  session limit, and the fit has no resume and writes outputs only at the
+  end, so this attempt produced no results. About 22 CCU were spent.
+- **Profile (py-spy, 60 s at `N = 2048`):** `fit_layer_standardizer` took
+  about 44% of samples and `_fit_l2_logistic_chunk` about 20%; mean GPU
+  utilization was about 27%.
+- **Change (performance only, no deviation from the analysis plan):** within
+  one draw and one arm, the full-set standardizer, the 5 fold standardizers,
+  and the last-token and mean-token arrays are computed once and shared by
+  every comparator, including every `fit_dmlt_orth` call. The draw-0
+  shuffled control reuses the shared standardizers and rebuilds its own
+  token arrays. Before, a clean-arm draw refit about 20 identical
+  full-set and about 30 identical fold standardizers. Nothing is shared across
+  arms, regimes, draws, or folds.
+- **Equivalence evidence:** exact-equality parity tests for `fit_dmlt_orth`
+  with precomputed statistics (full, no-orth, and fixed-basis variants, one and
+  two renderings), a `stage=fit` test that counts one fit of each
+  standardizer per arm per draw and refits the draw-0 shuffled control
+  without shared statistics for exact equality, and a differential
+  `stage=fit` run against `98027e17` (all three tasks, both regimes,
+  monolithic aug arm, draw-0 shuffled control, two draws at one size, 17
+  output files, 573 score arrays). Every score array and every fit, steering,
+  and selection record was byte-identical; only `started_at`, `finished_at`,
+  wall-clock timings, and the free-memory `budget_bytes` differ.
+- **Next:** a short Colab timing run to re-estimate Stage A wall time, then
+  per-task checkpoint and resume if one checkpoint still exceeds 24 h. Stage A
+  relaunches only after explicit user approval.
+
 ## 10. Compute plan and GPU approval gate
 
 - All GPU runs execute on Colab using the Google AI Ultra account compute

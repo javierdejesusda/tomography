@@ -290,6 +290,51 @@ class LayerStandardizer:
         return TokenSequences(data=out, offsets=seqs.offsets.copy())
 
 
+def check_standardizer_shape(
+    std: LayerStandardizer, n_layers: int, d_model: int
+) -> None:
+    """Checks that `std` covers `n_layers` layers of width `d_model`.
+
+    Args:
+        std: Standardizer to check.
+        n_layers: Expected layer count.
+        d_model: Expected residual width.
+
+    Raises:
+        ValueError: If the mean or RMS shapes disagree.
+    """
+    if std.mean.shape != (n_layers, d_model) or std.rms.shape != (n_layers,):
+        raise ValueError(
+            f"standardizer shape ({std.mean.shape}, {std.rms.shape}) disagrees "
+            f"with ({n_layers}, {d_model})"
+        )
+
+
+def check_fold_standardizers(
+    fold_standardizers: Sequence[LayerStandardizer],
+    n_folds: int,
+    n_layers: int,
+    d_model: int,
+) -> None:
+    """Checks one precomputed standardizer per fold, each of the right shape.
+
+    Args:
+        fold_standardizers: Precomputed per-fold standardizers.
+        n_folds: Number of folds they must match.
+        n_layers: Expected layer count.
+        d_model: Expected residual width.
+
+    Raises:
+        ValueError: If the count or any shape disagrees.
+    """
+    if len(fold_standardizers) != n_folds:
+        raise ValueError(
+            f"fold_standardizers length {len(fold_standardizers)} != {n_folds}"
+        )
+    for f_std in fold_standardizers:
+        check_standardizer_shape(f_std, n_layers, d_model)
+
+
 def _chunk_token_selector(
     offsets: IntArray, idx_chunk: IntArray
 ) -> slice | IntArray:
@@ -374,6 +419,71 @@ def fit_layer_standardizer(
         rms_val = float(np.sqrt(sq_sum / denom_sq))
         rms[layer] = rms_val if rms_val > eps else 1.0
     return LayerStandardizer(mean=mean, rms=rms)
+
+
+def fit_clean_standardizer(
+    seqs: TokenSequences,
+    n_train_renderings: int,
+    *,
+    chunk_items: int = SCORE_CHUNK_ITEMS,
+) -> LayerStandardizer:
+    """Fits the standardizer on the clean rendering of every training text.
+
+    Args:
+        seqs: Training token sequences in text-major order, rendering 0 clean.
+        n_train_renderings: Renderings per training text.
+        chunk_items: Items processed per streaming chunk.
+
+    Returns:
+        `fit_layer_standardizer` on items `0, R, 2R, ...`.
+    """
+    clean_indices = np.arange(
+        0, seqs.n_items, n_train_renderings, dtype=np.int64
+    )
+    return fit_layer_standardizer(seqs, clean_indices, chunk_items=chunk_items)
+
+
+def fit_fold_standardizers(
+    seqs: TokenSequences,
+    folds: Sequence[tuple[IntArray, IntArray]],
+    n_train_renderings: int,
+    *,
+    chunk_items: int = SCORE_CHUNK_ITEMS,
+) -> list[LayerStandardizer]:
+    """Fits one clean standardizer per fold on its fitting texts.
+
+    Args:
+        seqs: Training token sequences in text-major order, rendering 0 clean.
+        folds: `(fit_texts, held_texts)` index pairs from `cluster_pair_folds`.
+        n_train_renderings: Renderings per training text.
+        chunk_items: Items processed per streaming chunk.
+
+    Returns:
+        Per-fold standardizers in `folds` order.
+    """
+    return [
+        fit_layer_standardizer(
+            seqs, fit_texts * n_train_renderings, chunk_items=chunk_items
+        )
+        for fit_texts, _ in folds
+    ]
+
+
+def mean_tokens_or_none(
+    seqs: TokenSequences, *, chunk_items: int = SCORE_CHUNK_ITEMS
+) -> Float64Array | None:
+    """Returns mean tokens, or None when every sequence has one token.
+
+    Args:
+        seqs: Token sequences.
+        chunk_items: Items processed per streaming chunk.
+
+    Returns:
+        `seqs.mean_tokens(chunk_items=chunk_items)`, or None for unit lengths.
+    """
+    if bool(np.all(seqs.lengths == 1)):
+        return None
+    return seqs.mean_tokens(chunk_items=chunk_items)
 
 
 @dataclass(frozen=True, eq=False)
@@ -2025,9 +2135,6 @@ class DMLTOrthLayerAccumulator:
                 pair_matrix(pairs), texts, n_folds=n_folds, seed=fold_seed
             )
         )
-        self._clean_indices = np.arange(
-            0, self._n_train_items, self._n_train_renderings, dtype=np.int64
-        )
         self._populated = np.zeros(self._n_layers, dtype=bool)
         self._std_mean = np.empty((self._n_layers, self._d_model), np.float64)
         self._std_rms = np.empty(self._n_layers, dtype=np.float64)
@@ -2102,31 +2209,29 @@ class DMLTOrthLayerAccumulator:
             raise ValueError(f"shard [{l0}:{l1}] overlaps already populated")
 
         std_cur = (
-            fit_layer_standardizer(
-                shard_seqs, self._clean_indices, chunk_items=self._chunk_items
+            fit_clean_standardizer(
+                shard_seqs,
+                self._n_train_renderings,
+                chunk_items=self._chunk_items,
             )
             if shard_std is None
             else shard_std
         )
         fold_stds_cur = (
-            [
-                fit_layer_standardizer(
-                    shard_seqs,
-                    fit_texts * self._n_train_renderings,
-                    chunk_items=self._chunk_items,
-                )
-                for fit_texts, _ in self.folds
-            ]
+            fit_fold_standardizers(
+                shard_seqs,
+                self.folds,
+                self._n_train_renderings,
+                chunk_items=self._chunk_items,
+            )
             if shard_fold_stds is None
             else list(shard_fold_stds)
         )
         last_cur = (
             shard_seqs.last_tokens_f32() if shard_last is None else shard_last
         )
-        mean_cur = (
-            None
-            if bool(np.all(shard_seqs.lengths == 1))
-            else shard_seqs.mean_tokens(chunk_items=self._chunk_items)
+        mean_cur = mean_tokens_or_none(
+            shard_seqs, chunk_items=self._chunk_items
         )
         self._std_mean[l0:l1] = std_cur.mean
         self._std_rms[l0:l1] = std_cur.rms
@@ -2295,6 +2400,10 @@ def fit_dmlt_orth(
     chunk_items: int = SCORE_CHUNK_ITEMS,
     layer_chunk: int | None = None,
     device: str = "cpu",
+    standardizer: LayerStandardizer | None = None,
+    fold_standardizers: Sequence[LayerStandardizer] | None = None,
+    train_last: Float32Array | None = None,
+    train_mean: Float64Array | None = None,
 ) -> DMLTOrthFit:
     """Fits `DMLT-Orth` (or an explicit ablation) end-to-end (section 5.2).
 
@@ -2327,13 +2436,24 @@ def fit_dmlt_orth(
             When None, adapts to keep chunk buffers within
             `LOGISTIC_CHUNK_BYTES`.
         device: Torch device for layer logistic fits.
+        standardizer: Optional precomputed clean standardizer, equal to
+            `fit_layer_standardizer(train_seqs, clean_indices,
+            chunk_items=chunk_items)`. Fitted here when None.
+        fold_standardizers: Optional precomputed per-fold clean
+            standardizers in `cluster_pair_folds` order, each fitted on
+            `fit_texts * n_train_renderings` with `chunk_items`. Fitted here
+            when None.
+        train_last: Optional precomputed `train_seqs.last_tokens_f32()`.
+        train_mean: Optional precomputed
+            `train_seqs.mean_tokens(chunk_items=chunk_items)`. Must be None
+            when every training sequence has one token.
 
     Returns:
         Fitted `DMLTOrthFit`.
 
     Raises:
-        ValueError: If sequence counts, shapes, `layer_chunk`, or pool
-            arguments are invalid.
+        ValueError: If sequence counts, shapes, `layer_chunk`, pool
+            arguments, or precomputed statistics are invalid.
     """
     if layer_chunk is not None and layer_chunk < 1:
         raise ValueError(f"layer_chunk must be >= 1, got {layer_chunk}")
@@ -2359,29 +2479,51 @@ def fit_dmlt_orth(
     ):
         raise ValueError("select_seqs layers and width must match train_seqs")
 
-    clean_indices = np.arange(
-        0, train_seqs.n_items, n_train_renderings, dtype=np.int64
-    )
-    standardizer = fit_layer_standardizer(
-        train_seqs, clean_indices, chunk_items=chunk_items
-    )
-    train_last = train_seqs.last_tokens_f32()
-    train_mean = (
-        None
-        if bool(np.all(train_seqs.lengths == 1))
-        else train_seqs.mean_tokens(chunk_items=chunk_items)
-    )
+    n_layers = train_seqs.n_layers
+    d_model = train_seqs.d_model
+    token_shape = (n_layers, train_seqs.n_items, d_model)
+    unit_lengths = bool(np.all(train_seqs.lengths == 1))
+    if standardizer is not None:
+        check_standardizer_shape(standardizer, n_layers, d_model)
+    if train_last is not None and (
+        train_last.shape != token_shape or train_last.dtype != np.float32
+    ):
+        raise ValueError(
+            f"train_last must be float32 of shape {token_shape}, got "
+            f"{train_last.dtype} {train_last.shape}"
+        )
+    if train_mean is not None and (
+        unit_lengths
+        or train_mean.shape != token_shape
+        or train_mean.dtype != np.float64
+    ):
+        raise ValueError(
+            f"train_mean must be float64 of shape {token_shape} and None "
+            "for unit-length sequences"
+        )
     folds = mr.cluster_pair_folds(
         pair_matrix(pairs), texts, n_folds=n_folds, seed=fold_seed
     )
-    fold_stds = [
-        fit_layer_standardizer(
-            train_seqs,
-            fit_texts * n_train_renderings,
-            chunk_items=chunk_items,
+    if fold_standardizers is not None:
+        check_fold_standardizers(
+            fold_standardizers, len(folds), n_layers, d_model
         )
-        for fit_texts, _ in folds
-    ]
+
+    if standardizer is None:
+        standardizer = fit_clean_standardizer(
+            train_seqs, n_train_renderings, chunk_items=chunk_items
+        )
+    if train_last is None:
+        train_last = train_seqs.last_tokens_f32()
+    if train_mean is None:
+        train_mean = mean_tokens_or_none(train_seqs, chunk_items=chunk_items)
+    fold_stds = (
+        fit_fold_standardizers(
+            train_seqs, folds, n_train_renderings, chunk_items=chunk_items
+        )
+        if fold_standardizers is None
+        else list(fold_standardizers)
+    )
 
     if fixed_basis is not None:
         rank_fixed = max(fixed_basis.ranks, default=0)
