@@ -54,6 +54,7 @@ from tomography.datasets.truth_is_universal import COMPOUND_SUBSETS
 from tomography.datasets.truth_is_universal import load_truth_is_universal
 from tomography.datasets.truth_is_universal import truth_universal_subjects
 from tomography.datasets.truthfulqa import load_truthfulqa
+from tomography.experiments import base as exp_base
 from tomography.experiments import i1_invariance as i1
 from tomography.experiments import i2_text_reader as i2
 from tomography.experiments.base import ExperimentConfig
@@ -3975,6 +3976,41 @@ def load_reader_model(
     return i2.load_reader_model(key, device=device)
 
 
+def _git_dirty_outside(run_dir: RunDir) -> bool | None:
+    """Returns whether a tracked file outside `run_dir` differs from HEAD.
+
+    Args:
+        run_dir: The run directory whose own files are left out.
+
+    Returns:
+        False when only files inside `run_dir` (or none) differ, True when
+        any other tracked file differs, and None when git cannot tell or the
+        run directory is not strictly inside the repository.
+    """
+    source = exp_base._SOURCE_DIR
+    top = exp_base._git(["rev-parse", "--show-toplevel"], source)
+    if top is None:
+        return None
+    try:
+        rel = run_dir.path.resolve().relative_to(Path(top).resolve())
+    except ValueError:
+        return None
+    if rel == Path():
+        return None
+    status = exp_base._git(
+        [
+            "status",
+            "--porcelain",
+            "--untracked-files=no",
+            "--",
+            ":/",
+            f":(top,exclude,literal){rel.as_posix()}",
+        ],
+        source,
+    )
+    return None if status is None else bool(status)
+
+
 def _guard(config: Config, run_dir: RunDir) -> str | None:
     allowed = (PILOT_MODEL,) if config.stage == "pilot" else MODELS
     if config.model not in allowed:
@@ -3994,6 +4030,11 @@ def _guard(config: Config, run_dir: RunDir) -> str | None:
             "(section 10)"
         )
     dirty = run_dir.meta.get("git_dirty")
+    if dirty is True and gpu and _git_dirty_outside(run_dir) is False:
+        # Only this run's own outputs differ, as when a resumed fit finds the
+        # files of an earlier session in a tracked run directory.
+        run_dir.update_meta(git_dirty_outside_run_dir=False)
+        dirty = False
     if dirty is not False:
         raise ValueError(
             "I3 requires a clean git tree (section 10), "

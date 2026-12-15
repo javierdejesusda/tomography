@@ -9,6 +9,7 @@ import json
 from pathlib import Path
 import runpy
 import shutil
+import subprocess
 import sys
 import tempfile
 from typing import Any
@@ -28,6 +29,7 @@ from tomography.datasets.records import Example
 from tomography.datasets.records import Split
 from tomography.datasets.truth_is_universal import COMPOUND_SUBSETS
 from tomography.datasets.truth_is_universal import truth_universal_subjects
+from tomography.experiments import base as experiments_base
 from tomography.experiments import i1_invariance as i1
 from tomography.experiments import i2_text_reader as i2
 from tomography.experiments import i3_sota_reader as i3
@@ -2304,3 +2306,74 @@ def test_fit_comparator_suite_rejects_mismatched_shared_cache() -> None:
         )
     results, _, _ = i3._fit_comparator_suite(**suite_kwargs, shared=cache())
     assert set(results) == {"diff_mean"}
+
+
+def _resume_cfg(tag: str) -> i3.Config:
+    return i3.Config(
+        stage="fit",
+        model="qwen3-0.6b-base",
+        go=tag,
+        batch_size=2,
+        fit_device="cpu",
+    )
+
+
+def _git_cmd(repo: Path, *args: str) -> None:
+    subprocess.run(
+        [
+            "git",
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "-c",
+            "commit.gpgsign=false",
+            *args,
+        ],
+        cwd=repo,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+
+
+def test_guard_accepts_own_run_outputs_and_refuses_other_edits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for variable in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"):
+        monkeypatch.delenv(variable, raising=False)
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git_cmd(repo, "init", "-q")
+    cfg = _resume_cfg("guard-own-outputs")
+    run_path = RunDir.path_for(cfg, out_root=repo / "results")
+    other_run = run_path.parent / "000000000000"
+    for folder in (run_path, other_run):
+        folder.mkdir(parents=True)
+        (folder / "checks.json").write_text("{}", encoding="utf-8")
+    (repo / "module.py").write_text("x = 1", encoding="utf-8")
+    _git_cmd(repo, "add", ".")
+    _git_cmd(repo, "commit", "-q", "-m", "init")
+    monkeypatch.setattr(experiments_base, "_SOURCE_DIR", repo)
+
+    # Untracked outputs left by an interrupted session.
+    (run_path / "scores_sentiment.npz").write_bytes(b"x")
+    rdir = RunDir.create(cfg, out_root=repo / "results", exist_ok=True)
+    assert rdir.meta["git_dirty"] is False
+    i3._guard(cfg, rdir)
+
+    # A tracked output of this run that a session rewrote.
+    (run_path / "checks.json").write_text('{"a": 1}', encoding="utf-8")
+    rdir = RunDir.create(cfg, out_root=repo / "results", exist_ok=True)
+    assert rdir.meta["git_dirty"] is True
+    i3._guard(cfg, rdir)
+    assert rdir.meta["git_dirty_outside_run_dir"] is False
+
+    # Any other modified tracked file still refuses.
+    for edited in (repo / "module.py", other_run / "checks.json"):
+        original = edited.read_text("utf-8")
+        edited.write_text("changed", encoding="utf-8")
+        rdir = RunDir.create(cfg, out_root=repo / "results", exist_ok=True)
+        with pytest.raises(ValueError, match="clean git tree"):
+            i3._guard(cfg, rdir)
+        edited.write_text(original, encoding="utf-8")
