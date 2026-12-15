@@ -1,3 +1,6 @@
+from collections.abc import Callable
+from collections.abc import Sequence
+
 import numpy as np
 import pytest
 import torch
@@ -1626,26 +1629,6 @@ def test_sharded_comparator_api_validation_errors() -> None:
         )
 
 
-def _loop_pad_single_layer_reference(
-    seqs: TokenSequences,
-    layer: int,
-    start: int,
-    end: int,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    lengths = seqs.offsets[start + 1 : end + 1] - seqs.offsets[start:end]
-    t_max = int(lengths.max())
-    x_np = np.zeros((end - start, t_max, seqs.d_model), dtype=np.float32)
-    mask_np = np.zeros((end - start, t_max), dtype=bool)
-    tok_a = int(seqs.offsets[start])
-    layer_slice = seqs.data[layer, tok_a : int(seqs.offsets[end]), :]
-    for i in range(end - start):
-        a = int(seqs.offsets[start + i]) - tok_a
-        b = int(seqs.offsets[start + i + 1]) - tok_a
-        x_np[i, : b - a, :] = layer_slice[a:b]
-        mask_np[i, : b - a] = True
-    return x_np, mask_np, lengths
-
-
 def _loop_pad_selected_layers_reference(
     seqs: TokenSequences,
     layer_indices: tuple[int, ...],
@@ -1691,45 +1674,48 @@ def test_pad_chunk_helpers_match_per_sequence_loop_reference() -> None:
     mean_cat, inv_rms_cat = sota_comparators._selected_std_vectors(
         std, layer_sel, tr_s.d_model, dev
     )
-    for start, end in ((0, tr_s.n_items), (0, 1), (2, 9), (5, 6), (11, 18)):
-        for layer in range(tr_s.n_layers):
-            mean_t = torch.as_tensor(
-                rng.standard_normal(tr_s.d_model).astype(np.float32)
-            )
-            inv_rms_t = torch.tensor(1.7, dtype=torch.float32)
-            x_ref, m_ref, l_ref = _loop_pad_single_layer_reference(
-                tr_s, layer, start, end
-            )
-            x_ref_t = torch.as_tensor(x_ref)
-            m_ref_t = torch.as_tensor(m_ref)
-            x_ref_t.sub_(mean_t).mul_(inv_rms_t)
-            x_ref_t.masked_fill_(~m_ref_t.unsqueeze(-1), 0.0)
-            x_t, m_t, l_t = sota_comparators._pad_single_layer_chunk(
-                tr_s, layer, start, end, mean_t, inv_rms_t, dev
-            )
-            assert x_t.dtype == torch.float32
-            assert m_t.dtype == torch.bool
-            assert l_t.dtype == torch.int64
-            assert torch.equal(x_t, x_ref_t)
-            assert torch.equal(m_t, m_ref_t)
-            assert torch.equal(l_t, torch.as_tensor(l_ref, dtype=torch.int64))
 
+    def assert_matches_reference(
+        got: sota_comparators.ChunkTensors,
+        layers: tuple[int, ...],
+        start: int,
+        end: int,
+        mean: torch.Tensor,
+        inv_rms: torch.Tensor,
+    ) -> None:
         x_ref, m_ref, l_ref = _loop_pad_selected_layers_reference(
-            tr_s, layer_sel, start, end
+            tr_s, layers, start, end
         )
         x_ref_t = torch.as_tensor(x_ref)
         m_ref_t = torch.as_tensor(m_ref)
-        x_ref_t.sub_(mean_cat).mul_(inv_rms_cat)
+        x_ref_t.sub_(mean).mul_(inv_rms)
         x_ref_t.masked_fill_(~m_ref_t.unsqueeze(-1), 0.0)
-        x_t, m_t, l_t = sota_comparators._pad_selected_layers_chunk(
-            tr_s, layer_sel, start, end, mean_cat, inv_rms_cat, dev
-        )
+        x_t, m_t, l_t = got
         assert x_t.dtype == torch.float32
         assert m_t.dtype == torch.bool
         assert l_t.dtype == torch.int64
         assert torch.equal(x_t, x_ref_t)
         assert torch.equal(m_t, m_ref_t)
         assert torch.equal(l_t, torch.as_tensor(l_ref, dtype=torch.int64))
+
+    for start, end in ((0, tr_s.n_items), (0, 1), (2, 9), (5, 6), (11, 18)):
+        for layer in range(tr_s.n_layers):
+            mean_t = torch.as_tensor(
+                rng.standard_normal(tr_s.d_model).astype(np.float32)
+            )
+            inv_rms_t = torch.tensor(1.7, dtype=torch.float32)
+            got = sota_comparators._pad_single_layer_chunk(
+                tr_s, layer, start, end, mean_t, inv_rms_t, dev
+            )
+            assert_matches_reference(
+                got, (layer,), start, end, mean_t, inv_rms_t
+            )
+        got = sota_comparators._pad_selected_layers_chunk(
+            tr_s, layer_sel, start, end, mean_cat, inv_rms_cat, dev
+        )
+        assert_matches_reference(
+            got, layer_sel, start, end, mean_cat, inv_rms_cat
+        )
 
 
 def _train_spy_linear_probe(
@@ -1756,13 +1742,16 @@ def _train_spy_linear_probe(
     inv_rms_t = torch.tensor(1.0, dtype=torch.float32)
     calls: dict[tuple[int, int], int] = {}
 
-    def loader(
-        start: int, end: int
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    def loader(start: int, end: int) -> sota_comparators.ChunkTensors:
         calls[(start, end)] = calls.get((start, end), 0) + 1
         return sota_comparators._pad_single_layer_chunk(
             tr_s, 1, start, end, mean_t, inv_rms_t, dev
         )
+
+    first = sota_comparators._pad_single_layer_chunk(
+        tr_s, 1, 0, chunk_size, mean_t, inv_rms_t, dev
+    )
+    first_bytes = sum(t.nbytes for t in first)
 
     w = torch.zeros(tr_s.d_model, dtype=torch.float32, requires_grad=True)
     b = torch.zeros((), dtype=torch.float32, requires_grad=True)
@@ -1777,7 +1766,7 @@ def _train_spy_linear_probe(
     sota_comparators._train_torch_probe_chunked(
         tr_s.n_items,
         chunk_size,
-        loader,
+        sota_comparators._EpochChunkCache(loader),
         forward,
         (w, b),
         y_t,
@@ -1786,12 +1775,10 @@ def _train_spy_linear_probe(
         lr=5e-2,
         l2_params=(w,),
     )
-    first = loader(0, chunk_size)
-    first_bytes = sum(t.element_size() * t.nelement() for t in first)
     return calls, [w.detach().clone(), b.detach().clone()], first_bytes
 
 
-def test_train_torch_probe_chunked_loads_each_chunk_once_under_budget(
+def test_epoch_chunk_cache_loads_each_training_chunk_once_under_budget(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     epochs = 4
@@ -1804,21 +1791,18 @@ def test_train_torch_probe_chunked_loads_each_chunk_once_under_budget(
     cached_calls, cached_params, first_bytes = _train_spy_linear_probe(
         None, monkeypatch, epochs=epochs, chunk_size=chunk_size
     )
-    cached_calls[(0, chunk_size)] -= 1
     assert set(cached_calls) == expected_keys
     assert all(n == 1 for n in cached_calls.values())
 
     reload_calls, reload_params, _ = _train_spy_linear_probe(
         0, monkeypatch, epochs=epochs, chunk_size=chunk_size
     )
-    reload_calls[(0, chunk_size)] -= 1
     assert set(reload_calls) == expected_keys
     assert all(n == epochs for n in reload_calls.values())
 
     partial_calls, partial_params, _ = _train_spy_linear_probe(
         first_bytes, monkeypatch, epochs=epochs, chunk_size=chunk_size
     )
-    partial_calls[(0, chunk_size)] -= 1
     assert partial_calls[(0, chunk_size)] == 1
     assert all(
         n == epochs for k, n in partial_calls.items() if k != (0, chunk_size)
@@ -1833,44 +1817,97 @@ def test_train_torch_probe_chunked_loads_each_chunk_once_under_budget(
 
 def _record_probe_training(
     monkeypatch: pytest.MonkeyPatch,
-) -> list[tuple[int, list[torch.Tensor]]]:
+) -> list[list[torch.Tensor]]:
     orig = sota_comparators._train_torch_probe_chunked
-    records: list[tuple[int, list[torch.Tensor]]] = []
+    records: list[list[torch.Tensor]] = []
 
     def wrapped(
         n_items: int,
         chunk_size: int,
-        chunk_loader: object,
-        forward_chunk: object,
-        params: tuple[torch.Tensor, ...],
-        *args: object,
-        **kwargs: object,
+        chunk_loader: Callable[[int, int], sota_comparators.ChunkTensors],
+        forward_chunk: Callable[
+            [torch.Tensor, torch.Tensor, torch.Tensor], torch.Tensor
+        ],
+        params: Sequence[torch.Tensor],
+        y_train: torch.Tensor,
+        lam: float,
+        *,
+        epochs: int,
+        lr: float,
+        l2_params: Sequence[torch.Tensor],
     ) -> None:
-        n_loads = 0
-
-        def counting(
-            start: int, end: int
-        ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-            nonlocal n_loads
-            n_loads += 1
-            out = chunk_loader(start, end)  # type: ignore[operator]
-            return out  # type: ignore[no-any-return]
-
-        orig(  # type: ignore[misc]
+        orig(
             n_items,
             chunk_size,
-            counting,
+            chunk_loader,
             forward_chunk,
             params,
-            *args,
-            **kwargs,
+            y_train,
+            lam,
+            epochs=epochs,
+            lr=lr,
+            l2_params=l2_params,
         )
-        records.append((n_loads, [p.detach().clone() for p in params]))
+        records.append([p.detach().clone() for p in params])
 
     monkeypatch.setattr(sota_comparators, "_train_torch_probe_chunked", wrapped)
     return records
 
 
+def _spy_train_pad_loads(
+    monkeypatch: pytest.MonkeyPatch, train_seqs: TokenSequences
+) -> dict[tuple[object, int, int], int]:
+    """Counts pad-helper calls on `train_seqs`, keyed by (layers, start, end).
+
+    Args:
+        monkeypatch: Pytest fixture used to swap in the counting helpers.
+        train_seqs: Sequences whose pad calls are counted (by identity).
+
+    Returns:
+        Live dict from `(layer or layer tuple, start, end)` to call count.
+    """
+    loads: dict[tuple[object, int, int], int] = {}
+    orig_single = sota_comparators._pad_single_layer_chunk
+    orig_selected = sota_comparators._pad_selected_layers_chunk
+
+    def spy_single(
+        seqs: TokenSequences,
+        layer: int,
+        start: int,
+        end: int,
+        mean_t: torch.Tensor,
+        inv_rms_t: torch.Tensor,
+        device: torch.device,
+    ) -> sota_comparators.ChunkTensors:
+        if seqs is train_seqs:
+            key = (layer, start, end)
+            loads[key] = loads.get(key, 0) + 1
+        return orig_single(seqs, layer, start, end, mean_t, inv_rms_t, device)
+
+    def spy_selected(
+        seqs: TokenSequences,
+        layer_indices: Sequence[int],
+        start: int,
+        end: int,
+        mean_cat: torch.Tensor,
+        inv_rms_cat: torch.Tensor,
+        device: torch.device,
+    ) -> sota_comparators.ChunkTensors:
+        if seqs is train_seqs:
+            key = (tuple(layer_indices), start, end)
+            loads[key] = loads.get(key, 0) + 1
+        return orig_selected(
+            seqs, layer_indices, start, end, mean_cat, inv_rms_cat, device
+        )
+
+    monkeypatch.setattr(sota_comparators, "_pad_single_layer_chunk", spy_single)
+    monkeypatch.setattr(
+        sota_comparators, "_pad_selected_layers_chunk", spy_selected
+    )
+    return loads
+
+
+@pytest.mark.parametrize("chunk_size", [5, 64], ids=["multi", "single"])
 @pytest.mark.parametrize(
     "name",
     [
@@ -1882,7 +1919,7 @@ def _record_probe_training(
     ],
 )
 def test_torch_probe_chunk_cache_is_bit_identical_to_per_epoch_reload(
-    name: str, monkeypatch: pytest.MonkeyPatch
+    name: str, chunk_size: int, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     tr_s, tr_y, _, _, sel_s, sel_y, te_s, _ = _make_synthetic_dataset(
         seed=61,
@@ -1896,13 +1933,13 @@ def test_torch_probe_chunk_cache_is_bit_identical_to_per_epoch_reload(
         max_len=12,
     )
     epochs = 4
-    chunk_size = 5
+    lambdas = (1e-3, 1e-2, 1e-1)
     n_chunks = (tr_s.n_items + chunk_size - 1) // chunk_size
-    assert n_chunks > 1
+    assert (n_chunks > 1) == (chunk_size == 5)
     common = {
         "n_sel_conditions": 2,
         "reports": [(te_s, 2)],
-        "lambdas": (1e-1,),
+        "lambdas": lambdas,
         "epochs": epochs,
         "seed": 5,
         "chunk_size": chunk_size,
@@ -1926,21 +1963,31 @@ def test_torch_probe_chunk_cache_is_bit_identical_to_per_epoch_reload(
     }
     build = builders[name]
 
+    n_loaded_layers = 1 if name == "far_efc" else tr_s.n_layers
+    expected_spans = {
+        (a, min(a + chunk_size, tr_s.n_items))
+        for a in range(0, tr_s.n_items, chunk_size)
+    }
     records = _record_probe_training(monkeypatch)
+    loads = _spy_train_pad_loads(monkeypatch, tr_s)
     cached = build()
     cached_records = list(records)
+    cached_loads = dict(loads)
     records.clear()
+    loads.clear()
     monkeypatch.setattr(sota_comparators, "PROBE_CHUNK_CACHE_BYTES", 0)
     reloaded = build()
     reload_records = list(records)
 
-    assert cached_records
+    assert len(cached_records) == n_loaded_layers * len(lambdas)
     assert len(cached_records) == len(reload_records)
-    assert all(n == n_chunks for n, _ in cached_records)
-    assert all(n == n_chunks * epochs for n, _ in reload_records)
-    for (_, p_cached), (_, p_reload) in zip(
-        cached_records, reload_records, strict=True
-    ):
+    assert {(a, b) for _, a, b in cached_loads} == expected_spans
+    assert len({lyr for lyr, _, _ in cached_loads}) == n_loaded_layers
+    assert set(loads) == set(cached_loads)
+    assert all(n == 1 for n in cached_loads.values()), cached_loads
+    reload_per_span = len(lambdas) * (epochs if n_chunks > 1 else 1)
+    assert all(n == reload_per_span for n in loads.values()), dict(loads)
+    for p_cached, p_reload in zip(cached_records, reload_records, strict=True):
         for a, b in zip(p_cached, p_reload, strict=True):
             assert torch.equal(a, b), name
     assert cached.params == reloaded.params
