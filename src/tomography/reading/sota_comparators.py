@@ -87,6 +87,18 @@ LAYERMIX_WIDTH = 5
 SINGLE_LAYER_CHUNK = 256
 EFC_CHUNK = 64
 EMA_CHUNK = 32
+# Fixed byte budget for padded, standardized training chunks that one probe
+# layer keeps on its device and replays across every epoch of every lambda
+# trained on that layer, instead of padding and uploading them again for each
+# epoch and lambda. Sized for an NVIDIA L4
+# (24 GB): Qwen3-0.6B single-layer chunks are 4 KiB per padded token
+# (d_model 1024, float32), so 4096 training rows (N = 2048 texts with two
+# renderings) at a padded length of 384 tokens use 6 GiB, which leaves room
+# for the float32 model (about 2.4 GB) and the per-chunk autograd working set.
+# Chunks that would exceed the budget are reloaded every epoch exactly as
+# before. A constant on purpose: outputs and memory use never depend on live
+# free memory.
+PROBE_CHUNK_CACHE_BYTES = 6 * 1024**3
 
 
 @dataclass(frozen=True, eq=False)
@@ -338,6 +350,80 @@ def _fold_single_layer(
     return w_raw, b_raw
 
 
+def _chunk_lengths_and_mask(
+    seqs: TokenSequences, start: int, end: int
+) -> tuple[IntArray, np.ndarray]:
+    """Returns int64 lengths `(B,)` and the bool padding mask `(B, T_max)`.
+
+    The mask is True exactly at `(i, t)` with `t < lengths[i]`. Its True
+    entries in row-major order enumerate the contiguous token rows
+    `offsets[start]:offsets[end]` in storage order, so `x[mask] = rows` is the
+    same pure copy as filling each item's prefix one sequence at a time.
+
+    Args:
+        seqs: Token sequences.
+        start: First item index (inclusive).
+        end: Last item index (exclusive).
+
+    Returns:
+        Tuple `(lengths, mask)`.
+    """
+    lengths = seqs.offsets[start + 1 : end + 1] - seqs.offsets[start:end]
+    t_max = int(lengths.max())
+    mask_np = np.arange(t_max)[None, :] < lengths[:, None]
+    return lengths, mask_np
+
+
+ChunkTensors = tuple[torch.Tensor, torch.Tensor, torch.Tensor]
+
+
+class _EpochChunkCache:
+    """Builds each training chunk once and replays it on later requests.
+
+    Wraps a deterministic `(start, end) -> (x, mask, lengths)` loader. The
+    first request for a chunk runs the loader; the result is kept while the
+    running total of kept bytes stays within `PROBE_CHUNK_CACHE_BYTES` (read
+    when the cache is created), and later requests for that chunk return the
+    same tensors. Chunks that do not fit are reloaded on every request, which
+    is the behavior without a cache. Callers create one cache per probe layer
+    (one loader and standardizer) and share it across every epoch and every
+    lambda trained on that layer, so the cache lives as long as the layer's
+    lambda loop. Callers must not mutate returned tensors.
+    """
+
+    def __init__(self, loader: Callable[[int, int], ChunkTensors]) -> None:
+        """Creates an empty cache over `loader`.
+
+        Args:
+            loader: Deterministic chunk loader returning fresh tensors.
+        """
+        self._loader = loader
+        self._budget = int(PROBE_CHUNK_CACHE_BYTES)
+        self._used = 0
+        self._chunks: dict[tuple[int, int], ChunkTensors] = {}
+
+    def __call__(self, start: int, end: int) -> ChunkTensors:
+        """Returns the chunk for items `[start:end]`, loading it if needed.
+
+        Args:
+            start: First item index (inclusive).
+            end: Last item index (exclusive).
+
+        Returns:
+            Tuple `(x, mask, lengths)` as returned by the wrapped loader.
+        """
+        key = (start, end)
+        hit = self._chunks.get(key)
+        if hit is not None:
+            return hit
+        chunk = self._loader(start, end)
+        n_bytes = sum(t.nbytes for t in chunk)
+        if self._used + n_bytes <= self._budget:
+            self._chunks[key] = chunk
+            self._used += n_bytes
+        return chunk
+
+
 def _pad_single_layer_chunk(
     seqs: TokenSequences,
     layer: int,
@@ -346,23 +432,13 @@ def _pad_single_layer_chunk(
     mean_t: torch.Tensor,
     inv_rms_t: torch.Tensor,
     device: torch.device,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+) -> ChunkTensors:
     """Pads items `[start:end]` of one layer and standardizes on `device`."""
-    n_chunk = end - start
-    lengths = seqs.offsets[start + 1 : end + 1] - seqs.offsets[start:end]
-    t_max = int(lengths.max())
-    d_model = seqs.d_model
-    x_np = np.zeros((n_chunk, t_max, d_model), dtype=np.float32)
-    mask_np = np.zeros((n_chunk, t_max), dtype=bool)
+    lengths, mask_np = _chunk_lengths_and_mask(seqs, start, end)
+    x_np = np.zeros((*mask_np.shape, seqs.d_model), dtype=np.float32)
     tok_a = int(seqs.offsets[start])
     tok_b = int(seqs.offsets[end])
-    layer_slice = seqs.data[layer, tok_a:tok_b, :]
-    for i in range(n_chunk):
-        a = int(seqs.offsets[start + i]) - tok_a
-        b = int(seqs.offsets[start + i + 1]) - tok_a
-        span = b - a
-        x_np[i, :span, :] = layer_slice[a:b]
-        mask_np[i, :span] = True
+    x_np[mask_np] = seqs.data[layer, tok_a:tok_b, :]
     x_t = torch.as_tensor(x_np, dtype=torch.float32, device=device)
     m_t = torch.as_tensor(mask_np, dtype=torch.bool, device=device)
     l_t = torch.as_tensor(lengths, dtype=torch.int64, device=device)
@@ -379,28 +455,17 @@ def _pad_selected_layers_chunk(
     mean_cat: torch.Tensor,
     inv_rms_cat: torch.Tensor,
     device: torch.device,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+) -> ChunkTensors:
     """Pads `[start:end]` across `layer_indices` and standardizes on device."""
-    n_chunk = end - start
     d_model = seqs.d_model
     k_sel = len(layer_indices)
-    lengths = seqs.offsets[start + 1 : end + 1] - seqs.offsets[start:end]
-    t_max = int(lengths.max())
-    x_np = np.zeros((n_chunk, t_max, k_sel * d_model), dtype=np.float32)
-    mask_np = np.zeros((n_chunk, t_max), dtype=bool)
+    lengths, mask_np = _chunk_lengths_and_mask(seqs, start, end)
+    x_np = np.zeros((*mask_np.shape, k_sel * d_model), dtype=np.float32)
     tok_a = int(seqs.offsets[start])
     tok_b = int(seqs.offsets[end])
     for j, layer in enumerate(layer_indices):
-        layer_slice = seqs.data[layer, tok_a:tok_b, :]
         c0 = j * d_model
-        c1 = c0 + d_model
-        for i in range(n_chunk):
-            a = int(seqs.offsets[start + i]) - tok_a
-            b = int(seqs.offsets[start + i + 1]) - tok_a
-            span = b - a
-            x_np[i, :span, c0:c1] = layer_slice[a:b]
-            if j == 0:
-                mask_np[i, :span] = True
+        x_np[mask_np, c0 : c0 + d_model] = seqs.data[layer, tok_a:tok_b, :]
     x_t = torch.as_tensor(x_np, dtype=torch.float32, device=device)
     m_t = torch.as_tensor(mask_np, dtype=torch.bool, device=device)
     l_t = torch.as_tensor(lengths, dtype=torch.int64, device=device)
@@ -1047,9 +1112,7 @@ def fit_logistic_stack(
 def _train_torch_probe_chunked(
     n_items: int,
     chunk_size: int,
-    chunk_loader: Callable[
-        [int, int], tuple[torch.Tensor, torch.Tensor, torch.Tensor]
-    ],
+    chunk_loader: Callable[[int, int], ChunkTensors],
     forward_chunk: Callable[
         [torch.Tensor, torch.Tensor, torch.Tensor], torch.Tensor
     ],
@@ -1060,9 +1123,6 @@ def _train_torch_probe_chunked(
     epochs: int,
     lr: float,
     l2_params: Sequence[torch.Tensor],
-    cached_single: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = (
-        None
-    ),
 ) -> None:
     """Runs exact full-batch Adam + cosine schedule via chunked grad accum."""
     if chunk_size < 1:
@@ -1073,9 +1133,7 @@ def _train_torch_probe_chunked(
     )
     inv_n = 1.0 / float(n_items)
     y_f64 = y_train.to(torch.float64)
-    single_batch = cached_single
-    if single_batch is None and n_items <= chunk_size:
-        single_batch = chunk_loader(0, n_items)
+    single_batch = chunk_loader(0, n_items) if n_items <= chunk_size else None
     for _ in range(epochs):
         opt.zero_grad(set_to_none=True)
         if single_batch is not None:
@@ -1305,11 +1363,7 @@ def fit_attention_probe(
                 seqs, g_lyr, start, end, m_t, ir_t, dev
             )
 
-        tr_cached = (
-            load_train(0, train_seqs.n_items)
-            if train_seqs.n_items <= chunk_size
-            else None
-        )
+        train_chunks = _EpochChunkCache(load_train)
         sel_cached = (
             load_sel(select_seqs, 0, select_seqs.n_items)
             if select_seqs.n_items <= chunk_size
@@ -1332,7 +1386,7 @@ def fit_attention_probe(
             _train_torch_probe_chunked(
                 train_seqs.n_items,
                 chunk_size,
-                load_train,
+                train_chunks,
                 fwd_cur,
                 (q, v, b),
                 y_t,
@@ -1340,7 +1394,6 @@ def fit_attention_probe(
                 epochs=epochs,
                 lr=lr,
                 l2_params=(q, v),
-                cached_single=tr_cached,
             )
             s_sel = _score_torch_probe_chunked(
                 select_seqs,
@@ -1525,11 +1578,7 @@ def fit_multimax(
                 seqs, g_lyr, start, end, m_t, ir_t, dev
             )
 
-        tr_cached = (
-            load_train(0, train_seqs.n_items)
-            if train_seqs.n_items <= chunk_size
-            else None
-        )
+        train_chunks = _EpochChunkCache(load_train)
         sel_cached = (
             load_sel(select_seqs, 0, select_seqs.n_items)
             if select_seqs.n_items <= chunk_size
@@ -1554,7 +1603,7 @@ def fit_multimax(
             _train_torch_probe_chunked(
                 train_seqs.n_items,
                 chunk_size,
-                load_train,
+                train_chunks,
                 fwd_cur,
                 (w1, b1, vh, b_out),
                 y_t,
@@ -1562,7 +1611,6 @@ def fit_multimax(
                 epochs=epochs,
                 lr=lr,
                 l2_params=(w1, vh),
-                cached_single=tr_cached,
             )
             s_sel = _score_torch_probe_chunked(
                 select_seqs,
@@ -1775,11 +1823,7 @@ def fit_rolling_mean_attention(
                 seqs, g_lyr, start, end, m_t, ir_t, dev
             )
 
-        tr_cached = (
-            load_train(0, train_seqs.n_items)
-            if train_seqs.n_items <= chunk_size
-            else None
-        )
+        train_chunks = _EpochChunkCache(load_train)
         sel_cached = (
             load_sel(select_seqs, 0, select_seqs.n_items)
             if select_seqs.n_items <= chunk_size
@@ -1808,7 +1852,7 @@ def fit_rolling_mean_attention(
             _train_torch_probe_chunked(
                 train_seqs.n_items,
                 chunk_size,
-                load_train,
+                train_chunks,
                 fwd_cur,
                 (w1, b1, qh, vh, b_out),
                 y_t,
@@ -1816,7 +1860,6 @@ def fit_rolling_mean_attention(
                 epochs=epochs,
                 lr=lr,
                 l2_params=(w1, qh, vh),
-                cached_single=tr_cached,
             )
             s_sel = _score_torch_probe_chunked(
                 select_seqs,
@@ -2173,13 +2216,14 @@ def fit_ema_max(
             )
             for k in range(n_lam)
         ]
+        load_cached_chunk = _EpochChunkCache(load_train_chunk)
         for _ in range(epochs):
             for acc_w, acc_b in grad_accs:
                 acc_w.zero_()
                 acc_b.zero_()
             for start in range(0, n_train_items, chunk_size):
                 end = min(start + chunk_size, n_train_items)
-                x_c, m_c, l_c = load_train_chunk(start, end)
+                x_c, m_c, l_c = load_cached_chunk(start, end)
                 y_c = y_f64[start:end]
                 for k in range(n_lam):
                     opts[k].zero_grad(set_to_none=True)
@@ -2538,11 +2582,7 @@ def fit_goodfire_cov_span(
                 seqs, g_lyr, start, end, m_t, ir_t, dev
             )
 
-        tr_cached = (
-            load_train(0, train_seqs.n_items)
-            if train_seqs.n_items <= chunk_size
-            else None
-        )
+        train_chunks = _EpochChunkCache(load_train)
         sel_cached = (
             load_sel(select_seqs, 0, select_seqs.n_items)
             if select_seqs.n_items <= chunk_size
@@ -2590,7 +2630,7 @@ def fit_goodfire_cov_span(
             _train_torch_probe_chunked(
                 train_seqs.n_items,
                 chunk_size,
-                load_train,
+                train_chunks,
                 fwd_cur,
                 params_cur,
                 y_t,
@@ -2598,7 +2638,6 @@ def fit_goodfire_cov_span(
                 epochs=epochs,
                 lr=lr,
                 l2_params=(w_l, w_r, u1, u0),
-                cached_single=tr_cached,
             )
             s_sel = _score_torch_probe_chunked(
                 select_seqs,
@@ -2877,11 +2916,7 @@ def fit_far_efc(
             seqs, layer_ids, start, end, mean_cat, inv_rms_cat, dev
         )
 
-    tr_cached = (
-        load_train_chunk(0, train_seqs.n_items)
-        if train_seqs.n_items <= chunk_size
-        else None
-    )
+    train_chunks = _EpochChunkCache(load_train_chunk)
     sel_cached = (
         load_eval_chunk(select_seqs, 0, select_seqs.n_items)
         if select_seqs.n_items <= chunk_size
@@ -2936,7 +2971,7 @@ def fit_far_efc(
         _train_torch_probe_chunked(
             train_seqs.n_items,
             chunk_size,
-            load_train_chunk,
+            train_chunks,
             fwd_cur,
             params_cur,
             y_t,
@@ -2944,7 +2979,6 @@ def fit_far_efc(
             epochs=epochs,
             lr=lr,
             l2_params=(w_proj, w_mean, p_fac, q_fac, c_fac),
-            cached_single=tr_cached,
         )
         s_sel = _score_torch_probe_chunked(
             select_seqs,

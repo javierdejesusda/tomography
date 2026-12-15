@@ -818,6 +818,46 @@ Deviations: none at the time of writing.
   per-task checkpoint and resume if one checkpoint still exceeds 24 h. Stage A
   relaunches only after explicit user approval.
 
+### 2026-12-15 - Timing run after statistic sharing; per-epoch chunk reuse
+
+- **Timing run:** with user approval, the `qwen3-0.6b` fit ran at `01ba9ba8`
+  on a Colab L4 (driver 580.82.07, CUDA 13.0, `batch_size = 8`,
+  `fit_device = cuda`) from 13:23 UTC until its 4 h cap. Times per block of
+  `sentiment`, `regime1`, against the stopped attempt at `98027e17`: `N = 64`
+  30.2 min (about 33 min before), `N = 256` 2 h 17 min (about 2 h 20 min
+  before), `N = 512` draw 0 48 min (about 51 min before). Statistic sharing
+  saved only a few percent at these sizes, so the projection stays far above
+  the 24 h session limit. A stopped fit writes no outputs.
+- **Profile (py-spy, 2 x 60 s at `N = 256`):** about 94% of samples were in
+  `_pad_single_layer_chunk` and `_pad_selected_layers_chunk`: copying each
+  sequence out of the activation memmap and uploading the padded chunk to the
+  GPU. When the training items span more than one chunk,
+  `_train_torch_probe_chunked` and the `fit_ema_max` loop rebuilt every chunk
+  in every epoch. Training steps took about 5%, and GPU utilization was about
+  25%.
+- **Change (performance only, no deviation from the analysis plan):** for
+  each probe layer, each padded training chunk is built once and reused
+  across every epoch of every lambda fitted on that layer (EMA-Max fits all
+  lambdas in one pass), while the kept chunks fit a fixed 6 GiB budget
+  (`PROBE_CHUNK_CACHE_BYTES`); chunks past the budget are rebuilt on every
+  use as before. The padding helpers fill the padded array with one vectorized
+  copy instead of a per-sequence loop. No computation, reduction order, or
+  optimizer step changes.
+- **Equivalence evidence:** exact-equality tests of the padding helpers
+  against the per-sequence loop, of cached against per-epoch-reload training
+  for the five chunked torch probes and for EMA-Max (in-memory and streaming
+  loaders), and of the loader call counts; and a differential `stage=fit` run
+  against `01ba9ba8` with the chunked path forced (chunk size 3, 156
+  multi-chunk training calls): 17 output files and 576 score arrays,
+  byte-identical apart from `started_at` and `finished_at`. The per-layer
+  sharing across lambdas was checked the same way (chunk size 3, three
+  lambdas, three epochs, 351 multi-chunk training calls) against both
+  `01ba9ba8` and the per-call cache: 17 files and 576 arrays byte-identical,
+  training chunk loads 17433, then 5811, then 1937.
+- **Next:** a second Colab timing run of the same block to measure the effect,
+  then per-task checkpoint and resume if one checkpoint still exceeds 24 h.
+  Stage A relaunches only after explicit user approval.
+
 ## 10. Compute plan and GPU approval gate
 
 - All GPU runs execute on Colab using the Google AI Ultra account compute
