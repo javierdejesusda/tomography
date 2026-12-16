@@ -877,6 +877,36 @@ Deviations: none at the time of writing.
   per-task checkpoint and resume first.
 - **Next:** Stage A relaunches only after explicit user approval.
 
+### 2026-12-16 - Per-task checkpoint and resume for the fit stage
+
+- **Change:** `pilot` and `fit` now write `resume/task_<task>.json` in the
+  run directory after each task's files (for `truth_universal`, after the
+  LODO pass). The marker holds the commit, the run config, the compute device
+  name, the task's `checks.json` entry (with `aug_cache_modes`), its timings,
+  its slice of `ood_anchors.json` and the sha256 of `scores_<task>.npz`,
+  `fits_<task>.json` and `steering_<task>.json`. Rerunning the same command
+  reuses the run directory, skips every task whose marker matches the commit,
+  config and device and whose files keep their sha256, and restores that
+  task's entries in task order, so the end files are built as in an
+  uninterrupted run. A marker from another commit, config or device stops the
+  fit with an error; a marker with a missing or changed file is ignored and
+  the task runs again. The clean-tree guard now also accepts a run whose only
+  differing tracked files are inside its own run directory; any other
+  modified tracked file is still refused.
+- **Scope:** robustness only. No config field, computation, reduction order,
+  optimizer step, random draw, dtype or PyTorch build changed, and no
+  analysis step changed. Resume granularity is the task, because the
+  predictors are scored at task end and finer resume would redo the test
+  forwards.
+- **Check:** on the tiny Qwen3 CPU harness, an uninterrupted fit and a fit
+  interrupted twice (during the `truth_universal` LODO pass and during
+  `utility` extraction) and then resumed both matched `b3ce3dbd`: 17 files,
+  573 arrays (key, dtype, shape, bytes) and all JSON payloads apart from
+  `started_at`, `finished_at`, `timings` and `budget_bytes`.
+- **Next:** Stage A relaunches only after explicit user approval, on one L4
+  runtime per checkpoint with at least 200 GiB free disk, so every session
+  keeps the monolithic augmentation cache mode recorded in `checks.json`.
+
 ## 10. Compute plan and GPU approval gate
 
 - All GPU runs execute on Colab using the Google AI Ultra account compute
