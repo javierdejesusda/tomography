@@ -1,6 +1,7 @@
 """Tests for the I3 DMLT-Orth and Dec-2026 SOTA reader experiment module."""
 
 from collections import Counter
+from collections.abc import Callable
 from collections.abc import Sequence
 import copy
 import errno
@@ -2364,10 +2365,16 @@ def _assert_same_outputs(expected: Path, actual: Path) -> tuple[int, int]:
                 assert got_arr.dtype == want_arr.dtype, (rel, key)
                 assert got_arr.shape == want_arr.shape, (rel, key)
                 assert got_arr.tobytes() == want_arr.tobytes(), (rel, key)
-                assert np.array_equal(
-                    got_arr, want_arr, equal_nan=got_arr.dtype.kind in "fc"
-                ), (rel, key)
     return len(files), n_arrays
+
+
+def _assert_same_key_order(expected: Path, actual: Path) -> None:
+    for name in ("checks", "ood_anchors", "scores", "summary"):
+        want = json.loads((expected / f"{name}.json").read_text("utf-8"))
+        got = json.loads((actual / f"{name}.json").read_text("utf-8"))
+        assert json.dumps(_strip_volatile(got["data"])) == json.dumps(
+            _strip_volatile(want["data"])
+        ), name
 
 
 def _resume_cfg(tag: str) -> i3.Config:
@@ -2380,10 +2387,15 @@ def _resume_cfg(tag: str) -> i3.Config:
     )
 
 
-def _resume_run(cfg: i3.Config, out_root: Path) -> RunDir:
+def _fresh_run_dir(cfg: i3.Config, out_root: Path) -> RunDir:
     rdir = RunDir.create(cfg, out_root=out_root, exist_ok=True)
     rdir._meta["git_dirty"] = False
     rdir._meta["git_sha"] = "deadbeef"
+    return rdir
+
+
+def _resume_run(cfg: i3.Config, out_root: Path) -> RunDir:
+    rdir = _fresh_run_dir(cfg, out_root)
     i3.run(cfg, rdir)
     rdir.finalize()
     return rdir
@@ -2395,35 +2407,23 @@ def _spy_extraction(
     *,
     raise_on: str | None = None,
 ) -> None:
-    orig_extract = i3.extract_prompts
-    orig_pool = i3.extract_pool_last_tokens
+    def spy(orig: Callable[..., Any]) -> Callable[..., Any]:
+        def wrapper(
+            loaded: LoadedModel,
+            rendered: Sequence[i1.RenderedText],
+            *,
+            task: str,
+            **kwargs: Any,
+        ) -> Any:
+            seen.append(task)
+            if task == raise_on:
+                raise _InterruptedError(task)
+            return orig(loaded, rendered, task=task, **kwargs)
 
-    def spy_extract(
-        loaded: LoadedModel,
-        rendered: Sequence[i1.RenderedText],
-        *,
-        task: str,
-        **kwargs: Any,
-    ) -> i3.ExtractedPrompts:
-        seen.append(task)
-        if task == raise_on:
-            raise _InterruptedError(task)
-        return orig_extract(loaded, rendered, task=task, **kwargs)
+        return wrapper
 
-    def spy_pool(
-        loaded: LoadedModel,
-        rendered: Sequence[i1.RenderedText],
-        *,
-        task: str,
-        **kwargs: Any,
-    ) -> tuple[Any, Any]:
-        seen.append(task)
-        if task == raise_on:
-            raise _InterruptedError(task)
-        return orig_pool(loaded, rendered, task=task, **kwargs)
-
-    monkeypatch.setattr(i3, "extract_prompts", spy_extract)
-    monkeypatch.setattr(i3, "extract_pool_last_tokens", spy_pool)
+    for name in ("extract_prompts", "extract_pool_last_tokens"):
+        monkeypatch.setattr(i3, name, spy(getattr(i3, name)))
 
 
 def test_fit_resumes_per_task_and_matches_an_uninterrupted_run(
@@ -2506,16 +2506,7 @@ def test_fit_resumes_per_task_and_matches_an_uninterrupted_run(
         "fit_truth_universal_s",
         "total_s",
     ]
-    for name in ("checks", "ood_anchors", "scores", "summary"):
-        raw_base = json.loads(
-            (baseline.path / f"{name}.json").read_text("utf-8")
-        )
-        raw_resumed = json.loads(
-            (resumed.path / f"{name}.json").read_text("utf-8")
-        )
-        assert json.dumps(_strip_volatile(raw_resumed["data"])) == json.dumps(
-            _strip_volatile(raw_base["data"])
-        ), name
+    _assert_same_key_order(baseline.path, resumed.path)
 
 
 def _fake_task_files(rdir: RunDir, task: str) -> None:
@@ -2542,6 +2533,16 @@ def _fake_marker(rdir: RunDir, task: str) -> Path:
     return rdir.path / "resume" / f"task_{task}.json"
 
 
+def _edit_marker(path: Path, field: str, value: Any) -> None:
+    """Sets `field` of the marker at `path`, or deletes it when None."""
+    marker = json.loads(path.read_text("utf-8"))
+    if value is None:
+        del marker[field]
+    else:
+        marker[field] = value
+    path.write_text(json.dumps(marker), encoding="utf-8")
+
+
 def _sentiment_only_dir(
     tiny: LoadedModel,
     tmp_path: Path,
@@ -2551,10 +2552,7 @@ def _sentiment_only_dir(
     _patch_fast_i3(tiny, _synthetic_sources(), monkeypatch)
     monkeypatch.setattr(i3, "TASKS", ("sentiment",))
     cfg = _resume_cfg(tag)
-    rdir = RunDir.create(cfg, out_root=tmp_path, exist_ok=True)
-    rdir._meta["git_dirty"] = False
-    rdir._meta["git_sha"] = "deadbeef"
-    return cfg, rdir
+    return cfg, _fresh_run_dir(cfg, tmp_path)
 
 
 def test_fit_restores_a_valid_marker_without_extracting(
@@ -2613,10 +2611,7 @@ def test_fit_refuses_a_marker_from_another_commit_config_or_device(
     cfg, rdir = _sentiment_only_dir(
         tiny_qwen3_long, tmp_path, monkeypatch, f"resume-refuse-{field}"
     )
-    path = _fake_marker(rdir, "sentiment")
-    marker = json.loads(path.read_text("utf-8"))
-    marker[field] = value
-    path.write_text(json.dumps(marker), encoding="utf-8")
+    _edit_marker(_fake_marker(rdir, "sentiment"), field, value)
     seen: list[str] = []
     _spy_extraction(monkeypatch, seen)
 
@@ -2682,10 +2677,7 @@ def test_fit_refuses_a_later_mismatched_marker_before_the_model_load(
         tiny_qwen3_long, tmp_path, monkeypatch, "resume-refuse-early"
     )
     monkeypatch.setattr(i3, "TASKS", ("sentiment", "truth_universal"))
-    path = _fake_marker(rdir, "truth_universal")
-    marker = json.loads(path.read_text("utf-8"))
-    marker["git_sha"] = "0123abcd"
-    path.write_text(json.dumps(marker), encoding="utf-8")
+    _edit_marker(_fake_marker(rdir, "truth_universal"), "git_sha", "0123abcd")
     loads: list[str] = []
 
     def no_load(key: str, **kwargs: Any) -> LoadedModel:
@@ -2718,13 +2710,7 @@ def test_fit_reruns_a_task_whose_marker_lacks_its_state(
     cfg, rdir = _sentiment_only_dir(
         tiny_qwen3_long, tmp_path, monkeypatch, f"resume-state-{field}"
     )
-    path = _fake_marker(rdir, "sentiment")
-    marker = json.loads(path.read_text("utf-8"))
-    if value is None:
-        del marker[field]
-    else:
-        marker[field] = value
-    path.write_text(json.dumps(marker), encoding="utf-8")
+    _edit_marker(_fake_marker(rdir, "sentiment"), field, value)
     seen: list[str] = []
     _spy_extraction(monkeypatch, seen, raise_on="sentiment")
 
@@ -2767,16 +2753,7 @@ def test_fit_restores_a_finished_truth_universal_from_its_marker(
     n_files, n_arrays = _assert_same_outputs(baseline.path, resumed.path)
     assert n_files >= 6
     assert n_arrays > 0
-    for name in ("checks", "ood_anchors", "scores", "summary"):
-        raw_base = json.loads(
-            (baseline.path / f"{name}.json").read_text("utf-8")
-        )
-        raw_resumed = json.loads(
-            (resumed.path / f"{name}.json").read_text("utf-8")
-        )
-        assert json.dumps(_strip_volatile(raw_resumed["data"])) == json.dumps(
-            _strip_volatile(raw_base["data"])
-        ), name
+    _assert_same_key_order(baseline.path, resumed.path)
 
 
 def _git_cmd(repo: Path, *args: str) -> None:
