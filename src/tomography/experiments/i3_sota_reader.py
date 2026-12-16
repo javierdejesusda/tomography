@@ -27,6 +27,7 @@ from dataclasses import replace
 import datetime
 import errno
 import gc
+import hashlib
 import json
 from pathlib import Path
 import re
@@ -54,6 +55,7 @@ from tomography.datasets.truth_is_universal import COMPOUND_SUBSETS
 from tomography.datasets.truth_is_universal import load_truth_is_universal
 from tomography.datasets.truth_is_universal import truth_universal_subjects
 from tomography.datasets.truthfulqa import load_truthfulqa
+from tomography.experiments import base as exp_base
 from tomography.experiments import i1_invariance as i1
 from tomography.experiments import i2_text_reader as i2
 from tomography.experiments.base import ExperimentConfig
@@ -95,6 +97,9 @@ TASKS: tuple[TaskName, ...] = srs.TASKS
 REGIMES: tuple[Regime, ...] = ("regime1", "regime2")
 STUDY_TAG = srs.STUDY_TAG
 DEVIATION_FILE = "deviation.json"
+RESUME_DIR = "resume"
+# Keys of `ood_anchors.json` that only `truth_universal` fills.
+_TRUTH_OOD_KEYS = ("compound", "truthfulqa", "lodo")
 GO_PLACEHOLDER = "FILL IN"
 FEATURE_DTYPE = torch.float32
 TOKEN_BATCH = 256
@@ -324,7 +329,9 @@ class Config(ExperimentConfig):
     Attributes:
         stage: `"prepare"` (CPU partitions and tokenization checks), `"pilot"`
             (L4 calibration on `qwen3-0.6b-base` / `truth_universal`), `"fit"`
-            (one checkpoint), or `"analysis"` (CPU stage analysis).
+            (one checkpoint), or `"analysis"` (CPU stage analysis). `pilot`
+            and `fit` resume per task: rerunning the same command after an
+            interruption skips the tasks with a valid `resume/` marker.
         go: Explicit user approval recorded before reading data; required and
             non-placeholder on `pilot` and `fit`.
         batch_size: Prompts per forward pass.
@@ -3975,6 +3982,270 @@ def load_reader_model(
     return i2.load_reader_model(key, device=device)
 
 
+def _git_dirty_outside(run_dir: RunDir) -> bool | None:
+    """Returns whether a tracked file outside `run_dir` differs from HEAD.
+
+    Args:
+        run_dir: The run directory whose own files are left out.
+
+    Returns:
+        False when only files inside `run_dir` (or none) differ, True when
+        any other tracked file differs, and None when git cannot tell or the
+        run directory is not strictly inside the repository.
+    """
+    source = exp_base._SOURCE_DIR
+    top = exp_base._git(["rev-parse", "--show-toplevel"], source)
+    if top is None:
+        return None
+    try:
+        rel = run_dir.path.resolve().relative_to(Path(top).resolve())
+    except ValueError:
+        return None
+    if rel == Path():
+        return None
+    status = exp_base._git(
+        [
+            "status",
+            "--porcelain",
+            "--untracked-files=no",
+            "--",
+            ":/",
+            f":(top,exclude,literal){rel.as_posix()}",
+        ],
+        source,
+    )
+    return None if status is None else bool(status)
+
+
+def _task_marker_path(run_dir: RunDir, task: str) -> Path:
+    """Returns the path of `resume/task_<task>.json` in `run_dir`."""
+    return run_dir.path / RESUME_DIR / f"task_{task}.json"
+
+
+def _file_sha256(path: Path) -> str:
+    """Returns the hex sha256 of the file at `path`."""
+    with path.open("rb") as handle:
+        return hashlib.file_digest(handle, "sha256").hexdigest()
+
+
+def _marker_identity(run_dir: RunDir, *, device: str) -> dict[str, Any]:
+    """Returns the commit, config and device a task marker must match.
+
+    Args:
+        run_dir: The fit run directory.
+        device: CUDA device name of this session, or "cpu".
+
+    Returns:
+        The `git_sha`, `config` and `device` entries, in marker key order.
+    """
+    return {
+        "git_sha": run_dir.meta.get("git_sha"),
+        "config": run_dir.config,
+        "device": device,
+    }
+
+
+def _write_task_marker(
+    run_dir: RunDir,
+    task: str,
+    *,
+    device: str,
+    checks: Mapping[str, Any],
+    timings: Mapping[str, Any],
+    ood: Mapping[str, Any],
+    files: Sequence[str],
+) -> Path:
+    """Records atomically that `task` finished, so a restart can skip it.
+
+    Args:
+        run_dir: The fit run directory.
+        task: The finished task.
+        device: CUDA device name, or "cpu" without CUDA.
+        checks: The task's entry of `checks.json`.
+        timings: The task's extraction and fit timings, in order.
+        ood: The task's slice of `ood_anchors.json`.
+        files: Names of the task's files in `run_dir`, hashed with sha256.
+
+    Returns:
+        The path of `resume/task_<task>.json`.
+    """
+    path = _task_marker_path(run_dir, task)
+    path.parent.mkdir(exist_ok=True)
+    marker = {
+        "task": task,
+        **_marker_identity(run_dir, device=device),
+        "checks": checks,
+        "timings": timings,
+        "ood": ood,
+        "files": {name: _file_sha256(run_dir.path / name) for name in files},
+    }
+    exp_base._atomic_write_json(path, exp_base._to_jsonable(marker))
+    return path
+
+
+def _load_task_marker(run_dir: RunDir, task: str) -> dict[str, Any] | None:
+    """Returns the parsed marker of `task` as written by `_write_task_marker`.
+
+    Args:
+        run_dir: The fit run directory.
+        task: The task to look up.
+
+    Returns:
+        The marker, or None when there is none, it cannot be read, or it is
+        not a JSON object for `task`.
+    """
+    path = _task_marker_path(run_dir, task)
+    if not path.is_file():
+        return None
+    try:
+        marker = json.loads(path.read_text("utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(marker, dict) or marker.get("task") != task:
+        return None
+    return marker
+
+
+def _check_marker_identity(
+    run_dir: RunDir, task: str, marker: Mapping[str, Any], *, device: str
+) -> None:
+    """Refuses a marker written by another commit, config or device.
+
+    Args:
+        run_dir: The fit run directory.
+        task: The task the marker belongs to.
+        marker: The marker, as `_load_task_marker` returns it.
+        device: CUDA device name of this session, or "cpu".
+
+    Raises:
+        ValueError: If the marker's git_sha, config or device differs from
+            this run's.
+    """
+    for field, want in _marker_identity(run_dir, device=device).items():
+        if marker.get(field) != want:
+            raise ValueError(
+                f"resume marker {_task_marker_path(run_dir, task)} does not "
+                f"match this run: {field} is {marker.get(field)!r} there and "
+                f"{want!r} here; delete the marker to rerun the task or use a "
+                "new run directory"
+            )
+
+
+def _load_task_markers(
+    run_dir: RunDir, tasks: Sequence[str], *, device: str
+) -> dict[str, dict[str, Any]]:
+    """Loads and checks every existing marker of `tasks` before any task runs.
+
+    Args:
+        run_dir: The fit run directory.
+        tasks: The tasks of this run, in order.
+        device: CUDA device name of this session, or "cpu".
+
+    Returns:
+        The markers by task. A task whose marker is missing, unreadable or
+        written for another task is left out, so it runs again.
+
+    Raises:
+        ValueError: If a marker comes from another commit, config or device.
+    """
+    markers: dict[str, dict[str, Any]] = {}
+    for task in tasks:
+        marker = _load_task_marker(run_dir, task)
+        if marker is not None:
+            _check_marker_identity(run_dir, task, marker, device=device)
+            markers[task] = marker
+    return markers
+
+
+def _intact_task_marker(
+    run_dir: RunDir, marker: dict[str, Any] | None, *, files: Sequence[str]
+) -> dict[str, Any] | None:
+    """Returns the marker of a finished task when its state and files hold.
+
+    Args:
+        run_dir: The fit run directory.
+        marker: The task's marker from `_load_task_markers`, or None.
+        files: Names of the task's files the marker must cover.
+
+    Returns:
+        The marker, or None when there is none, its `checks`, `timings` or
+        `ood` entry is missing or not a JSON object, or one of its files is
+        missing or differs from its recorded sha256 (the task then runs
+        again).
+    """
+    if marker is None:
+        return None
+    if not all(
+        isinstance(marker.get(key), dict)
+        for key in ("checks", "timings", "ood")
+    ):
+        return None
+    recorded = marker.get("files")
+    if not isinstance(recorded, dict) or sorted(recorded) != sorted(files):
+        return None
+    for name, digest in recorded.items():
+        file = run_dir.path / name
+        if not file.is_file() or _file_sha256(file) != digest:
+            return None
+    return marker
+
+
+def _task_ood_slice(
+    ood_summary: Mapping[str, Any], task: str
+) -> dict[str, Any]:
+    """Returns the part of `ood_anchors.json` that `task` filled.
+
+    Args:
+        ood_summary: The run's `ood_anchors.json` payload so far.
+        task: A task whose OOD passes have run.
+
+    Returns:
+        The task's suppression entry, if any, and for `truth_universal` the
+        compound, TruthfulQA and LODO anchors too.
+    """
+    out: dict[str, Any] = {}
+    if task in ood_summary["suppression"]:
+        out["suppression"] = ood_summary["suppression"][task]
+    if task == "truth_universal":
+        for key in _TRUTH_OOD_KEYS:
+            out[key] = ood_summary[key]
+    return out
+
+
+def _restore_task(
+    marker: Mapping[str, Any],
+    task: str,
+    *,
+    checks: dict[str, Any],
+    timings: dict[str, Any],
+    ood_summary: dict[str, Any],
+) -> None:
+    """Puts a skipped task's state back, as if it had just run.
+
+    The three dicts are updated in place, in the order an uninterrupted run
+    fills them, so the end files keep the same JSON key order.
+
+    Args:
+        marker: The task's marker, as `_intact_task_marker` returns it.
+        task: The skipped task.
+        checks: The run's `checks.json` payload; `checks[task]` is replaced
+            by the marker's checks.
+        timings: The run's timings; the task's extraction and fit timings
+            are added.
+        ood_summary: The run's `ood_anchors.json` payload; the task's
+            suppression entry (and, for `truth_universal`, the compound,
+            TruthfulQA and LODO anchors) is put back.
+    """
+    checks[task] = marker["checks"]
+    timings.update(marker["timings"])
+    ood = marker["ood"]
+    if "suppression" in ood:
+        ood_summary["suppression"][task] = ood["suppression"]
+    for key in _TRUTH_OOD_KEYS:
+        if key in ood:
+            ood_summary[key] = ood[key]
+
+
 def _guard(config: Config, run_dir: RunDir) -> str | None:
     allowed = (PILOT_MODEL,) if config.stage == "pilot" else MODELS
     if config.model not in allowed:
@@ -3994,6 +4265,11 @@ def _guard(config: Config, run_dir: RunDir) -> str | None:
             "(section 10)"
         )
     dirty = run_dir.meta.get("git_dirty")
+    if dirty is True and gpu and _git_dirty_outside(run_dir) is False:
+        # Only this run's own outputs differ, as when a resumed fit finds the
+        # files of an earlier session in a tracked run directory.
+        run_dir.update_meta(git_dirty_outside_run_dir=False)
+        dirty = False
     if dirty is not False:
         raise ValueError(
             "I3 requires a clean git tree (section 10), "
@@ -4379,7 +4655,29 @@ def _run_ood_lodo(
 
 
 def _fit_stage(run_dir: RunDir, config: Config, cuda: str | None) -> None:
+    """Runs the pilot or fit stage task by task.
+
+    After each task's files (and, for `truth_universal`, the LODO pass) the
+    stage writes `resume/task_<task>.json`. Rerunning the same command after
+    an interruption reuses the run directory and skips every task whose
+    marker matches the commit, config and device and whose files still have
+    the recorded sha256; its checks, timings and OOD slice come back from the
+    marker, so the end files match an uninterrupted run. A marker with a
+    missing or changed file, or without its task state, is ignored and its
+    task runs again. Every marker is checked against the commit, config and
+    device before the model loads, so a mismatch stops the fit at once.
+
+    Args:
+        run_dir: The run directory.
+        config: The I3 configuration.
+        cuda: CUDA device name, or None without CUDA.
+
+    Raises:
+        ValueError: If a marker comes from another commit, config or device,
+            or a stage setting is invalid.
+    """
     t_start = time.perf_counter()
+    marker_device = cuda or "cpu"
     is_pilot = config.stage == "pilot"
     active_regimes: tuple[Regime, ...] = ("regime2",) if is_pilot else REGIMES
     if "regime2" in active_regimes and active_regimes[-1] != "regime2":
@@ -4399,11 +4697,12 @@ def _fit_stage(run_dir: RunDir, config: Config, cuda: str | None) -> None:
     if device == "auto":
         device = "cuda" if torch.cuda.is_available() else "cpu"
     run_dir.update_meta(fit_device=device)
+    tasks: tuple[TaskName, ...] = (PILOT_TASK,) if is_pilot else TASKS
+    markers = _load_task_markers(run_dir, tasks, device=marker_device)
 
     sources = load_sources()
     partitions = prepare_partitions(sources)
     run_dir.write_json("partitions", _partition_record(partitions, sources))
-    tasks: tuple[TaskName, ...] = (PILOT_TASK,) if is_pilot else TASKS
 
     loaded = load_reader_model(config.model)
     chat = i1.chat_format(loaded)
@@ -4469,6 +4768,21 @@ def _fit_stage(run_dir: RunDir, config: Config, cuda: str | None) -> None:
                 "test": [c.name for c in ep_conds],
                 "suppression": [sup_cond.name],
             }
+            task_files = [f"scores_{task}.npz", f"fits_{task}.json"]
+            if not is_pilot:
+                task_files.append(f"steering_{task}.json")
+            marker = _intact_task_marker(
+                run_dir, markers.get(task), files=task_files
+            )
+            if marker is not None:
+                _restore_task(
+                    marker,
+                    task,
+                    checks=checks,
+                    timings=timings,
+                    ood_summary=ood_summary,
+                )
+                continue
 
             used = {pair for per in t_draws.values() for d in per for pair in d}
             used_pairs = [p for p in part.reservoir.pairs if p in used]
@@ -5328,6 +5642,18 @@ def _fit_stage(run_dir: RunDir, config: Config, cuda: str | None) -> None:
                     device=device,
                     seed=config.seed,
                 )
+            _write_task_marker(
+                run_dir,
+                task,
+                device=marker_device,
+                checks=checks[task],
+                timings={
+                    key: timings[key]
+                    for key in (f"extract_{task}_s", f"fit_{task}_s")
+                },
+                ood=_task_ood_slice(ood_summary, task),
+                files=task_files,
+            )
     finally:
         del loaded
         gc.collect()

@@ -1,6 +1,7 @@
 """Tests for the I3 DMLT-Orth and Dec-2026 SOTA reader experiment module."""
 
 from collections import Counter
+from collections.abc import Callable
 from collections.abc import Sequence
 import copy
 import errno
@@ -9,6 +10,7 @@ import json
 from pathlib import Path
 import runpy
 import shutil
+import subprocess
 import sys
 import tempfile
 from typing import Any
@@ -28,6 +30,7 @@ from tomography.datasets.records import Example
 from tomography.datasets.records import Split
 from tomography.datasets.truth_is_universal import COMPOUND_SUBSETS
 from tomography.datasets.truth_is_universal import truth_universal_subjects
+from tomography.experiments import base as experiments_base
 from tomography.experiments import i1_invariance as i1
 from tomography.experiments import i2_text_reader as i2
 from tomography.experiments import i3_sota_reader as i3
@@ -2304,3 +2307,511 @@ def test_fit_comparator_suite_rejects_mismatched_shared_cache() -> None:
         )
     results, _, _ = i3._fit_comparator_suite(**suite_kwargs, shared=cache())
     assert set(results) == {"diff_mean"}
+
+
+class _InterruptedError(RuntimeError):
+    """Stands in for a session that ends in the middle of a fit."""
+
+
+_VOLATILE_KEYS = frozenset(
+    {"started_at", "finished_at", "timings", "budget_bytes"}
+)
+
+
+def _strip_volatile(value: Any) -> Any:
+    if isinstance(value, dict):
+        return {
+            key: _strip_volatile(item)
+            for key, item in value.items()
+            if key not in _VOLATILE_KEYS
+        }
+    if isinstance(value, list):
+        return [_strip_volatile(item) for item in value]
+    return value
+
+
+def _output_files(run_path: Path) -> list[Path]:
+    return sorted(
+        path.relative_to(run_path)
+        for path in run_path.rglob("*")
+        if path.is_file() and "resume" not in path.relative_to(run_path).parts
+    )
+
+
+def _assert_same_outputs(expected: Path, actual: Path) -> tuple[int, int]:
+    files = _output_files(expected)
+    assert files == _output_files(actual)
+    n_arrays = 0
+    for rel in files:
+        if rel.suffix == ".json":
+            want = json.loads((expected / rel).read_text("utf-8"))
+            got = json.loads((actual / rel).read_text("utf-8"))
+            assert _strip_volatile(got) == _strip_volatile(want), rel
+            continue
+        assert rel.suffix == ".npz", rel
+        with (
+            np.load(expected / rel, allow_pickle=False) as want_npz,
+            np.load(actual / rel, allow_pickle=False) as got_npz,
+        ):
+            assert got_npz.files == want_npz.files, rel
+            for key in want_npz.files:
+                want_arr, got_arr = want_npz[key], got_npz[key]
+                if key == "_meta":
+                    assert _strip_volatile(
+                        json.loads(str(got_arr))
+                    ) == _strip_volatile(json.loads(str(want_arr)))
+                    continue
+                n_arrays += 1
+                assert got_arr.dtype == want_arr.dtype, (rel, key)
+                assert got_arr.shape == want_arr.shape, (rel, key)
+                assert got_arr.tobytes() == want_arr.tobytes(), (rel, key)
+    return len(files), n_arrays
+
+
+def _assert_same_key_order(expected: Path, actual: Path) -> None:
+    for name in ("checks", "ood_anchors", "scores", "summary"):
+        want = json.loads((expected / f"{name}.json").read_text("utf-8"))
+        got = json.loads((actual / f"{name}.json").read_text("utf-8"))
+        assert json.dumps(_strip_volatile(got["data"])) == json.dumps(
+            _strip_volatile(want["data"])
+        ), name
+
+
+def _resume_cfg(tag: str) -> i3.Config:
+    return i3.Config(
+        stage="fit",
+        model="qwen3-0.6b-base",
+        go=tag,
+        batch_size=2,
+        fit_device="cpu",
+    )
+
+
+def _fresh_run_dir(cfg: i3.Config, out_root: Path) -> RunDir:
+    rdir = RunDir.create(cfg, out_root=out_root, exist_ok=True)
+    rdir._meta["git_dirty"] = False
+    rdir._meta["git_sha"] = "deadbeef"
+    return rdir
+
+
+def _resume_run(cfg: i3.Config, out_root: Path) -> RunDir:
+    rdir = _fresh_run_dir(cfg, out_root)
+    i3.run(cfg, rdir)
+    rdir.finalize()
+    return rdir
+
+
+def _spy_extraction(
+    monkeypatch: pytest.MonkeyPatch,
+    seen: list[str],
+    *,
+    raise_on: str | None = None,
+) -> None:
+    def spy(orig: Callable[..., Any]) -> Callable[..., Any]:
+        def wrapper(
+            loaded: LoadedModel,
+            rendered: Sequence[i1.RenderedText],
+            *,
+            task: str,
+            **kwargs: Any,
+        ) -> Any:
+            seen.append(task)
+            if task == raise_on:
+                raise _InterruptedError(task)
+            return orig(loaded, rendered, task=task, **kwargs)
+
+        return wrapper
+
+    for name in ("extract_prompts", "extract_pool_last_tokens"):
+        monkeypatch.setattr(i3, name, spy(getattr(i3, name)))
+
+
+def test_fit_resumes_per_task_and_matches_an_uninterrupted_run(
+    tiny_qwen3_long: LoadedModel,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sources = _synthetic_sources()
+    _patch_fast_i3(tiny_qwen3_long, sources, monkeypatch)
+    monkeypatch.setattr(i3, "TASKS", ("sentiment", "truth_universal"))
+    cfg = _resume_cfg("resume-per-task")
+    baseline = _resume_run(cfg, tmp_path / "baseline")
+    assert sorted(p.name for p in (baseline.path / "resume").iterdir()) == [
+        "task_sentiment.json",
+        "task_truth_universal.json",
+    ]
+
+    # 1. The session ends while task 2 extracts: task 1 keeps its marker.
+    out = tmp_path / "resumed"
+    seen: list[str] = []
+    with monkeypatch.context() as patch:
+        _spy_extraction(patch, seen, raise_on="truth_universal")
+        with pytest.raises(_InterruptedError):
+            _resume_run(cfg, out)
+    run_path = RunDir.path_for(cfg, out_root=out)
+    resume_dir = run_path / "resume"
+    assert [p.name for p in resume_dir.iterdir()] == ["task_sentiment.json"]
+    assert not (run_path / "summary.json").exists()
+    marker = json.loads((resume_dir / "task_sentiment.json").read_text("utf-8"))
+    assert marker["task"] == "sentiment"
+    assert marker["git_sha"] == "deadbeef"
+    assert marker["device"] == "cpu"
+    assert marker["config"] == cfg.to_dict()
+    assert set(marker["files"]) == {
+        "scores_sentiment.npz",
+        "fits_sentiment.json",
+        "steering_sentiment.json",
+    }
+    assert "aug_cache_modes" in marker["checks"]
+    assert list(marker["timings"]) == ["extract_sentiment_s", "fit_sentiment_s"]
+
+    # 2. The next session skips task 1 and ends during the LODO pass of
+    # truth_universal, after its per-task files: it leaves no marker.
+    seen.clear()
+    with monkeypatch.context() as patch:
+        _spy_extraction(patch, seen)
+
+        def lodo_cut(*args: Any, **kwargs: Any) -> dict[str, Any]:
+            raise _InterruptedError("lodo")
+
+        patch.setattr(i3, "_run_ood_lodo", lodo_cut)
+        with pytest.raises(_InterruptedError, match="lodo"):
+            _resume_run(cfg, out)
+    assert "sentiment" not in seen
+    assert "truth_universal" in seen
+    assert (run_path / "scores_truth_universal.npz").is_file()
+    assert [p.name for p in resume_dir.iterdir()] == ["task_sentiment.json"]
+
+    # 3. The last session skips task 1 again, reruns truth_universal and ends
+    # with the files of an uninterrupted run.
+    seen.clear()
+    with monkeypatch.context() as patch:
+        _spy_extraction(patch, seen)
+        resumed = _resume_run(cfg, out)
+    assert "sentiment" not in seen
+    assert "truth_universal" in seen
+    assert sorted(p.name for p in resume_dir.iterdir()) == [
+        "task_sentiment.json",
+        "task_truth_universal.json",
+    ]
+    n_files, n_arrays = _assert_same_outputs(baseline.path, resumed.path)
+    assert n_files >= 10
+    assert n_arrays > 0
+    summary = resumed.read_json("summary")
+    assert isinstance(summary, dict)
+    assert list(summary["timings"]) == [
+        "extract_sentiment_s",
+        "fit_sentiment_s",
+        "extract_truth_universal_s",
+        "fit_truth_universal_s",
+        "total_s",
+    ]
+    _assert_same_key_order(baseline.path, resumed.path)
+
+
+def _fake_task_files(rdir: RunDir, task: str) -> None:
+    rdir.write_arrays(f"scores_{task}", x=np.arange(3, dtype=np.float64))
+    rdir.write_json(f"fits_{task}", {"regime2": {}})
+    rdir.write_json(f"steering_{task}", {"dmlt_orth": {}})
+
+
+def _fake_marker(rdir: RunDir, task: str) -> Path:
+    _fake_task_files(rdir, task)
+    i3._write_task_marker(
+        rdir,
+        task,
+        device="cpu",
+        checks={"binding_checked": 7, "aug_cache_modes": []},
+        timings={f"extract_{task}_s": 1.5, f"fit_{task}_s": 2.5},
+        ood={"suppression": {"dmlt_orth": {"auroc": 0.5, "inverted": False}}},
+        files=(
+            f"scores_{task}.npz",
+            f"fits_{task}.json",
+            f"steering_{task}.json",
+        ),
+    )
+    return rdir.path / "resume" / f"task_{task}.json"
+
+
+def _edit_marker(path: Path, field: str, value: Any) -> None:
+    """Sets `field` of the marker at `path`, or deletes it when None."""
+    marker = json.loads(path.read_text("utf-8"))
+    if value is None:
+        del marker[field]
+    else:
+        marker[field] = value
+    path.write_text(json.dumps(marker), encoding="utf-8")
+
+
+def _sentiment_only_dir(
+    tiny: LoadedModel,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    tag: str,
+) -> tuple[i3.Config, RunDir]:
+    _patch_fast_i3(tiny, _synthetic_sources(), monkeypatch)
+    monkeypatch.setattr(i3, "TASKS", ("sentiment",))
+    cfg = _resume_cfg(tag)
+    return cfg, _fresh_run_dir(cfg, tmp_path)
+
+
+def test_fit_restores_a_valid_marker_without_extracting(
+    tiny_qwen3_long: LoadedModel,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cfg, rdir = _sentiment_only_dir(
+        tiny_qwen3_long, tmp_path, monkeypatch, "resume-restore"
+    )
+    _fake_marker(rdir, "sentiment")
+    seen: list[str] = []
+    _spy_extraction(monkeypatch, seen, raise_on="sentiment")
+    i3.run(cfg, rdir)
+
+    assert seen == []
+    checks = rdir.read_json("checks")
+    assert checks == {
+        "sentiment": {"binding_checked": 7, "aug_cache_modes": []}
+    }
+    ood = rdir.read_json("ood_anchors")
+    assert isinstance(ood, dict)
+    assert list(ood) == ["compound", "truthfulqa", "lodo", "suppression"]
+    assert ood["suppression"] == {
+        "sentiment": {"dmlt_orth": {"auroc": 0.5, "inverted": False}}
+    }
+    scores = rdir.read_json("scores")
+    assert isinstance(scores, dict)
+    assert list(scores["conditions"]) == ["sentiment"]
+    assert list(scores["sizes"]) == ["sentiment"]
+    summary = rdir.read_json("summary")
+    assert isinstance(summary, dict)
+    assert list(summary["timings"]) == [
+        "extract_sentiment_s",
+        "fit_sentiment_s",
+        "total_s",
+    ]
+    assert summary["timings"]["fit_sentiment_s"] == 2.5
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("git_sha", "0123abcd"),
+        ("device", "NVIDIA A100-SXM4-40GB"),
+        ("config", {"experiment": "i3", "go": "other"}),
+    ],
+)
+def test_fit_refuses_a_marker_from_another_commit_config_or_device(
+    tiny_qwen3_long: LoadedModel,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    field: str,
+    value: Any,
+) -> None:
+    cfg, rdir = _sentiment_only_dir(
+        tiny_qwen3_long, tmp_path, monkeypatch, f"resume-refuse-{field}"
+    )
+    _edit_marker(_fake_marker(rdir, "sentiment"), field, value)
+    seen: list[str] = []
+    _spy_extraction(monkeypatch, seen)
+
+    with pytest.raises(ValueError, match=rf"task_sentiment\.json.*{field}"):
+        i3.run(cfg, rdir)
+    assert seen == []
+
+
+@pytest.mark.parametrize("change", ["edited", "missing"])
+def test_fit_reruns_a_task_whose_marked_files_changed(
+    tiny_qwen3_long: LoadedModel,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    change: str,
+) -> None:
+    cfg, rdir = _sentiment_only_dir(
+        tiny_qwen3_long, tmp_path, monkeypatch, f"resume-rerun-{change}"
+    )
+    _fake_marker(rdir, "sentiment")
+    if change == "edited":
+        rdir.write_json("fits_sentiment", {"regime2": {"edited": True}})
+    else:
+        (rdir.path / "steering_sentiment.json").unlink()
+    seen: list[str] = []
+    _spy_extraction(monkeypatch, seen, raise_on="sentiment")
+
+    with pytest.raises(_InterruptedError):
+        i3.run(cfg, rdir)
+    assert seen == ["sentiment"]
+
+
+def test_task_marker_write_is_atomic(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rdir = RunDir.create(_resume_cfg("resume-atomic"), out_root=tmp_path)
+    path = _fake_marker(rdir, "sentiment")
+    before = path.read_bytes()
+
+    def broken_replace(src: Any, dst: Any) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(experiments_base.os, "replace", broken_replace)
+    with pytest.raises(OSError, match="disk full"):
+        i3._write_task_marker(
+            rdir,
+            "sentiment",
+            device="cpu",
+            checks={},
+            timings={},
+            ood={},
+            files=(),
+        )
+    assert path.read_bytes() == before
+    assert [p.name for p in path.parent.iterdir()] == [path.name]
+
+
+def test_fit_refuses_a_later_mismatched_marker_before_the_model_load(
+    tiny_qwen3_long: LoadedModel,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cfg, rdir = _sentiment_only_dir(
+        tiny_qwen3_long, tmp_path, monkeypatch, "resume-refuse-early"
+    )
+    monkeypatch.setattr(i3, "TASKS", ("sentiment", "truth_universal"))
+    _edit_marker(_fake_marker(rdir, "truth_universal"), "git_sha", "0123abcd")
+    loads: list[str] = []
+
+    def no_load(key: str, **kwargs: Any) -> LoadedModel:
+        loads.append(key)
+        raise AssertionError("the model loaded before the marker check")
+
+    monkeypatch.setattr(i3, "load_reader_model", no_load)
+    seen: list[str] = []
+    _spy_extraction(monkeypatch, seen)
+
+    with pytest.raises(
+        ValueError, match=r"task_truth_universal\.json.*git_sha"
+    ):
+        i3.run(cfg, rdir)
+    assert loads == []
+    assert seen == []
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [("ood", None), ("checks", ["binding_checked"]), ("timings", 2.5)],
+)
+def test_fit_reruns_a_task_whose_marker_lacks_its_state(
+    tiny_qwen3_long: LoadedModel,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    field: str,
+    value: Any,
+) -> None:
+    cfg, rdir = _sentiment_only_dir(
+        tiny_qwen3_long, tmp_path, monkeypatch, f"resume-state-{field}"
+    )
+    _edit_marker(_fake_marker(rdir, "sentiment"), field, value)
+    seen: list[str] = []
+    _spy_extraction(monkeypatch, seen, raise_on="sentiment")
+
+    with pytest.raises(_InterruptedError):
+        i3.run(cfg, rdir)
+    assert seen == ["sentiment"]
+
+
+def test_fit_restores_a_finished_truth_universal_from_its_marker(
+    tiny_qwen3_long: LoadedModel,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _patch_fast_i3(tiny_qwen3_long, _synthetic_sources(), monkeypatch)
+    monkeypatch.setattr(i3, "TASKS", ("truth_universal",))
+    cfg = _resume_cfg("resume-truth-restore")
+    baseline = _resume_run(cfg, tmp_path / "baseline")
+    ood = baseline.read_json("ood_anchors")
+    assert isinstance(ood, dict)
+    for key in ("compound", "truthfulqa", "lodo"):
+        assert ood[key], key
+
+    # A later session finds every task marked: it restores truth_universal,
+    # including its compound, TruthfulQA and LODO anchors, without a forward.
+    out = tmp_path / "resumed"
+    run_path = RunDir.path_for(cfg, out_root=out)
+    shutil.copytree(baseline.path, run_path)
+    for name in ("checks", "ood_anchors", "scores", "summary"):
+        (run_path / f"{name}.json").unlink()
+    seen: list[str] = []
+    _spy_extraction(monkeypatch, seen, raise_on="truth_universal")
+
+    def no_lodo(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        raise AssertionError("the LODO pass ran for a marked task")
+
+    monkeypatch.setattr(i3, "_run_ood_lodo", no_lodo)
+    resumed = _resume_run(cfg, out)
+
+    assert seen == []
+    n_files, n_arrays = _assert_same_outputs(baseline.path, resumed.path)
+    assert n_files >= 6
+    assert n_arrays > 0
+    _assert_same_key_order(baseline.path, resumed.path)
+
+
+def _git_cmd(repo: Path, *args: str) -> None:
+    subprocess.run(
+        [
+            "git",
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "-c",
+            "commit.gpgsign=false",
+            *args,
+        ],
+        cwd=repo,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+
+
+def test_guard_accepts_own_run_outputs_and_refuses_other_edits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for variable in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"):
+        monkeypatch.delenv(variable, raising=False)
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git_cmd(repo, "init", "-q")
+    cfg = _resume_cfg("guard-own-outputs")
+    run_path = RunDir.path_for(cfg, out_root=repo / "results")
+    other_run = run_path.parent / "000000000000"
+    for folder in (run_path, other_run):
+        folder.mkdir(parents=True)
+        (folder / "checks.json").write_text("{}", encoding="utf-8")
+    (repo / "module.py").write_text("x = 1", encoding="utf-8")
+    _git_cmd(repo, "add", ".")
+    _git_cmd(repo, "commit", "-q", "-m", "init")
+    monkeypatch.setattr(experiments_base, "_SOURCE_DIR", repo)
+
+    # Untracked outputs left by an interrupted session.
+    (run_path / "scores_sentiment.npz").write_bytes(b"x")
+    rdir = RunDir.create(cfg, out_root=repo / "results", exist_ok=True)
+    assert rdir.meta["git_dirty"] is False
+    i3._guard(cfg, rdir)
+
+    # A tracked output of this run that a session rewrote.
+    (run_path / "checks.json").write_text('{"a": 1}', encoding="utf-8")
+    rdir = RunDir.create(cfg, out_root=repo / "results", exist_ok=True)
+    assert rdir.meta["git_dirty"] is True
+    i3._guard(cfg, rdir)
+    assert rdir.meta["git_dirty_outside_run_dir"] is False
+
+    # Any other modified tracked file still refuses.
+    for edited in (repo / "module.py", other_run / "checks.json"):
+        original = edited.read_text("utf-8")
+        edited.write_text("changed", encoding="utf-8")
+        rdir = RunDir.create(cfg, out_root=repo / "results", exist_ok=True)
+        with pytest.raises(ValueError, match="clean git tree"):
+            i3._guard(cfg, rdir)
+        edited.write_text(original, encoding="utf-8")
