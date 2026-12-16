@@ -4066,6 +4066,81 @@ def _write_task_marker(
     return path
 
 
+def _load_task_marker(run_dir: RunDir, task: str) -> dict[str, Any] | None:
+    """Returns the parsed marker of `task` as written by `_write_task_marker`.
+
+    Args:
+        run_dir: The fit run directory.
+        task: The task to look up.
+
+    Returns:
+        The marker, or None when there is none, it cannot be read, or it is
+        not a JSON object for `task`.
+    """
+    path = _task_marker_path(run_dir, task)
+    if not path.is_file():
+        return None
+    try:
+        marker = json.loads(path.read_text("utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(marker, dict) or marker.get("task") != task:
+        return None
+    return marker
+
+
+def _check_marker_identity(
+    run_dir: RunDir, task: str, marker: Mapping[str, Any], *, device: str
+) -> None:
+    """Refuses a marker written by another commit, config or device.
+
+    Args:
+        run_dir: The fit run directory.
+        task: The task the marker belongs to.
+        marker: The marker, as `_load_task_marker` returns it.
+        device: CUDA device name of this session, or "cpu".
+
+    Raises:
+        ValueError: If the marker's git_sha, config or device differs from
+            this run's.
+    """
+    expected = {
+        "git_sha": run_dir.meta.get("git_sha"),
+        "config": run_dir.config,
+        "device": device,
+    }
+    for field, want in expected.items():
+        if marker.get(field) != want:
+            raise ValueError(
+                f"resume marker {_task_marker_path(run_dir, task)} does not "
+                f"match this run: {field} is {marker.get(field)!r} there and "
+                f"{want!r} here; delete the marker to rerun the task or use a "
+                "new run directory"
+            )
+
+
+def _check_task_markers(
+    run_dir: RunDir, tasks: Sequence[str], *, device: str
+) -> None:
+    """Checks every existing marker of `tasks` before any task runs.
+
+    Unreadable or foreign markers are left to `_read_task_marker`, which
+    ignores them so their task runs again.
+
+    Args:
+        run_dir: The fit run directory.
+        tasks: The tasks of this run, in order.
+        device: CUDA device name of this session, or "cpu".
+
+    Raises:
+        ValueError: If a marker comes from another commit, config or device.
+    """
+    for task in tasks:
+        marker = _load_task_marker(run_dir, task)
+        if marker is not None:
+            _check_marker_identity(run_dir, task, marker, device=device)
+
+
 def _read_task_marker(
     run_dir: RunDir, task: str, *, device: str, files: Sequence[str]
 ) -> dict[str, Any] | None:
@@ -4078,35 +4153,24 @@ def _read_task_marker(
         files: Names of the task's files the marker must cover.
 
     Returns:
-        The marker, or None when there is none, it cannot be read, or one of
-        its files is missing or differs from its recorded sha256 (the task
-        then runs again).
+        The marker, or None when there is none, it cannot be read, its
+        `checks`, `timings` or `ood` entry is missing or not a JSON object,
+        or one of its files is missing or differs from its recorded sha256
+        (the task then runs again).
 
     Raises:
         ValueError: If the marker comes from another commit, config or
             device.
     """
-    path = _task_marker_path(run_dir, task)
-    if not path.is_file():
+    marker = _load_task_marker(run_dir, task)
+    if marker is None:
         return None
-    try:
-        marker = json.loads(path.read_text("utf-8"))
-    except (OSError, ValueError):
+    _check_marker_identity(run_dir, task, marker, device=device)
+    if not all(
+        isinstance(marker.get(key), dict)
+        for key in ("checks", "timings", "ood")
+    ):
         return None
-    if not isinstance(marker, dict) or marker.get("task") != task:
-        return None
-    expected = {
-        "git_sha": run_dir.meta.get("git_sha"),
-        "config": run_dir.config,
-        "device": device,
-    }
-    for field, want in expected.items():
-        if marker.get(field) != want:
-            raise ValueError(
-                f"resume marker {path} does not match this run: {field} is "
-                f"{marker.get(field)!r} there and {want!r} here; delete the "
-                "marker to rerun the task or use a new run directory"
-            )
     recorded = marker.get("files")
     if not isinstance(recorded, dict) or sorted(recorded) != sorted(files):
         return None
@@ -4137,7 +4201,22 @@ def _restore_task(
     timings: dict[str, Any],
     ood_summary: dict[str, Any],
 ) -> None:
-    """Puts a skipped task's state back, as if it had just run."""
+    """Puts a skipped task's state back, as if it had just run.
+
+    The three dicts are updated in place, in the order an uninterrupted run
+    fills them, so the end files keep the same JSON key order.
+
+    Args:
+        marker: The task's marker, as `_read_task_marker` returns it.
+        task: The skipped task.
+        checks: The run's `checks.json` payload; `checks[task]` is replaced
+            by the marker's checks.
+        timings: The run's timings; the task's extraction and fit timings
+            are added.
+        ood_summary: The run's `ood_anchors.json` payload; the task's
+            suppression entry (and, for `truth_universal`, the compound,
+            TruthfulQA and LODO anchors) is put back.
+    """
     checks[task] = marker["checks"]
     timings.update(marker["timings"])
     ood = marker["ood"]
@@ -4565,7 +4644,9 @@ def _fit_stage(run_dir: RunDir, config: Config, cuda: str | None) -> None:
     marker matches the commit, config and device and whose files still have
     the recorded sha256; its checks, timings and OOD slice come back from the
     marker, so the end files match an uninterrupted run. A marker with a
-    missing or changed file is ignored and its task runs again.
+    missing or changed file, or without its task state, is ignored and its
+    task runs again. Every marker is checked against the commit, config and
+    device before the model loads, so a mismatch stops the fit at once.
 
     Args:
         run_dir: The run directory.
@@ -4597,11 +4678,12 @@ def _fit_stage(run_dir: RunDir, config: Config, cuda: str | None) -> None:
     if device == "auto":
         device = "cuda" if torch.cuda.is_available() else "cpu"
     run_dir.update_meta(fit_device=device)
+    tasks: tuple[TaskName, ...] = (PILOT_TASK,) if is_pilot else TASKS
+    _check_task_markers(run_dir, tasks, device=marker_device)
 
     sources = load_sources()
     partitions = prepare_partitions(sources)
     run_dir.write_json("partitions", _partition_record(partitions, sources))
-    tasks: tuple[TaskName, ...] = (PILOT_TASK,) if is_pilot else TASKS
 
     loaded = load_reader_model(config.model)
     chat = i1.chat_format(loaded)

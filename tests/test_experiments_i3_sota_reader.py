@@ -2673,6 +2673,112 @@ def test_task_marker_write_is_atomic(
     assert [p.name for p in path.parent.iterdir()] == [path.name]
 
 
+def test_fit_refuses_a_later_mismatched_marker_before_the_model_load(
+    tiny_qwen3_long: LoadedModel,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cfg, rdir = _sentiment_only_dir(
+        tiny_qwen3_long, tmp_path, monkeypatch, "resume-refuse-early"
+    )
+    monkeypatch.setattr(i3, "TASKS", ("sentiment", "truth_universal"))
+    path = _fake_marker(rdir, "truth_universal")
+    marker = json.loads(path.read_text("utf-8"))
+    marker["git_sha"] = "0123abcd"
+    path.write_text(json.dumps(marker), encoding="utf-8")
+    loads: list[str] = []
+
+    def no_load(key: str, **kwargs: Any) -> LoadedModel:
+        loads.append(key)
+        raise AssertionError("the model loaded before the marker check")
+
+    monkeypatch.setattr(i3, "load_reader_model", no_load)
+    seen: list[str] = []
+    _spy_extraction(monkeypatch, seen)
+
+    with pytest.raises(
+        ValueError, match=r"task_truth_universal\.json.*git_sha"
+    ):
+        i3.run(cfg, rdir)
+    assert loads == []
+    assert seen == []
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [("ood", None), ("checks", ["binding_checked"]), ("timings", 2.5)],
+)
+def test_fit_reruns_a_task_whose_marker_lacks_its_state(
+    tiny_qwen3_long: LoadedModel,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    field: str,
+    value: Any,
+) -> None:
+    cfg, rdir = _sentiment_only_dir(
+        tiny_qwen3_long, tmp_path, monkeypatch, f"resume-state-{field}"
+    )
+    path = _fake_marker(rdir, "sentiment")
+    marker = json.loads(path.read_text("utf-8"))
+    if value is None:
+        del marker[field]
+    else:
+        marker[field] = value
+    path.write_text(json.dumps(marker), encoding="utf-8")
+    seen: list[str] = []
+    _spy_extraction(monkeypatch, seen, raise_on="sentiment")
+
+    with pytest.raises(_InterruptedError):
+        i3.run(cfg, rdir)
+    assert seen == ["sentiment"]
+
+
+def test_fit_restores_a_finished_truth_universal_from_its_marker(
+    tiny_qwen3_long: LoadedModel,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _patch_fast_i3(tiny_qwen3_long, _synthetic_sources(), monkeypatch)
+    monkeypatch.setattr(i3, "TASKS", ("truth_universal",))
+    cfg = _resume_cfg("resume-truth-restore")
+    baseline = _resume_run(cfg, tmp_path / "baseline")
+    ood = baseline.read_json("ood_anchors")
+    assert isinstance(ood, dict)
+    for key in ("compound", "truthfulqa", "lodo"):
+        assert ood[key], key
+
+    # A later session finds every task marked: it restores truth_universal,
+    # including its compound, TruthfulQA and LODO anchors, without a forward.
+    out = tmp_path / "resumed"
+    run_path = RunDir.path_for(cfg, out_root=out)
+    shutil.copytree(baseline.path, run_path)
+    for name in ("checks", "ood_anchors", "scores", "summary"):
+        (run_path / f"{name}.json").unlink()
+    seen: list[str] = []
+    _spy_extraction(monkeypatch, seen, raise_on="truth_universal")
+
+    def no_lodo(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        raise AssertionError("the LODO pass ran for a marked task")
+
+    monkeypatch.setattr(i3, "_run_ood_lodo", no_lodo)
+    resumed = _resume_run(cfg, out)
+
+    assert seen == []
+    n_files, n_arrays = _assert_same_outputs(baseline.path, resumed.path)
+    assert n_files >= 6
+    assert n_arrays > 0
+    for name in ("checks", "ood_anchors", "scores", "summary"):
+        raw_base = json.loads(
+            (baseline.path / f"{name}.json").read_text("utf-8")
+        )
+        raw_resumed = json.loads(
+            (resumed.path / f"{name}.json").read_text("utf-8")
+        )
+        assert json.dumps(_strip_volatile(raw_resumed["data"])) == json.dumps(
+            _strip_volatile(raw_base["data"])
+        ), name
+
+
 def _git_cmd(repo: Path, *args: str) -> None:
     subprocess.run(
         [
