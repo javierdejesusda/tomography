@@ -937,9 +937,14 @@ Deviations: none at the time of writing.
      and add a tiered host+disk replay cache (up to `EMA_HOST_CACHE_BYTES =
      20 GiB` in host RAM, then an ephemeral file in `tmp_dir` bounded by free
      disk minus `2 * DISK_RESERVE_BYTES`, cleaned up on exit) to
-     `_make_ema_stream_loader`. No config field, dtype, reduction order,
-     optimizer step, or locked PyTorch build changed.
-- **Equivalence evidence:** 104 passed tests across
+     `_make_ema_stream_loader`. No config field, dtype, optimizer step, or
+     locked PyTorch build changed. On CPU, every reduction order is preserved
+     and outputs are bit-identical (`0.0` diff); on CUDA, the 1 GiB logistic
+     chunk budget increases `torch.bmm` layer-batch size (up to all 28 layers),
+     so CUDA parity against `eb43f11e` is gated on the L4 differential run
+     below before relaunching Stage A, and CUDA outputs from before and after
+     this branch will not be mixed within a task.
+- **Equivalence evidence:** 106 passed tests across
   `tests/test_reading_dmlt_orth.py`, `tests/test_reading_sota_comparators.py`,
   and `tests/test_experiments_i3_sota_reader.py` (exact-equality parity tests
   and call-count checks), plus CPU differential `stage=fit` runs against

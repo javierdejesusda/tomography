@@ -1732,3 +1732,147 @@ def test_resolve_device_layer_chunk_and_exact_logistic_chunk_parity() -> None:
     )
     assert np.array_equal(w_one, w_full)
     assert np.array_equal(b_one, b_full)
+
+
+def test_regime1_unit_length_standardizers_multi_rank_and_shard_mean() -> None:
+    inp = _synthetic_dmlt_inputs(1, seed=509)
+    tr_unit = TokenSequences.from_single_token(
+        inp["train_seqs"].last_tokens_f32()
+    )
+    sel_unit = TokenSequences.from_single_token(
+        inp["select_seqs"].last_tokens_f32()
+    )
+    labels = inp["labels"]
+    pairs = inp["pairs"]
+    raw_texts = inp["raw_texts"]
+    select_labels = inp["select_labels"]
+    pool_high = inp["pool_high"]
+    pool_low = inp["pool_low"]
+    folds = mr.cluster_pair_folds(
+        pair_matrix(pairs), raw_texts, n_folds=3, seed=11
+    )
+
+    full_std, fold_stds = dmlt_orth.fit_clean_and_fold_standardizers(
+        tr_unit, folds, 1
+    )
+    ref_full = dmlt_orth.fit_clean_standardizer(tr_unit, 1)
+    ref_folds = dmlt_orth.fit_fold_standardizers(tr_unit, folds, 1)
+    assert np.array_equal(full_std.mean, ref_full.mean)
+    assert np.array_equal(full_std.rms, ref_full.rms)
+    for got_f, ref_f in zip(fold_stds, ref_folds, strict=True):
+        assert np.array_equal(got_f.mean, ref_f.mean)
+        assert np.array_equal(got_f.rms, ref_f.rms)
+
+    # Multi-rank Regime I fit matches single-rank fixed-basis fits bit-for-bit.
+    fit = fit_dmlt_orth(
+        tr_unit,
+        labels,
+        pairs,
+        raw_texts,
+        sel_unit,
+        select_labels,
+        n_train_renderings=1,
+        n_sel_conditions=2,
+        pool_high=pool_high,
+        pool_low=pool_low,
+        candidate_ranks=(0, 3),
+        lambdas=(1e-2, 1e-1),
+        stack_lambdas=(1.0,),
+        n_folds=3,
+        fold_seed=11,
+        device="cpu",
+    )
+    ref_basis = (
+        dmlt_orth.build_paired_subspace(
+            pool_high, pool_low, full_std.rms, max_rank=fit.selected_rank
+        )
+        if fit.selected_rank > 0
+        else dmlt_orth.OrthogonalBasis(
+            tuple(
+                np.zeros((tr_unit.d_model, 0), dtype=np.float64)
+                for _ in range(tr_unit.n_layers)
+            )
+        )
+    )
+    ref_single = fit_dmlt_orth(
+        tr_unit,
+        labels,
+        pairs,
+        raw_texts,
+        sel_unit,
+        select_labels,
+        n_train_renderings=1,
+        n_sel_conditions=2,
+        fixed_basis=ref_basis,
+        lambdas=(1e-2, 1e-1),
+        stack_lambdas=(1.0,),
+        n_folds=3,
+        fold_seed=11,
+        device="cpu",
+    )
+    assert np.array_equal(fit.select_scores, ref_single.select_scores)
+    assert np.array_equal(
+        fit.steering_directions(), ref_single.steering_directions()
+    )
+
+    # DMLTOrthLayerAccumulator.add_shard validates shard_mean shape/dtype/unit.
+    acc = dmlt_orth.DMLTOrthLayerAccumulator(
+        n_layers=tr_unit.n_layers,
+        d_model=tr_unit.d_model,
+        labels=labels,
+        pairs=pairs,
+        texts=raw_texts,
+        select_seqs=sel_unit,
+        select_labels=select_labels,
+        n_train_renderings=1,
+        n_sel_conditions=2,
+        pool_high=pool_high,
+        pool_low=pool_low,
+        candidate_ranks=(0, 3),
+        lambdas=(1e-2, 1e-1),
+        stack_lambdas=(1.0,),
+        n_folds=3,
+        fold_seed=11,
+        device="cpu",
+    )
+    bad_unit_mean = np.zeros(
+        (tr_unit.n_layers, tr_unit.n_items, tr_unit.d_model), dtype=np.float64
+    )
+    with pytest.raises(ValueError, match="shard_mean"):
+        acc.add_shard(0, tr_unit, shard_mean=bad_unit_mean)
+
+    multi_tr: TokenSequences = inp["train_seqs"]
+    acc_m = dmlt_orth.DMLTOrthLayerAccumulator(
+        n_layers=multi_tr.n_layers,
+        d_model=multi_tr.d_model,
+        labels=labels,
+        pairs=pairs,
+        texts=raw_texts,
+        select_seqs=inp["select_seqs"],
+        select_labels=select_labels,
+        n_train_renderings=1,
+        n_sel_conditions=2,
+        pool_high=pool_high,
+        pool_low=pool_low,
+        candidate_ranks=(0,),
+        lambdas=(1e-2,),
+        stack_lambdas=(1.0,),
+        n_folds=3,
+        fold_seed=11,
+        device="cpu",
+    )
+    with pytest.raises(ValueError, match="shard_mean"):
+        acc_m.add_shard(
+            0,
+            multi_tr,
+            shard_mean=np.zeros(
+                (multi_tr.n_layers, multi_tr.n_items, multi_tr.d_model),
+                dtype=np.float32,  # type: ignore[arg-type]
+            ),
+        )
+    with pytest.raises(ValueError, match="shard_mean"):
+        acc_m.add_shard(
+            0,
+            multi_tr,
+            shard_mean=np.zeros((1, 1, 1), dtype=np.float64),
+        )

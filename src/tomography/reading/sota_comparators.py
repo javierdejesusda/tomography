@@ -1515,24 +1515,12 @@ def _score_torch_probe_chunked(
     forward_chunk: Callable[
         [torch.Tensor, torch.Tensor, torch.Tensor], torch.Tensor
     ],
-    cached_single: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = (
-        None
-    ),
 ) -> Float64Array:
     """Scores `seqs` chunk-by-chunk under `torch.inference_mode()`."""
     if chunk_size < 1:
         raise ValueError(f"chunk_size must be >= 1, got {chunk_size}")
     out = np.empty(seqs.n_items, dtype=np.float64)
     with torch.inference_mode():
-        if cached_single is not None:
-            out[:] = (
-                forward_chunk(*cached_single)
-                .detach()
-                .cpu()
-                .numpy()
-                .astype(np.float64)
-            )
-            return out
         for start in range(0, seqs.n_items, chunk_size):
             end = min(start + chunk_size, seqs.n_items)
             x_c, m_c, l_c = chunk_loader(seqs, start, end)

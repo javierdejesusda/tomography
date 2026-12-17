@@ -3440,3 +3440,73 @@ def test_ema_stream_loader_tiered_host_and_disk_cache_exact_parity(
     assert uncached_fit.layer_weights is not None
     assert np.array_equal(cached_fit.layer_weights, uncached_fit.layer_weights)
     assert cached_fit.criterion == uncached_fit.criterion
+
+
+def test_ema_stream_loader_disk_enospc_fallback_and_exception_cleanup(
+    tiny_qwen3: LoadedModel,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    eight_layer = _build_eight_layer_qwen3(tiny_qwen3)
+    chat = i1.chat_format(eight_layer)
+    examples = tuple(_synthetic_truth_atomic(n_per_topic=2)[:6])
+    rendered = [
+        i3.render("truth_universal", i3.Condition("test"), ex, chat, seed=0)
+        for ex in examples
+    ]
+    chunks = ((0, 3), (3, 6))
+
+    uncached = i3._make_ema_stream_loader(
+        eight_layer, rendered, batch_size=2, host_cache_bytes=0
+    )
+    refs = {key: uncached(*key)[0].clone() for key in chunks}
+
+    # 1. ENOSPC during disk spill falls back cleanly to decoder replay.
+    write_calls = 0
+    orig_write = i3._write_all
+
+    def fail_second_write(handle: Any, view: memoryview) -> None:
+        nonlocal write_calls
+        write_calls += 1
+        if write_calls == 2:
+            raise OSError(errno.ENOSPC, "no space left on device")
+        orig_write(handle, view)
+
+    monkeypatch.setattr(i3, "_write_all", fail_second_write)
+    enospc_dir = tmp_path / "enospc"
+    enospc_dir.mkdir()
+    with i3._make_ema_stream_loader(
+        eight_layer,
+        rendered,
+        batch_size=2,
+        cache_dir=enospc_dir,
+        host_cache_bytes=0,
+        disk_cache_bytes=1024**3,
+    ) as loader:
+        for _ in range(2):
+            for key in chunks:
+                x, _, _ = loader(*key)
+                assert torch.equal(x, refs[key])
+    assert list(enospc_dir.iterdir()) == []
+    monkeypatch.setattr(i3, "_write_all", orig_write)
+
+    # 2. Exception inside context still unlinks temp file and propagates error.
+    exc_dir = tmp_path / "exc"
+    exc_dir.mkdir()
+
+    def _fail_inside_context() -> None:
+        with i3._make_ema_stream_loader(
+            eight_layer,
+            rendered,
+            batch_size=2,
+            cache_dir=exc_dir,
+            host_cache_bytes=0,
+            disk_cache_bytes=1024**3,
+        ) as exc_loader:
+            exc_loader(0, 3)
+            assert len(list(exc_dir.iterdir())) == 1
+            raise RuntimeError("boom")
+
+    with pytest.raises(RuntimeError, match="boom"):
+        _fail_inside_context()
+    assert list(exc_dir.iterdir()) == []

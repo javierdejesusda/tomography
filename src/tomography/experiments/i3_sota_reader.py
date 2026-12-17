@@ -23,6 +23,7 @@ from collections.abc import Iterable
 from collections.abc import Mapping
 from collections.abc import Sequence
 from contextlib import ExitStack
+from contextlib import suppress
 from dataclasses import dataclass
 from dataclasses import replace
 import datetime
@@ -2639,6 +2640,16 @@ class _EmaStreamLoader:
         host_cache_bytes: int = 0,
         disk_cache_bytes: int = 0,
     ) -> None:
+        """Initializes the tiered EMA stream loader.
+
+        Args:
+            loaded: Float32 wrapped model.
+            rendered: Rendered training prompts in text-major order.
+            batch_size: Prompts per decoder forward sub-batch.
+            cache_dir: Optional directory for the ephemeral disk replay file.
+            host_cache_bytes: Host RAM cache cap in bytes.
+            disk_cache_bytes: Ephemeral disk cache cap in bytes.
+        """
         self._loaded = loaded
         self._rendered = rendered
         self._batch_size = batch_size
@@ -2679,8 +2690,12 @@ class _EmaStreamLoader:
         return self
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
-        del exc_type, exc, tb
-        self.close()
+        del exc_type, tb
+        if exc is None:
+            self.close()
+            return
+        with suppress(OSError):
+            self.close()
 
     def close(self) -> None:
         """Releases cached host tensors, pinned memory, and ephemeral files."""
@@ -2689,15 +2704,14 @@ class _EmaStreamLoader:
         self._disk_index.clear()
         self._enc_cache.clear()
         self._pinned_buf = None
+        disk_path = self._disk_path
+        self._disk_path = None
         try:
             self._stack.close()
         finally:
             self._disk_file = None
-        if self._disk_path is not None:
-            try:
-                self._disk_path.unlink(missing_ok=True)
-            finally:
-                self._disk_path = None
+            if disk_path is not None:
+                disk_path.unlink(missing_ok=True)
 
     def _pinned_view(self, n_tok: int) -> torch.Tensor | None:
         n_elems = n_tok * self._width
@@ -2769,24 +2783,31 @@ class _EmaStreamLoader:
             self._cache_dir is not None
             and self._disk_used + n_bytes <= self._disk_budget
         ):
-            if self._disk_file is None:
-                tmp = self._stack.enter_context(
-                    tempfile.NamedTemporaryFile(  # noqa: SIM115
-                        dir=self._cache_dir,
-                        prefix="ema_replay_",
-                        suffix=".bin",
-                        mode="w+b",
-                        delete=False,
-                    )
-                )
-                self._disk_file = cast(io.BufferedIOBase, tmp.file)
-                self._disk_path = Path(tmp.name)
             unpadded_cpu = x_out[mask_dev].detach().cpu().contiguous()
             offset = self._disk_used
-            self._disk_file.seek(offset)
-            _write_all(
-                self._disk_file, memoryview(unpadded_cpu.numpy()).cast("B")
-            )
+            try:
+                if self._disk_file is None:
+                    tmp = self._stack.enter_context(
+                        tempfile.NamedTemporaryFile(  # noqa: SIM115
+                            dir=self._cache_dir,
+                            prefix="ema_replay_",
+                            suffix=".bin",
+                            mode="w+b",
+                            delete=False,
+                        )
+                    )
+                    self._disk_file = cast(io.BufferedIOBase, tmp.file)
+                    self._disk_path = Path(tmp.name)
+                self._disk_file.seek(offset)
+                _write_all(
+                    self._disk_file, memoryview(unpadded_cpu.numpy()).cast("B")
+                )
+            except OSError:
+                self._disk_budget = self._disk_used
+                if self._disk_file is not None:
+                    with suppress(OSError):
+                        self._disk_file.truncate(offset)
+                return
             self._disk_index[key] = (offset, n_tok)
             self._disk_used += n_bytes
 

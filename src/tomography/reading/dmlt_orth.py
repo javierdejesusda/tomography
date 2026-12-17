@@ -1132,7 +1132,8 @@ def fit_l2_logistic_weights(
         max_iter: Maximum outer Newton iterations.
         tol: Infinity-norm tolerance on the mean-loss gradient.
         layer_chunk: Optional maximum layers solved simultaneously on `device`.
-            When None, adapts to keep each chunk within `LOGISTIC_CHUNK_BYTES`.
+            When None, adapts to keep each chunk within `LOGISTIC_CHUNK_BYTES`
+            on CPU or `CUDA_LOGISTIC_CHUNK_BYTES` on CUDA.
 
     Returns:
         Tuple `(weights, biases)` in float64 with shapes `(L, G, d)` and
@@ -2674,11 +2675,23 @@ class DMLTOrthLayerAccumulator:
         last_cur = (
             shard_seqs.last_tokens_f32() if shard_last is None else shard_last
         )
-        mean_cur = (
-            mean_tokens_or_none(shard_seqs, chunk_items=self._chunk_items)
-            if shard_mean is None
-            else shard_mean
-        )
+        if shard_mean is not None:
+            expected_mean = (k_s, self._n_train_items, self._d_model)
+            unit_lengths = bool(np.all(shard_seqs.lengths == 1))
+            if (
+                unit_lengths
+                or shard_mean.shape != expected_mean
+                or shard_mean.dtype != np.float64
+            ):
+                raise ValueError(
+                    f"shard_mean must be float64 of shape {expected_mean} and "
+                    "None for unit-length sequences"
+                )
+            mean_cur: Float64Array | None = shard_mean
+        else:
+            mean_cur = mean_tokens_or_none(
+                shard_seqs, chunk_items=self._chunk_items
+            )
         self._std_mean[l0:l1] = std_cur.mean
         self._std_rms[l0:l1] = std_cur.rms
 
