@@ -959,6 +959,100 @@ Deviations: none at the time of writing.
   a separate PR if `sentiment` or `utility` still exceeds the 23 h 45 min
   single-session cap.
 
+### 2026-12-17 - Colab L4 CUDA parity, tiered EMA probe, and timing verification (`4470c4a4`)
+
+- **User approval and runtime:** with explicit user approval (`2026-12-17 16:15
+  UTC`), ran an isolated verification harness (`tomography-i3-verify`,
+  `gpu-l4-s-ass1a0-29qqyftn8zxn4`, NVIDIA L4 `23,034 MiB`, driver `580.82.07`,
+  CUDA `13.0`, `52 GiB` RAM, `235.6 GiB` free on `/tmp`, locked
+  `torch==2.14.1+cu130`) at `main` @ `4470c4a4` against a detached worktree at
+  `eb43f11e`. Allocation succeeded on try 4 of 6 after three transient L4 `503
+  Service Unavailable` responses; the runtime ran `16:38:34Z` to `19:09:54Z`
+  (`2.52 h` total wall including one harness hot-restart for `LayerSpan`
+  `slice` JSON serialization; `job.log` exited `0` at `19:04:58Z`), and was
+  stopped and verified absent from `colab sessions` (`~6.89 CCU` for this L4
+  runtime at `2.73 CCU/hr`; account balance `1338.93 -> 1314.31 CCU` at
+  teardown with an unrelated concurrent A100 session at `9.59/hr` untouched).
+- **Results seen at time of entry:** zero Stage A-D test-block, OOD anchor, or
+  hypothesis-test results. Only selection-block verification outputs on
+  `qwen3-0.6b` `sentiment` `regime2` draw 0 (`N = 64`, `N = 256`).
+- **Check 1 (CUDA bit-exact differential gate, `4470c4a4` vs `eb43f11e`,
+  `N = 64` draw 0 on identical extracted float32 activations):**
+  - Across `45` shared arrays (all `15` `AUG_READERS`, `13` clean linear/DMLT
+    readers, and all steering directions) and all parameter records: `44 / 45`
+    arrays were `0.0` bit-identical (`np.array_equal`), `param_diffs = 0`, and
+    `max_dir_abs_diff = 0.0` (including `dir.dmlt_orth_aug`).
+  - Only `score.dmlt_orth_aug` (`[400, 6]`) differed, with `max_abs_diff =
+    2.711e-6`.
+  - Diagnostic isolation on the same activations confirmed the sole cause:
+    overriding `CUDA_LOGISTIC_CHUNK_BYTES = 128 MiB` (matching `eb43f11e`'s
+    `eff_full_chunk = 16` / `eff_fold_chunk = 20`) yielded `0 / 31` diffs
+    (`max_abs_diff = 0.0`, `param_diffs = 0`) against `eb43f11e`, whereas
+    `256 MiB` (`layer_chunk = 28`) was `0.0` bit-identical (`0 / 31` diffs) to
+    `1 GiB` (`4470c4a4`). The `2.711e-6` shift is exclusively cuBLAS float32
+    `torch.bmm` batch-size associativity; all other PR #293 changes are `0.0`
+    bit-identical on CUDA. `CUDA_LOGISTIC_CHUNK_BYTES = 1 GiB` is kept (zero
+    completed Stage A tasks exist on `eb43f11e`, commits are never mixed within
+    a task, and rank/lambda/direction selections are unchanged).
+- **Check 3 (Tiered host+disk `_make_ema_stream_loader` CUDA probe, `N = 64`
+  draw 0, `1,024` items, `32` chunks):**
+  - Forced 3-tier split (`4` host chunks, `4` disk chunks in an `844.7 MB`
+    ephemeral file, `24` overflow chunks): `32 / 32` chunks across cold and
+    warm epochs matched the uncached loader with `torch.equal = True`
+    (`max_abs_diff = 0.0`); the ephemeral file existed while open and was
+    deleted on exit (`leftover_tmp_files = []`).
+  - End-to-end 3-epoch `fit_ema_max` with `PROBE_CHUNK_CACHE_BYTES = 0` forced:
+    `select_scores` `np.array_equal = True` (`max_abs_diff = 0.0`),
+    `params_equal = True`, `disk_cleaned = True`.
+  - Full-draw (`6.60 GB` unpadded) 3-epoch throughput: full-host warm epoch
+    `0.955 s` vs `13.44 s` cold (`14.1x`); full-disk warm epoch `2.251 s` vs
+    `17.70 s` cold (`7.9x`).
+- **Check 2 (Isolated L4 timing, peak VRAM, and page faults at `4470c4a4` vs
+  `eb43f11e`, `sentiment` `regime2` draw 0):**
+  - Peak VRAM (`gpu_mem.csv`, `646` samples at `10 s`): `19,254 / 23,034 MiB`
+    (`83.6%`, `3,780 MiB` headroom) during `N = 256` `ema_max_aug`
+    (`peak_vram_alloc = 15,636 MiB`, `peak_vram_reserved = 18,996 MiB`,
+    `cache_used_max = 12.80 GB`); `far_efc_aug` peaked at `14,516 MiB` alloc
+    (`0` over-budget misses) and float64 `attention_probe_aug` at `6,772 MiB`
+    alloc (`0` over-budget misses), confirming `PROBE_CHUNK_CACHE_BYTES =
+    12 GiB` fits cleanly on L4.
+  - `N = 64` (`6.60 GB`): draw total `627.4 s` vs `984.2 s` at `eb43f11e`
+    (`1.57x`; suite `590.9 s` vs `948.5 s`, `1.60x`, `suite_majflt = 3`):
+    `dmlt_orth_aug` `178.9 s` (`281.4 s`), `shared_anchor_lr` `4.8 s`
+    (`l2_lr`/`layer_mix`/`hallutracer` `0.0 s` each vs `4.9 s` x 3),
+    `logistic_stack_aug` `12.3 s` (`17.4 s`), `attention_probe_aug` `68.8 s`
+    (`143.5 s`, `2.09x`), `multimax_aug` `37.0 s` (`68.5 s`),
+    `rolling_mean_attention_aug` `54.8 s` (`86.7 s`), `ema_max_aug` `23.1 s`
+    (`83.9 s`, `3.63x`), `goodfire_rolling_max_aug` `13.1 s` (`32.3 s`,
+    `2.46x`), `goodfire_cov_span_aug` `61.5 s` (`93.7 s`), `far_efc_aug`
+    `25.6 s` (`36.6 s`), `care` `84.4 s` (`83.2 s`), `tfidf_aug` `5.7 s`
+    (`6.1 s`).
+  - `N = 256` (`26.45 GB`): draw total `2,716.7 s` (`45.3 min`) vs `3,559.8 s`
+    (`59.3 min`) at `eb43f11e` (`1.31x`; suite `2,571.4 s` vs `3,414.0 s`,
+    `1.33x`, `suite_majflt = 1,099,139` under 52 GiB host page-cache pressure
+    across `26.45 GB` train + `15.17 GB` selection memmaps): `dmlt_orth_aug`
+    `807.0 s` (`961.0 s`, `238,721` vs `393,697` majflt), `shared_anchor_lr`
+    `90.7 s` (`62,871` majflt), `diff_mean_aug` `16.1 s` (`1.2 s`, `9,865`
+    majflt), `logistic_stack_aug` `38.4 s` (`68.7 s`, `1.79x`),
+    `attention_probe_aug` `364.0 s` (`473.8 s`, `256,593` majflt),
+    `multimax_aug` `180.6 s` (`164.3 s`, `215,220` majflt),
+    `rolling_mean_attention_aug` `252.7 s` (`220.5 s`, `269,748` majflt),
+    `ema_max_aug` `328.5 s` (`795.7 s`, `2.42x`), `goodfire_rolling_max_aug`
+    `17.6 s` (`95.7 s`, `5.45x`), `goodfire_cov_span_aug` `202.9 s` (`247.0 s`,
+    `982` majflt), `far_efc_aug` `90.9 s` (`235.5 s`, `2.59x`, `0` over-budget
+    misses), `care` `86.0 s` (`87.4 s`), `tfidf_aug` `12.2 s` (`12.4 s`).
+- **Stage A L4 wall-time projection and Option A verdict:** projecting from the
+  measured `N = 64` (`627.4 s`) and `N = 256` (`2,716.7 s`) augmented draws
+  plus clean-arm timings, per-checkpoint L4 wall time is `~13.8 h` for
+  `truth_universal` (fits one session), `~25.9 h` for `utility` (`~18.9 h` aug
+  + `~7.0 h` clean), and `~37.3 h` for `sentiment` (`~30.3 h` aug + `~7.0 h`
+  clean; `~6.0 h` per `N = 2048` aug draw). Because both `sentiment` and
+  `utility` still exceed the `23 h 45 min` single-session cap, Option A
+  (intra-task per-draw resume checkpointing, plus the non-blocking
+  `self._disk_file.flush()` polish in `_EmaStreamLoader._store_chunk`, in a
+  separate follow-up PR with zero preregistration deviation) is required before
+  requesting explicit user approval for Stage A relaunch.
+
 ## 10. Compute plan and GPU approval gate
 
 - All GPU runs execute on Colab using the Google AI Ultra account compute
