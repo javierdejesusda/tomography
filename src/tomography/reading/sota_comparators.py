@@ -40,7 +40,7 @@ from tomography.reading.dmlt_orth import IntArray
 from tomography.reading.dmlt_orth import LayerStandardizer
 from tomography.reading.dmlt_orth import OrthogonalBasis
 from tomography.reading.dmlt_orth import TokenSequences
-from tomography.reading.dmlt_orth import _resolve_layer_chunk
+from tomography.reading.dmlt_orth import _resolve_device_layer_chunk
 from tomography.reading.dmlt_orth import check_fold_standardizers
 from tomography.reading.dmlt_orth import check_standardizer_shape
 from tomography.reading.dmlt_orth import fit_clean_standardizer
@@ -87,18 +87,17 @@ LAYERMIX_WIDTH = 5
 SINGLE_LAYER_CHUNK = 256
 EFC_CHUNK = 64
 EMA_CHUNK = 32
-# Fixed byte budget for padded, standardized training chunks that one probe
-# layer keeps on its device and replays across every epoch of every lambda
-# trained on that layer, instead of padding and uploading them again for each
-# epoch and lambda. Sized for an NVIDIA L4
-# (24 GB): Qwen3-0.6B single-layer chunks are 4 KiB per padded token
-# (d_model 1024, float32), so 4096 training rows (N = 2048 texts with two
-# renderings) at a padded length of 384 tokens use 6 GiB, which leaves room
-# for the float32 model (about 2.4 GB) and the per-chunk autograd working set.
-# Chunks that would exceed the budget are reloaded every epoch exactly as
-# before. A constant on purpose: outputs and memory use never depend on live
-# free memory.
-PROBE_CHUNK_CACHE_BYTES = 6 * 1024**3
+# Fixed byte budget for padded, standardized training and selection chunks
+# that one probe layer keeps on its device and replays across every epoch and
+# lambda trained on that layer, instead of padding and uploading them again
+# for each epoch and lambda. Sized for an NVIDIA L4 (24 GB): leaves room for
+# the float32 model (about 2.4 GB) and the per-chunk autograd working set
+# while holding all 6-layer EFC chunks at N = 256 (8 GB) plus selection
+# chunks (2.2 GB), and caching twice as many 28-layer EMA chunks. Chunks that
+# would exceed the budget are reloaded every epoch exactly as before. A
+# constant on purpose: outputs and memory use never depend on live free
+# memory.
+PROBE_CHUNK_CACHE_BYTES = 12 * 1024**3
 
 
 @dataclass(frozen=True, eq=False)
@@ -382,25 +381,39 @@ class _EpochChunkCache:
 
     Wraps a deterministic `(start, end) -> (x, mask, lengths)` loader. The
     first request for a chunk runs the loader; the result is kept while the
-    running total of kept bytes stays within `PROBE_CHUNK_CACHE_BYTES` (read
-    when the cache is created), and later requests for that chunk return the
-    same tensors. Chunks that do not fit are reloaded on every request, which
-    is the behavior without a cache. Callers create one cache per probe layer
-    (one loader and standardizer) and share it across every epoch and every
-    lambda trained on that layer, so the cache lives as long as the layer's
-    lambda loop. Callers must not mutate returned tensors.
+    running total of kept bytes stays within `budget` (defaulting to
+    `PROBE_CHUNK_CACHE_BYTES`, read when the cache is created), and later
+    requests for that chunk return the same tensors. Chunks that do not fit
+    are reloaded on every request, which is the behavior without a cache.
+    Callers must not mutate returned tensors.
     """
 
-    def __init__(self, loader: Callable[[int, int], ChunkTensors]) -> None:
+    def __init__(
+        self,
+        loader: Callable[[int, int], ChunkTensors],
+        *,
+        budget: int | None = None,
+    ) -> None:
         """Creates an empty cache over `loader`.
 
         Args:
             loader: Deterministic chunk loader returning fresh tensors.
+            budget: Optional explicit byte budget. Defaults to
+                `PROBE_CHUNK_CACHE_BYTES`.
         """
         self._loader = loader
-        self._budget = int(PROBE_CHUNK_CACHE_BYTES)
+        self._budget = (
+            int(PROBE_CHUNK_CACHE_BYTES)
+            if budget is None
+            else max(0, int(budget))
+        )
         self._used = 0
         self._chunks: dict[tuple[int, int], ChunkTensors] = {}
+
+    @property
+    def used_bytes(self) -> int:
+        """Total bytes currently held in the cache."""
+        return self._used
 
     def __call__(self, start: int, end: int) -> ChunkTensors:
         """Returns the chunk for items `[start:end]`, loading it if needed.
@@ -424,6 +437,114 @@ class _EpochChunkCache:
         return chunk
 
 
+class _PinnedStagingBuffer:
+    """Reusable pinned host float32 buffer for unpadded CUDA chunk uploads."""
+
+    _MAX_CAP_ELEMS = (512 * 1024**2) // 4
+
+    def __init__(self) -> None:
+        self._buf: torch.Tensor | None = None
+
+    def stage_single_layer(
+        self,
+        seqs: TokenSequences,
+        layer: int,
+        tok_a: int,
+        tok_b: int,
+        device: torch.device,
+    ) -> torch.Tensor:
+        """Uploads unpadded `(n_tok, d)` rows to `device` via pinned memory."""
+        n_tok = tok_b - tok_a
+        d_model = seqs.d_model
+        n_elems = n_tok * d_model
+        src = seqs.data[layer, tok_a:tok_b, :]
+        if n_elems == 0 or n_elems > self._MAX_CAP_ELEMS:
+            return torch.as_tensor(src, dtype=torch.float32, device=device)
+        if self._buf is None or self._buf.numel() < n_elems:
+            self._buf = torch.empty(
+                n_elems, dtype=torch.float32, pin_memory=True
+            )
+        view = self._buf[:n_elems].view(n_tok, d_model)
+        view.numpy()[:] = src
+        return view.to(device=device, non_blocking=False)
+
+    def stage_selected_layers(
+        self,
+        seqs: TokenSequences,
+        layer_indices: Sequence[int],
+        tok_a: int,
+        tok_b: int,
+        device: torch.device,
+    ) -> torch.Tensor:
+        """Uploads unpadded `(k_sel, n_tok, d)` rows to `device`."""
+        k_sel = len(layer_indices)
+        n_tok = tok_b - tok_a
+        d_model = seqs.d_model
+        n_elems = k_sel * n_tok * d_model
+        if n_elems == 0 or n_elems > self._MAX_CAP_ELEMS:
+            raw_np = np.empty((k_sel, n_tok, d_model), dtype=np.float32)
+            for j, layer in enumerate(layer_indices):
+                raw_np[j] = seqs.data[layer, tok_a:tok_b, :]
+            return torch.as_tensor(raw_np, dtype=torch.float32, device=device)
+        if self._buf is None or self._buf.numel() < n_elems:
+            self._buf = torch.empty(
+                n_elems, dtype=torch.float32, pin_memory=True
+            )
+        view = self._buf[:n_elems].view(k_sel, n_tok, d_model)
+        view_np = view.numpy()
+        for j, layer in enumerate(layer_indices):
+            view_np[j] = seqs.data[layer, tok_a:tok_b, :]
+        return view.to(device=device, non_blocking=False)
+
+
+_PINNED_STAGING = _PinnedStagingBuffer()
+
+
+def _pad_single_layer_from_unpadded(
+    raw_rows_t: torch.Tensor,
+    lengths: IntArray,
+    mask_np: np.ndarray,
+    mean_t: torch.Tensor,
+    inv_rms_t: torch.Tensor,
+    device: torch.device,
+) -> ChunkTensors:
+    """Scatters unpadded `(n_tok, d)` into `(B, T_max, d)` and standardizes."""
+    m_t = torch.as_tensor(mask_np, dtype=torch.bool, device=device)
+    l_t = torch.as_tensor(lengths, dtype=torch.int64, device=device)
+    x_t = torch.zeros(
+        (*mask_np.shape, int(raw_rows_t.shape[-1])),
+        dtype=torch.float32,
+        device=device,
+    )
+    x_t[m_t] = raw_rows_t
+    x_t.sub_(mean_t).mul_(inv_rms_t)
+    x_t.masked_fill_(~m_t.unsqueeze(-1), 0.0)
+    return x_t, m_t, l_t
+
+
+def _pad_selected_layers_from_unpadded(
+    raw_layers_t: torch.Tensor,
+    lengths: IntArray,
+    mask_np: np.ndarray,
+    mean_cat: torch.Tensor,
+    inv_rms_cat: torch.Tensor,
+    device: torch.device,
+) -> ChunkTensors:
+    """Scatters unpadded `(k_sel, n_tok, d)` into `(B, T_max, k_sel*d)`."""
+    k_sel, n_tok, d_model = raw_layers_t.shape
+    m_t = torch.as_tensor(mask_np, dtype=torch.bool, device=device)
+    l_t = torch.as_tensor(lengths, dtype=torch.int64, device=device)
+    x_t = torch.zeros(
+        (*mask_np.shape, int(k_sel * d_model)),
+        dtype=torch.float32,
+        device=device,
+    )
+    x_t[m_t] = raw_layers_t.permute(1, 0, 2).reshape(n_tok, k_sel * d_model)
+    x_t.sub_(mean_cat).mul_(inv_rms_cat)
+    x_t.masked_fill_(~m_t.unsqueeze(-1), 0.0)
+    return x_t, m_t, l_t
+
+
 def _pad_single_layer_chunk(
     seqs: TokenSequences,
     layer: int,
@@ -435,9 +556,16 @@ def _pad_single_layer_chunk(
 ) -> ChunkTensors:
     """Pads items `[start:end]` of one layer and standardizes on `device`."""
     lengths, mask_np = _chunk_lengths_and_mask(seqs, start, end)
-    x_np = np.zeros((*mask_np.shape, seqs.d_model), dtype=np.float32)
     tok_a = int(seqs.offsets[start])
     tok_b = int(seqs.offsets[end])
+    if device.type == "cuda":
+        raw_t = _PINNED_STAGING.stage_single_layer(
+            seqs, layer, tok_a, tok_b, device
+        )
+        return _pad_single_layer_from_unpadded(
+            raw_t, lengths, mask_np, mean_t, inv_rms_t, device
+        )
+    x_np = np.zeros((*mask_np.shape, seqs.d_model), dtype=np.float32)
     x_np[mask_np] = seqs.data[layer, tok_a:tok_b, :]
     x_t = torch.as_tensor(x_np, dtype=torch.float32, device=device)
     m_t = torch.as_tensor(mask_np, dtype=torch.bool, device=device)
@@ -460,9 +588,16 @@ def _pad_selected_layers_chunk(
     d_model = seqs.d_model
     k_sel = len(layer_indices)
     lengths, mask_np = _chunk_lengths_and_mask(seqs, start, end)
-    x_np = np.zeros((*mask_np.shape, k_sel * d_model), dtype=np.float32)
     tok_a = int(seqs.offsets[start])
     tok_b = int(seqs.offsets[end])
+    if device.type == "cuda":
+        raw_t = _PINNED_STAGING.stage_selected_layers(
+            seqs, layer_indices, tok_a, tok_b, device
+        )
+        return _pad_selected_layers_from_unpadded(
+            raw_t, lengths, mask_np, mean_cat, inv_rms_cat, device
+        )
+    x_np = np.zeros((*mask_np.shape, k_sel * d_model), dtype=np.float32)
     for j, layer in enumerate(layer_indices):
         c0 = j * d_model
         x_np[mask_np, c0 : c0 + d_model] = seqs.data[layer, tok_a:tok_b, :]
@@ -493,6 +628,116 @@ def _selected_std_vectors(
     return (
         torch.as_tensor(mean_np, dtype=torch.float32, device=device),
         torch.as_tensor(inv_rms_np, dtype=torch.float32, device=device),
+    )
+
+
+AnchorLRResult = tuple[
+    Float64Array,
+    Float64Array,
+    Float64Array,
+    Float64Array,
+    Float64Array,
+    Float64Array,
+]
+
+
+def _validate_train_mean(
+    train_mean: Float64Array, train_seqs: TokenSequences
+) -> Float64Array:
+    """Validates precomputed `train_mean` shape and float64 dtype."""
+    expected = (train_seqs.n_layers, train_seqs.n_items, train_seqs.d_model)
+    if train_mean.dtype != np.float64 or train_mean.shape != expected:
+        raise ValueError(
+            f"train_mean must be float64 of shape {expected}, got "
+            f"{train_mean.dtype} {train_mean.shape}"
+        )
+    return train_mean
+
+
+def _validate_train_last(
+    train_last: Float32Array, train_seqs: TokenSequences
+) -> Float32Array:
+    """Validates precomputed `train_last` shape and float32 dtype."""
+    expected = (train_seqs.n_layers, train_seqs.n_items, train_seqs.d_model)
+    if train_last.dtype != np.float32 or train_last.shape != expected:
+        raise ValueError(
+            f"train_last must be float32 of shape {expected}, got "
+            f"{train_last.dtype} {train_last.shape}"
+        )
+    return train_last
+
+
+def precompute_anchor_lr(
+    train_seqs: TokenSequences,
+    labels: IntArray,
+    select_seqs: TokenSequences,
+    select_labels: IntArray,
+    *,
+    n_train_renderings: int = 1,
+    n_sel_conditions: int = 1,
+    basis: OrthogonalBasis | None = None,
+    lambdas: Sequence[float] = LAMBDAS,
+    device: str = "cpu",
+    layer_chunk: int | None = None,
+    standardizer: LayerStandardizer | None = None,
+    train_last: Float32Array | None = None,
+) -> AnchorLRResult:
+    """Fits per-layer anchor-token L2 LR once for reuse across readers.
+
+    Args:
+        train_seqs: Training token sequences.
+        labels: Binary training text labels `(n_train,)`.
+        select_seqs: Selection token sequences.
+        select_labels: Binary selection text labels `(n_sel,)`.
+        n_train_renderings: Renderings per training text.
+        n_sel_conditions: Conditions per selection text.
+        basis: Optional per-layer orthogonal projection basis.
+        lambdas: L2 penalty grid.
+        device: Torch device.
+        layer_chunk: Optional maximum layers solved simultaneously.
+        standardizer: Optional precomputed clean-training `LayerStandardizer`.
+        train_last: Optional precomputed `train_seqs.last_tokens_f32()`.
+
+    Returns:
+        Tuple `(w_best, b_best, lam_best, crit_best, tr_scores, sel_scores)`.
+    """
+    y_tr, y_sel = _check_seq_inputs(
+        train_seqs,
+        labels,
+        select_seqs,
+        select_labels,
+        n_train_renderings,
+        n_sel_conditions,
+        (),
+    )
+    std = (
+        _fit_clean_standardizer(train_seqs, n_train_renderings)
+        if standardizer is None
+        else _validate_standardizer(
+            standardizer, train_seqs.n_layers, train_seqs.d_model
+        )
+    )
+    if train_last is None:
+        tr_last = train_seqs.last_tokens()
+    else:
+        tr_last = np.array(
+            _validate_train_last(train_last, train_seqs), dtype=np.float64
+        )
+    _transform_array_inplace(std, tr_last)
+    sel_last = _transform_array_inplace(std, select_seqs.last_tokens())
+    if basis is not None:
+        _project_array_inplace(basis, tr_last)
+        _project_array_inplace(basis, sel_last)
+    row_y = np.repeat(y_tr, n_train_renderings)
+    return _fit_per_layer_anchor_lr(
+        tr_last,
+        row_y,
+        sel_last,
+        y_sel,
+        n_sel_conditions,
+        lambdas,
+        device,
+        layer_chunk=layer_chunk,
     )
 
 
@@ -561,6 +806,7 @@ def fit_l2_lr(
     lambdas: Sequence[float] = LAMBDAS,
     device: str = "cpu",
     standardizer: LayerStandardizer | None = None,
+    anchor_lr: AnchorLRResult | None = None,
 ) -> ComparatorFit:
     """Fits single-layer anchor-token L2 logistic regression (`B3`/`Ref`/`LS`).
 
@@ -576,6 +822,7 @@ def fit_l2_lr(
         lambdas: L2 penalty grid.
         device: Torch device.
         standardizer: Optional precomputed clean-training `LayerStandardizer`.
+        anchor_lr: Optional precomputed result from `precompute_anchor_lr`.
 
     Returns:
         Fitted `ComparatorFit` named `"l2_lr"`.
@@ -589,26 +836,36 @@ def fit_l2_lr(
         n_sel_conditions,
         reports,
     )
-    std, _, tr_last, sel_last = _standardize_last_tokens(
-        train_seqs,
-        select_seqs,
-        n_train_renderings,
-        basis,
-        standardizer=standardizer,
-    )
-    row_y = np.repeat(y_tr, n_train_renderings)
-    w_best, b_best, lam_best, crit_best, _, sel_scores = (
-        _fit_per_layer_anchor_lr(
-            tr_last,
-            row_y,
-            sel_last,
-            y_sel,
-            n_sel_conditions,
-            lambdas,
-            device,
+    if anchor_lr is None:
+        std, _, tr_last, sel_last = _standardize_last_tokens(
+            train_seqs,
+            select_seqs,
+            n_train_renderings,
+            basis,
+            standardizer=standardizer,
         )
-    )
-    del tr_last
+        row_y = np.repeat(y_tr, n_train_renderings)
+        w_best, b_best, lam_best, crit_best, _, sel_scores = (
+            _fit_per_layer_anchor_lr(
+                tr_last,
+                row_y,
+                sel_last,
+                y_sel,
+                n_sel_conditions,
+                lambdas,
+                device,
+            )
+        )
+        del tr_last
+    else:
+        std = (
+            _fit_clean_standardizer(train_seqs, n_train_renderings)
+            if standardizer is None
+            else _validate_standardizer(
+                standardizer, train_seqs.n_layers, train_seqs.d_model
+            )
+        )
+        w_best, b_best, lam_best, crit_best, _, sel_scores = anchor_lr
     layer = pick_layer(crit_best, lam_best)
     w_raw, b_raw = _fold_single_layer(
         std, basis, layer, w_best[layer], float(b_best[layer])
@@ -766,6 +1023,7 @@ def fit_layer_mix(
     lambdas: Sequence[float] = LAMBDAS,
     device: str = "cpu",
     standardizer: LayerStandardizer | None = None,
+    anchor_lr: AnchorLRResult | None = None,
 ) -> ComparatorFit:
     """Fits `LayerMix` (EMNLP 2026): top-5 contiguous L2 LR equal average.
 
@@ -782,6 +1040,7 @@ def fit_layer_mix(
         lambdas: Per-layer L2 penalty grid.
         device: Torch device.
         standardizer: Optional precomputed clean-training `LayerStandardizer`.
+        anchor_lr: Optional precomputed result from `precompute_anchor_lr`.
 
     Returns:
         Fitted `ComparatorFit` named `"layer_mix"`.
@@ -795,26 +1054,36 @@ def fit_layer_mix(
         n_sel_conditions,
         reports,
     )
-    std, _, tr_last, sel_last = _standardize_last_tokens(
-        train_seqs,
-        select_seqs,
-        n_train_renderings,
-        basis,
-        standardizer=standardizer,
-    )
-    row_y = np.repeat(y_tr, n_train_renderings)
-    w_best, b_best, lam_best, crit_best, tr_scores, sel_scores = (
-        _fit_per_layer_anchor_lr(
-            tr_last,
-            row_y,
-            sel_last,
-            y_sel,
-            n_sel_conditions,
-            lambdas,
-            device,
+    if anchor_lr is None:
+        std, _, tr_last, sel_last = _standardize_last_tokens(
+            train_seqs,
+            select_seqs,
+            n_train_renderings,
+            basis,
+            standardizer=standardizer,
         )
-    )
-    del tr_last
+        row_y = np.repeat(y_tr, n_train_renderings)
+        w_best, b_best, lam_best, crit_best, tr_scores, sel_scores = (
+            _fit_per_layer_anchor_lr(
+                tr_last,
+                row_y,
+                sel_last,
+                y_sel,
+                n_sel_conditions,
+                lambdas,
+                device,
+            )
+        )
+        del tr_last
+    else:
+        std = (
+            _fit_clean_standardizer(train_seqs, n_train_renderings)
+            if standardizer is None
+            else _validate_standardizer(
+                standardizer, train_seqs.n_layers, train_seqs.d_model
+            )
+        )
+        w_best, b_best, lam_best, crit_best, tr_scores, sel_scores = anchor_lr
     n_layers = train_seqs.n_layers
     k_win = min(window, n_layers)
     best_start = max(
@@ -859,6 +1128,7 @@ def fit_hallutracer(
     lambdas: Sequence[float] = LAMBDAS,
     device: str = "cpu",
     standardizer: LayerStandardizer | None = None,
+    anchor_lr: AnchorLRResult | None = None,
 ) -> ComparatorFit:
     """Fits `HalluTracer` (2026): equal all-layer average of standardized LR.
 
@@ -874,6 +1144,7 @@ def fit_hallutracer(
         lambdas: Per-layer L2 penalty grid.
         device: Torch device.
         standardizer: Optional precomputed clean-training `LayerStandardizer`.
+        anchor_lr: Optional precomputed result from `precompute_anchor_lr`.
 
     Returns:
         Fitted `ComparatorFit` named `"hallutracer"`.
@@ -887,26 +1158,36 @@ def fit_hallutracer(
         n_sel_conditions,
         reports,
     )
-    std, _, tr_last, sel_last = _standardize_last_tokens(
-        train_seqs,
-        select_seqs,
-        n_train_renderings,
-        basis,
-        standardizer=standardizer,
-    )
-    row_y = np.repeat(y_tr, n_train_renderings)
-    w_best, b_best, lam_best, _, tr_scores, sel_scores = (
-        _fit_per_layer_anchor_lr(
-            tr_last,
-            row_y,
-            sel_last,
-            y_sel,
-            n_sel_conditions,
-            lambdas,
-            device,
+    if anchor_lr is None:
+        std, _, tr_last, sel_last = _standardize_last_tokens(
+            train_seqs,
+            select_seqs,
+            n_train_renderings,
+            basis,
+            standardizer=standardizer,
         )
-    )
-    del tr_last
+        row_y = np.repeat(y_tr, n_train_renderings)
+        w_best, b_best, lam_best, _, tr_scores, sel_scores = (
+            _fit_per_layer_anchor_lr(
+                tr_last,
+                row_y,
+                sel_last,
+                y_sel,
+                n_sel_conditions,
+                lambdas,
+                device,
+            )
+        )
+        del tr_last
+    else:
+        std = (
+            _fit_clean_standardizer(train_seqs, n_train_renderings)
+            if standardizer is None
+            else _validate_standardizer(
+                standardizer, train_seqs.n_layers, train_seqs.d_model
+            )
+        )
+        w_best, b_best, lam_best, _, tr_scores, sel_scores = anchor_lr
     means, scales = _layer_logit_stats(tr_scores)
     sel_std = (sel_scores - means[:, None, None]) / scales[:, None, None]
     sel_avg = sel_std.mean(axis=0)
@@ -945,6 +1226,8 @@ def fit_logistic_stack(
     device: str = "cpu",
     standardizer: LayerStandardizer | None = None,
     fold_standardizers: Sequence[LayerStandardizer] | None = None,
+    anchor_lr: AnchorLRResult | None = None,
+    train_last: Float32Array | None = None,
 ) -> ComparatorFit:
     """Fits `logistic + stack_lr` (Nordby et al. 2026) at the anchor token.
 
@@ -962,11 +1245,13 @@ def fit_logistic_stack(
         n_folds: Cross-fitting fold count.
         fold_seed: Seed for `cluster_pair_folds`.
         layer_chunk: Optional maximum layers solved simultaneously per chunk.
-            When None, adapts to keep each chunk within `LOGISTIC_CHUNK_BYTES`.
+            When None, adapts to keep each chunk within the device chunk budget.
         device: Torch device.
         standardizer: Optional precomputed clean-training `LayerStandardizer`.
         fold_standardizers: Optional precomputed per-fold clean-training
             `LayerStandardizer`s matching `cluster_pair_folds` order.
+        anchor_lr: Optional precomputed result from `precompute_anchor_lr`.
+        train_last: Optional precomputed `train_seqs.last_tokens_f32()`.
 
     Returns:
         Fitted `ComparatorFit` named `"logistic_stack"`.
@@ -985,26 +1270,41 @@ def fit_logistic_stack(
     )
     if layer_chunk is not None and layer_chunk < 1:
         raise ValueError(f"layer_chunk must be >= 1, got {layer_chunk}")
-    std, raw_tr_last, tr_last, sel_last = _standardize_last_tokens(
-        train_seqs,
-        select_seqs,
-        n_train_renderings,
-        return_raw=True,
-        standardizer=standardizer,
-    )
-    assert raw_tr_last is not None
     row_y = np.repeat(y_tr, n_train_renderings)
-    w_best, b_best, lam_best, _, _, sel_layer = _fit_per_layer_anchor_lr(
-        tr_last,
-        row_y,
-        sel_last,
-        y_sel,
-        n_sel_conditions,
-        lambdas,
-        device,
-        layer_chunk=layer_chunk,
-    )
-    del tr_last
+    if anchor_lr is None:
+        std, raw_tr_last, tr_last, sel_last = _standardize_last_tokens(
+            train_seqs,
+            select_seqs,
+            n_train_renderings,
+            return_raw=True,
+            standardizer=standardizer,
+        )
+        assert raw_tr_last is not None
+        w_best, b_best, lam_best, _, _, sel_layer = _fit_per_layer_anchor_lr(
+            tr_last,
+            row_y,
+            sel_last,
+            y_sel,
+            n_sel_conditions,
+            lambdas,
+            device,
+            layer_chunk=layer_chunk,
+        )
+        del tr_last
+    else:
+        std = (
+            _fit_clean_standardizer(train_seqs, n_train_renderings)
+            if standardizer is None
+            else _validate_standardizer(
+                standardizer, train_seqs.n_layers, train_seqs.d_model
+            )
+        )
+        raw_tr_last = (
+            train_seqs.last_tokens_f32()
+            if train_last is None
+            else _validate_train_last(train_last, train_seqs)
+        )
+        w_best, b_best, lam_best, _, _, sel_layer = anchor_lr
 
     n_layers = train_seqs.n_layers
     d_model = train_seqs.d_model
@@ -1028,8 +1328,8 @@ def fit_logistic_stack(
             held_t[:, None] * n_train_renderings + offsets[None, :]
         ).ravel()
         f_std = fold_stds[fold_idx]
-        eff_chunk = _resolve_layer_chunk(
-            n_layers, int(fit_r.size), d_model, 8, layer_chunk
+        eff_chunk = _resolve_device_layer_chunk(
+            n_layers, int(fit_r.size), d_model, device, layer_chunk
         )
         for c_start in range(0, n_layers, eff_chunk):
             c_end = min(c_start + eff_chunk, n_layers)
@@ -1186,6 +1486,25 @@ def _train_torch_probe_chunked(
         sched.step()
 
 
+def _make_sel_chunk_loader(
+    select_seqs: TokenSequences,
+    load_sel: Callable[[TokenSequences, int, int], ChunkTensors],
+    train_chunks: _EpochChunkCache,
+) -> Callable[[TokenSequences, int, int], ChunkTensors]:
+    """Wraps `load_sel` in an `_EpochChunkCache` using remaining budget."""
+    budget = max(0, int(PROBE_CHUNK_CACHE_BYTES) - train_chunks.used_bytes)
+
+    def _load(start: int, end: int) -> ChunkTensors:
+        return load_sel(select_seqs, start, end)
+
+    cache = _EpochChunkCache(_load, budget=budget)
+
+    def _cached(_seqs: TokenSequences, start: int, end: int) -> ChunkTensors:
+        return cache(start, end)
+
+    return _cached
+
+
 def _score_torch_probe_chunked(
     seqs: TokenSequences,
     chunk_size: int,
@@ -1196,24 +1515,12 @@ def _score_torch_probe_chunked(
     forward_chunk: Callable[
         [torch.Tensor, torch.Tensor, torch.Tensor], torch.Tensor
     ],
-    cached_single: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = (
-        None
-    ),
 ) -> Float64Array:
     """Scores `seqs` chunk-by-chunk under `torch.inference_mode()`."""
     if chunk_size < 1:
         raise ValueError(f"chunk_size must be >= 1, got {chunk_size}")
     out = np.empty(seqs.n_items, dtype=np.float64)
     with torch.inference_mode():
-        if cached_single is not None:
-            out[:] = (
-                forward_chunk(*cached_single)
-                .detach()
-                .cpu()
-                .numpy()
-                .astype(np.float64)
-            )
-            return out
         for start in range(0, seqs.n_items, chunk_size):
             end = min(start + chunk_size, seqs.n_items)
             x_c, m_c, l_c = chunk_loader(seqs, start, end)
@@ -1244,6 +1551,7 @@ def fit_attention_probe(
     device: str = "cpu",
     layer_offset: int = 0,
     standardizer: LayerStandardizer | None = None,
+    train_mean: Float64Array | None = None,
 ) -> ComparatorFit:
     """Fits single-layer softmax `Attention Probe` (McKenzie et al. 2025).
 
@@ -1264,6 +1572,7 @@ def fit_attention_probe(
         device: Torch device.
         layer_offset: Starting 0-based global layer index of `train_seqs`.
         standardizer: Optional precomputed `LayerStandardizer` for `train_seqs`.
+        train_mean: Optional precomputed `train_seqs.mean_tokens()`.
 
     Returns:
         Fitted `ComparatorFit` named `"attention_probe"`.
@@ -1299,7 +1608,12 @@ def fit_attention_probe(
 
     # Mean-token L2 LR provides a non-zero initial value head so queries get
     # immediate non-zero gradients instead of stalling at the zero saddle.
-    tr_mean_std = _transform_array_inplace(std, train_seqs.mean_tokens())
+    raw_mean = (
+        train_seqs.mean_tokens()
+        if train_mean is None
+        else _validate_train_mean(train_mean, train_seqs).copy()
+    )
+    tr_mean_std = _transform_array_inplace(std, raw_mean)
     init_w, init_b = fit_l2_logistic_weights(
         tr_mean_std, row_y, (1e-2,), per_layer=False, device=device
     )
@@ -1314,7 +1628,7 @@ def fit_attention_probe(
         b_val: torch.Tensor,
     ) -> torch.Tensor:
         del lengths
-        x64 = x.to(torch.float64)
+        x64 = x if x.dtype == torch.float64 else x.to(torch.float64)
         q_logits = torch.einsum("btd,d->bt", x64, q_vec).masked_fill(
             ~mask, float("-inf")
         )
@@ -1347,9 +1661,10 @@ def fit_attention_probe(
             m_t: torch.Tensor = mean_t,
             ir_t: torch.Tensor = inv_rms_t,
         ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-            return _pad_single_layer_chunk(
+            x_f32, m_c, l_c = _pad_single_layer_chunk(
                 train_seqs, lyr, start, end, m_t, ir_t, dev
             )
+            return x_f32.to(torch.float64), m_c, l_c
 
         def load_sel(
             seqs: TokenSequences,
@@ -1359,16 +1674,15 @@ def fit_attention_probe(
             m_t: torch.Tensor = mean_t,
             ir_t: torch.Tensor = inv_rms_t,
         ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-            return _pad_single_layer_chunk(
+            x_f32, m_c, l_c = _pad_single_layer_chunk(
                 seqs, g_lyr, start, end, m_t, ir_t, dev
             )
+            return x_f32.to(torch.float64), m_c, l_c
 
         train_chunks = _EpochChunkCache(load_train)
-        sel_cached = (
-            load_sel(select_seqs, 0, select_seqs.n_items)
-            if select_seqs.n_items <= chunk_size
-            else None
-        )
+        sel_loader: (
+            Callable[[TokenSequences, int, int], ChunkTensors] | None
+        ) = None
 
         for lam in lam_arr:
             q = torch.zeros(d_model, dtype=torch.float64, device=dev)
@@ -1395,12 +1709,15 @@ def fit_attention_probe(
                 lr=lr,
                 l2_params=(q, v),
             )
+            if sel_loader is None:
+                sel_loader = _make_sel_chunk_loader(
+                    select_seqs, load_sel, train_chunks
+                )
             s_sel = _score_torch_probe_chunked(
                 select_seqs,
                 chunk_size,
-                load_sel,
+                sel_loader,
                 fwd_cur,
-                cached_single=sel_cached,
             ).reshape(y_sel.size, n_sel_conditions)
             crit = float(worst_condition_auroc(s_sel[None], y_sel)[0])
             if (crit > best_crit + SLACK) or (
@@ -1579,11 +1896,9 @@ def fit_multimax(
             )
 
         train_chunks = _EpochChunkCache(load_train)
-        sel_cached = (
-            load_sel(select_seqs, 0, select_seqs.n_items)
-            if select_seqs.n_items <= chunk_size
-            else None
-        )
+        sel_loader: (
+            Callable[[TokenSequences, int, int], ChunkTensors] | None
+        ) = None
 
         for lam in lam_arr:
             gen = torch.Generator(device=dev)
@@ -1612,12 +1927,15 @@ def fit_multimax(
                 lr=lr,
                 l2_params=(w1, vh),
             )
+            if sel_loader is None:
+                sel_loader = _make_sel_chunk_loader(
+                    select_seqs, load_sel, train_chunks
+                )
             s_sel = _score_torch_probe_chunked(
                 select_seqs,
                 chunk_size,
-                load_sel,
+                sel_loader,
                 fwd_cur,
-                cached_single=sel_cached,
             ).reshape(y_sel.size, n_sel_conditions)
             crit = float(worst_condition_auroc(s_sel[None], y_sel)[0])
             if (crit > best_crit + SLACK) or (
@@ -1824,11 +2142,9 @@ def fit_rolling_mean_attention(
             )
 
         train_chunks = _EpochChunkCache(load_train)
-        sel_cached = (
-            load_sel(select_seqs, 0, select_seqs.n_items)
-            if select_seqs.n_items <= chunk_size
-            else None
-        )
+        sel_loader: (
+            Callable[[TokenSequences, int, int], ChunkTensors] | None
+        ) = None
 
         for lam in lam_arr:
             gen = torch.Generator(device=dev)
@@ -1861,12 +2177,15 @@ def fit_rolling_mean_attention(
                 lr=lr,
                 l2_params=(w1, qh, vh),
             )
+            if sel_loader is None:
+                sel_loader = _make_sel_chunk_loader(
+                    select_seqs, load_sel, train_chunks
+                )
             s_sel = _score_torch_probe_chunked(
                 select_seqs,
                 chunk_size,
-                load_sel,
+                sel_loader,
                 fwd_cur,
-                cached_single=sel_cached,
             ).reshape(y_sel.size, n_sel_conditions)
             crit = float(worst_condition_auroc(s_sel[None], y_sel)[0])
             if (crit > best_crit + SLACK) or (
@@ -2319,6 +2638,7 @@ def fit_goodfire_rolling_max(
     device: str = "cpu",
     layer_offset: int = 0,
     standardizer: LayerStandardizer | None = None,
+    train_mean: Float64Array | None = None,
 ) -> ComparatorFit:
     """Fits `Goodfire Rolling-Max` (Dec 2026): linear probe + W=16 rolling max.
 
@@ -2336,6 +2656,7 @@ def fit_goodfire_rolling_max(
         device: Torch device.
         layer_offset: Starting 0-based global layer index of `train_seqs`.
         standardizer: Optional precomputed `LayerStandardizer` for `train_seqs`.
+        train_mean: Optional precomputed `train_seqs.mean_tokens()`.
 
     Returns:
         Fitted `ComparatorFit` named `"goodfire_rolling_max"`.
@@ -2361,7 +2682,12 @@ def fit_goodfire_rolling_max(
     )
     row_y = np.repeat(y_tr, n_train_renderings)
     lam_arr = np.asarray(lambdas, dtype=np.float64)
-    tr_mean_std = _transform_array_inplace(std, train_seqs.mean_tokens())
+    raw_mean = (
+        train_seqs.mean_tokens()
+        if train_mean is None
+        else _validate_train_mean(train_mean, train_seqs).copy()
+    )
+    tr_mean_std = _transform_array_inplace(std, raw_mean)
     grid_w, grid_b = fit_l2_logistic_weights(
         tr_mean_std, row_y, lam_arr, per_layer=False, device=device
     )
@@ -2583,11 +2909,9 @@ def fit_goodfire_cov_span(
             )
 
         train_chunks = _EpochChunkCache(load_train)
-        sel_cached = (
-            load_sel(select_seqs, 0, select_seqs.n_items)
-            if select_seqs.n_items <= chunk_size
-            else None
-        )
+        sel_loader: (
+            Callable[[TokenSequences, int, int], ChunkTensors] | None
+        ) = None
 
         for lam in lam_arr:
             gen = torch.Generator(device=dev)
@@ -2639,12 +2963,15 @@ def fit_goodfire_cov_span(
                 lr=lr,
                 l2_params=(w_l, w_r, u1, u0),
             )
+            if sel_loader is None:
+                sel_loader = _make_sel_chunk_loader(
+                    select_seqs, load_sel, train_chunks
+                )
             s_sel = _score_torch_probe_chunked(
                 select_seqs,
                 chunk_size,
-                load_sel,
+                sel_loader,
                 fwd_cur,
-                cached_single=sel_cached,
             ).reshape(y_sel.size, n_sel_conditions)
             crit = float(worst_condition_auroc(s_sel[None], y_sel)[0])
             if (crit > best_crit + SLACK) or (
@@ -2917,11 +3244,7 @@ def fit_far_efc(
         )
 
     train_chunks = _EpochChunkCache(load_train_chunk)
-    sel_cached = (
-        load_eval_chunk(select_seqs, 0, select_seqs.n_items)
-        if select_seqs.n_items <= chunk_size
-        else None
-    )
+    sel_loader: Callable[[TokenSequences, int, int], ChunkTensors] | None = None
 
     best_crit = -np.inf
     best_lam = -np.inf
@@ -2980,12 +3303,15 @@ def fit_far_efc(
             lr=lr,
             l2_params=(w_proj, w_mean, p_fac, q_fac, c_fac),
         )
+        if sel_loader is None:
+            sel_loader = _make_sel_chunk_loader(
+                select_seqs, load_eval_chunk, train_chunks
+            )
         s_sel = _score_torch_probe_chunked(
             select_seqs,
             chunk_size,
-            load_eval_chunk,
+            sel_loader,
             fwd_cur,
-            cached_single=sel_cached,
         ).reshape(y_sel.size, n_sel_conditions)
         crit = float(worst_condition_auroc(s_sel[None], y_sel)[0])
         if (crit > best_crit + SLACK) or (

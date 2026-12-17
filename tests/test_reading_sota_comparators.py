@@ -2078,3 +2078,492 @@ def test_ema_max_chunk_cache_is_bit_identical_to_per_epoch_reload(
     assert np.array_equal(cached.layer_weights, reloaded.layer_weights)
     assert np.array_equal(cached.select_scores, reloaded.select_scores)
     assert np.array_equal(cached.report_scores[0], reloaded.report_scores[0])
+
+
+def test_unpadded_scatter_padding_helpers_match_cpu_reference_bit_exact() -> (
+    None
+):
+    tr_s, _, _, _, _, _, _, _ = _make_synthetic_dataset(
+        seed=73,
+        n_layers=4,
+        d_model=8,
+        n_train_pairs=6,
+        n_sel_pairs=2,
+        n_test_pairs=2,
+        n_renderings=1,
+        min_len=2,
+        max_len=15,
+    )
+    std = fit_layer_standardizer(tr_s)
+    dev = torch.device("cpu")
+    mean_t = torch.as_tensor(std.mean[2], dtype=torch.float32, device=dev)
+    inv_rms_t = torch.tensor(
+        1.0 / float(std.rms[2]), dtype=torch.float32, device=dev
+    )
+    ref_s = sota_comparators._pad_single_layer_chunk(
+        tr_s, 2, 1, 9, mean_t, inv_rms_t, dev
+    )
+    tok_a = int(tr_s.offsets[1])
+    tok_b = int(tr_s.offsets[9])
+    lengths, mask_np = sota_comparators._chunk_lengths_and_mask(tr_s, 1, 9)
+    raw_single = torch.as_tensor(
+        tr_s.data[2, tok_a:tok_b, :], dtype=torch.float32, device=dev
+    )
+    got_s = sota_comparators._pad_single_layer_from_unpadded(
+        raw_single, lengths, mask_np, mean_t, inv_rms_t, dev
+    )
+    for g, r in zip(got_s, ref_s, strict=True):
+        assert torch.equal(g, r)
+
+    layer_ids = (0, 2, 3)
+    mean_cat, inv_rms_cat = sota_comparators._selected_std_vectors(
+        std, layer_ids, tr_s.d_model, dev
+    )
+    ref_m = sota_comparators._pad_selected_layers_chunk(
+        tr_s, layer_ids, 1, 9, mean_cat, inv_rms_cat, dev
+    )
+    raw_sel = torch.as_tensor(
+        np.stack([tr_s.data[i, tok_a:tok_b, :] for i in layer_ids], axis=0),
+        dtype=torch.float32,
+        device=dev,
+    )
+    got_m = sota_comparators._pad_selected_layers_from_unpadded(
+        raw_sel, lengths, mask_np, mean_cat, inv_rms_cat, dev
+    )
+    for g, r in zip(got_m, ref_m, strict=True):
+        assert torch.equal(g, r)
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "attention_probe",
+        "multimax",
+        "rolling_mean_attention",
+        "goodfire_cov_span",
+        "far_efc",
+    ],
+)
+def test_selection_chunk_cache_loads_once_per_layer_and_is_bit_exact(
+    name: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert sota_comparators.PROBE_CHUNK_CACHE_BYTES == 12 * 1024**3
+    tr_s, tr_y, _, _, sel_s, sel_y, te_s, _ = _make_synthetic_dataset(
+        seed=79,
+        n_layers=2,
+        d_model=6,
+        n_train_pairs=6,
+        n_sel_pairs=6,
+        n_test_pairs=3,
+        n_renderings=1,
+        min_len=3,
+        max_len=11,
+    )
+    chunk_size = 5
+    assert sel_s.n_items > chunk_size
+    lambdas = (1e-3, 1e-2, 1e-1)
+    common = {
+        "n_sel_conditions": 2,
+        "reports": [(te_s, 2)],
+        "lambdas": lambdas,
+        "epochs": 3,
+        "seed": 11,
+        "chunk_size": chunk_size,
+    }
+    builders = {
+        "attention_probe": lambda: fit_attention_probe(
+            tr_s, tr_y, sel_s, sel_y, **common
+        ),
+        "multimax": lambda: fit_multimax(
+            tr_s, tr_y, sel_s, sel_y, mlp_width=8, n_heads=3, **common
+        ),
+        "rolling_mean_attention": lambda: fit_rolling_mean_attention(
+            tr_s, tr_y, sel_s, sel_y, mlp_width=8, n_heads=3, **common
+        ),
+        "goodfire_cov_span": lambda: fit_goodfire_cov_span(
+            tr_s, tr_y, sel_s, sel_y, rank=3, **common
+        ),
+        "far_efc": lambda: fit_far_efc(
+            tr_s, tr_y, sel_s, sel_y, d_proj=4, n_factors=4, **common
+        ),
+    }
+    build = builders[name]
+
+    sel_loads: dict[tuple[object, int, int], int] = {}
+    orig_single = sota_comparators._pad_single_layer_chunk
+    orig_selected = sota_comparators._pad_selected_layers_chunk
+
+    def spy_single(
+        seqs: TokenSequences,
+        layer: int,
+        start: int,
+        end: int,
+        mean_t: torch.Tensor,
+        inv_rms_t: torch.Tensor,
+        device: torch.device,
+    ) -> sota_comparators.ChunkTensors:
+        if seqs is sel_s:
+            key = (layer, start, end)
+            sel_loads[key] = sel_loads.get(key, 0) + 1
+        return orig_single(seqs, layer, start, end, mean_t, inv_rms_t, device)
+
+    def spy_selected(
+        seqs: TokenSequences,
+        layer_indices: tuple[int, ...],
+        start: int,
+        end: int,
+        mean_cat: torch.Tensor,
+        inv_rms_cat: torch.Tensor,
+        device: torch.device,
+    ) -> sota_comparators.ChunkTensors:
+        if seqs is sel_s:
+            key = (tuple(layer_indices), start, end)
+            sel_loads[key] = sel_loads.get(key, 0) + 1
+        return orig_selected(
+            seqs, layer_indices, start, end, mean_cat, inv_rms_cat, device
+        )
+
+    monkeypatch.setattr(sota_comparators, "_pad_single_layer_chunk", spy_single)
+    monkeypatch.setattr(
+        sota_comparators, "_pad_selected_layers_chunk", spy_selected
+    )
+
+    cached = build()
+    cached_sel_loads = dict(sel_loads)
+    sel_loads.clear()
+    monkeypatch.setattr(sota_comparators, "PROBE_CHUNK_CACHE_BYTES", 0)
+    reloaded = build()
+
+    assert cached_sel_loads
+    assert all(n == 1 for n in cached_sel_loads.values()), cached_sel_loads
+    assert all(n == len(lambdas) for n in sel_loads.values()), sel_loads
+    assert cached.params == reloaded.params
+    assert cached.criterion == reloaded.criterion
+    assert np.array_equal(cached.select_scores, reloaded.select_scores)
+    assert np.array_equal(cached.report_scores[0], reloaded.report_scores[0])
+
+
+def test_attention_probe_caches_float64_chunks_bit_exact(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tr_s, tr_y, _, _, sel_s, sel_y, te_s, _ = _make_synthetic_dataset(
+        seed=83,
+        n_layers=2,
+        d_model=6,
+        n_train_pairs=6,
+        n_sel_pairs=4,
+        n_test_pairs=3,
+        n_renderings=1,
+        min_len=3,
+        max_len=10,
+    )
+    seen_dtypes: list[torch.dtype] = []
+    orig_train = sota_comparators._train_torch_probe_chunked
+
+    def spy_train(
+        n_items: int,
+        chunk_size: int,
+        chunk_loader: object,
+        *args: object,
+        **kwargs: object,
+    ) -> None:
+        def wrapped_loader(a: int, b: int) -> sota_comparators.ChunkTensors:
+            chunk = chunk_loader(a, b)  # type: ignore[operator]
+            seen_dtypes.append(chunk[0].dtype)
+            return chunk
+
+        orig_train(n_items, chunk_size, wrapped_loader, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(
+        sota_comparators, "_train_torch_probe_chunked", spy_train
+    )
+    got = fit_attention_probe(
+        tr_s,
+        tr_y,
+        sel_s,
+        sel_y,
+        n_sel_conditions=2,
+        reports=[(te_s, 2)],
+        lambdas=(1e-3, 1e-1),
+        epochs=3,
+        chunk_size=5,
+    )
+    assert seen_dtypes
+    assert all(dt == torch.float64 for dt in seen_dtypes)
+
+    monkeypatch.setattr(sota_comparators, "PROBE_CHUNK_CACHE_BYTES", 0)
+    ref = fit_attention_probe(
+        tr_s,
+        tr_y,
+        sel_s,
+        sel_y,
+        n_sel_conditions=2,
+        reports=[(te_s, 2)],
+        lambdas=(1e-3, 1e-1),
+        epochs=3,
+        chunk_size=5,
+    )
+    assert got.params == ref.params
+    assert got.criterion == ref.criterion
+    assert np.array_equal(got.select_scores, ref.select_scores)
+    assert np.array_equal(got.report_scores[0], ref.report_scores[0])
+
+
+def test_precomputed_train_mean_matches_exact_for_attention_and_goodfire(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tr_s, tr_y, _, _, sel_s, sel_y, te_s, _ = _make_synthetic_dataset(
+        seed=89,
+        n_layers=2,
+        d_model=6,
+        n_train_pairs=6,
+        n_sel_pairs=4,
+        n_test_pairs=3,
+        n_renderings=2,
+        min_len=3,
+        max_len=12,
+    )
+    std = fit_layer_standardizer(tr_s, np.arange(0, tr_s.n_items, 2))
+    tr_mean = tr_s.mean_tokens()
+    tr_mean_copy = tr_mean.copy()
+
+    ref_attn = fit_attention_probe(
+        tr_s,
+        tr_y,
+        sel_s,
+        sel_y,
+        n_train_renderings=2,
+        n_sel_conditions=2,
+        reports=[(te_s, 2)],
+        lambdas=(1e-3, 1e-1),
+        epochs=3,
+        chunk_size=5,
+        standardizer=std,
+    )
+    ref_gf = fit_goodfire_rolling_max(
+        tr_s,
+        tr_y,
+        sel_s,
+        sel_y,
+        n_train_renderings=2,
+        n_sel_conditions=2,
+        reports=[(te_s, 2)],
+        lambdas=(1e-3, 1e-1),
+        standardizer=std,
+    )
+
+    def refuse_mean(*args: object, **kwargs: object) -> None:
+        raise AssertionError("mean_tokens recomputed despite train_mean")
+
+    monkeypatch.setattr(TokenSequences, "mean_tokens", refuse_mean)
+    got_attn = fit_attention_probe(
+        tr_s,
+        tr_y,
+        sel_s,
+        sel_y,
+        n_train_renderings=2,
+        n_sel_conditions=2,
+        reports=[(te_s, 2)],
+        lambdas=(1e-3, 1e-1),
+        epochs=3,
+        chunk_size=5,
+        standardizer=std,
+        train_mean=tr_mean,
+    )
+    got_gf = fit_goodfire_rolling_max(
+        tr_s,
+        tr_y,
+        sel_s,
+        sel_y,
+        n_train_renderings=2,
+        n_sel_conditions=2,
+        reports=[(te_s, 2)],
+        lambdas=(1e-3, 1e-1),
+        standardizer=std,
+        train_mean=tr_mean,
+    )
+
+    assert np.array_equal(tr_mean, tr_mean_copy)
+    assert got_attn.params == ref_attn.params
+    assert got_attn.criterion == ref_attn.criterion
+    assert np.array_equal(got_attn.select_scores, ref_attn.select_scores)
+    assert np.array_equal(got_attn.report_scores[0], ref_attn.report_scores[0])
+    assert got_gf.params == ref_gf.params
+    assert got_gf.criterion == ref_gf.criterion
+    assert np.array_equal(got_gf.select_scores, ref_gf.select_scores)
+    assert np.array_equal(got_gf.report_scores[0], ref_gf.report_scores[0])
+
+    with pytest.raises(ValueError, match="train_mean"):
+        fit_attention_probe(
+            tr_s,
+            tr_y,
+            sel_s,
+            sel_y,
+            n_train_renderings=2,
+            n_sel_conditions=2,
+            train_mean=tr_mean.astype(np.float32),
+        )
+    with pytest.raises(ValueError, match="train_mean"):
+        fit_goodfire_rolling_max(
+            tr_s,
+            tr_y,
+            sel_s,
+            sel_y,
+            n_train_renderings=2,
+            n_sel_conditions=2,
+            train_mean=tr_mean[:, :-1, :],
+        )
+
+
+def test_precomputed_anchor_lr_matches_exact_across_anchor_readers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tr_s, tr_y, tr_p, tr_texts, sel_s, sel_y, te_s, _ = _make_synthetic_dataset(
+        seed=97,
+        n_layers=3,
+        d_model=6,
+        n_train_pairs=8,
+        n_sel_pairs=4,
+        n_test_pairs=4,
+        n_renderings=2,
+        min_len=2,
+        max_len=10,
+    )
+    std = fit_layer_standardizer(tr_s, np.arange(0, tr_s.n_items, 2))
+    tr_last = tr_s.last_tokens_f32()
+    lams = (1e-3, 1e-2, 1e-1)
+
+    ref_lr = fit_l2_lr(
+        tr_s,
+        tr_y,
+        sel_s,
+        sel_y,
+        n_train_renderings=2,
+        n_sel_conditions=2,
+        reports=[(te_s, 2)],
+        lambdas=lams,
+        standardizer=std,
+    )
+    ref_lm = fit_layer_mix(
+        tr_s,
+        tr_y,
+        sel_s,
+        sel_y,
+        n_train_renderings=2,
+        n_sel_conditions=2,
+        reports=[(te_s, 2)],
+        lambdas=lams,
+        standardizer=std,
+    )
+    ref_ht = fit_hallutracer(
+        tr_s,
+        tr_y,
+        sel_s,
+        sel_y,
+        n_train_renderings=2,
+        n_sel_conditions=2,
+        reports=[(te_s, 2)],
+        lambdas=lams,
+        standardizer=std,
+    )
+    ref_ls = fit_logistic_stack(
+        tr_s,
+        tr_y,
+        tr_p,
+        tr_texts,
+        sel_s,
+        sel_y,
+        n_train_renderings=2,
+        n_sel_conditions=2,
+        reports=[(te_s, 2)],
+        lambdas=lams,
+        n_folds=3,
+        fold_seed=5,
+        standardizer=std,
+    )
+
+    anchor = sota_comparators.precompute_anchor_lr(
+        tr_s,
+        tr_y,
+        sel_s,
+        sel_y,
+        n_train_renderings=2,
+        n_sel_conditions=2,
+        lambdas=lams,
+        standardizer=std,
+        train_last=tr_last,
+    )
+
+    def refuse_anchor(*args: object, **kwargs: object) -> None:
+        raise AssertionError("_fit_per_layer_anchor_lr recomputed")
+
+    monkeypatch.setattr(
+        sota_comparators, "_fit_per_layer_anchor_lr", refuse_anchor
+    )
+    got_lr = fit_l2_lr(
+        tr_s,
+        tr_y,
+        sel_s,
+        sel_y,
+        n_train_renderings=2,
+        n_sel_conditions=2,
+        reports=[(te_s, 2)],
+        lambdas=lams,
+        standardizer=std,
+        anchor_lr=anchor,
+    )
+    got_lm = fit_layer_mix(
+        tr_s,
+        tr_y,
+        sel_s,
+        sel_y,
+        n_train_renderings=2,
+        n_sel_conditions=2,
+        reports=[(te_s, 2)],
+        lambdas=lams,
+        standardizer=std,
+        anchor_lr=anchor,
+    )
+    got_ht = fit_hallutracer(
+        tr_s,
+        tr_y,
+        sel_s,
+        sel_y,
+        n_train_renderings=2,
+        n_sel_conditions=2,
+        reports=[(te_s, 2)],
+        lambdas=lams,
+        standardizer=std,
+        anchor_lr=anchor,
+    )
+    got_ls = fit_logistic_stack(
+        tr_s,
+        tr_y,
+        tr_p,
+        tr_texts,
+        sel_s,
+        sel_y,
+        n_train_renderings=2,
+        n_sel_conditions=2,
+        reports=[(te_s, 2)],
+        lambdas=lams,
+        n_folds=3,
+        fold_seed=5,
+        standardizer=std,
+        anchor_lr=anchor,
+        train_last=tr_last,
+    )
+
+    for got, ref in (
+        (got_lr, ref_lr),
+        (got_lm, ref_lm),
+        (got_ht, ref_ht),
+        (got_ls, ref_ls),
+    ):
+        assert got.params == ref.params
+        assert got.criterion == ref.criterion
+        assert np.array_equal(got.select_scores, ref.select_scores)
+        assert np.array_equal(got.report_scores[0], ref.report_scores[0])
+        assert got.layer_weights is not None
+        assert ref.layer_weights is not None
+        assert np.array_equal(got.layer_weights, ref.layer_weights)

@@ -49,6 +49,7 @@ SVD_TOL = 1e-10
 N_FOLDS = 5
 SCORE_CHUNK_ITEMS = 256
 LOGISTIC_CHUNK_BYTES = 256 * 1024 * 1024
+CUDA_LOGISTIC_CHUNK_BYTES = 1024 * 1024 * 1024
 STAT_NAMES: tuple[str, ...] = ("last", "mean", "rolling_max", "spread")
 
 
@@ -469,6 +470,115 @@ def fit_fold_standardizers(
     ]
 
 
+def fit_clean_and_fold_standardizers(
+    seqs: TokenSequences,
+    folds: Sequence[tuple[IntArray, IntArray]],
+    n_train_renderings: int,
+    *,
+    chunk_items: int = SCORE_CHUNK_ITEMS,
+    eps: float = RMS_FLOOR,
+) -> tuple[LayerStandardizer, list[LayerStandardizer]]:
+    """Fits full and per-fold clean standardizers in one layer-outer pass.
+
+    Bit-identical to calling `fit_clean_standardizer` and
+    `fit_fold_standardizers`, while reading each layer's clean tokens from
+    `seqs.data` once instead of `2 * (1 + len(folds))` times.
+
+    Args:
+        seqs: Training token sequences in text-major order, rendering 0 clean.
+        folds: `(fit_texts, held_texts)` index pairs from `cluster_pair_folds`.
+        n_train_renderings: Renderings per training text.
+        chunk_items: Items processed per streaming chunk.
+        eps: Floor below which layer RMS defaults to `1.0`.
+
+    Returns:
+        Tuple `(full_std, fold_stds)`.
+
+    Raises:
+        ValueError: If `chunk_items < 1`, `n_train_renderings < 1`, or any
+            fold index is out of bounds.
+    """
+    if chunk_items < 1:
+        raise ValueError(f"chunk_items must be >= 1, got {chunk_items}")
+    if n_train_renderings < 1:
+        raise ValueError(
+            f"n_train_renderings must be >= 1, got {n_train_renderings}"
+        )
+
+    clean_idx = np.arange(0, seqs.n_items, n_train_renderings, dtype=np.int64)
+    n_clean = int(clean_idx.size)
+    if n_clean == 0:
+        raise ValueError("seqs must contain at least one clean item")
+
+    clean_lengths = seqs.offsets[clean_idx + 1] - seqs.offsets[clean_idx]
+    clean_offs = np.zeros(n_clean + 1, dtype=np.int64)
+    np.cumsum(clean_lengths, out=clean_offs[1:])
+    clean_total_tokens = int(clean_offs[-1])
+
+    gather_chunks: list[tuple[int, int, slice | IntArray]] = []
+    for s in range(0, n_clean, chunk_items):
+        e = min(s + chunk_items, n_clean)
+        gather_chunks.append(
+            (
+                int(clean_offs[s]),
+                int(clean_offs[e]),
+                _chunk_token_selector(seqs.offsets, clean_idx[s:e]),
+            )
+        )
+
+    group_specs: list[tuple[int, list[slice | IntArray]]] = []
+    group_local_indices: list[IntArray] = [np.arange(n_clean, dtype=np.int64)]
+    for fit_texts, _ in folds:
+        ft = np.asarray(fit_texts, dtype=np.int64)
+        if ft.ndim != 1 or ft.size == 0:
+            raise ValueError("fold fit_texts must be a non-empty 1D sequence")
+        if int(ft.min()) < 0 or int(ft.max()) >= n_clean:
+            raise ValueError("fold fit_texts out of bounds")
+        group_local_indices.append(ft)
+
+    for local_idx in group_local_indices:
+        total_toks = int(np.sum(clean_lengths[local_idx]))
+        sels = [
+            _chunk_token_selector(clean_offs, local_idx[s : s + chunk_items])
+            for s in range(0, local_idx.size, chunk_items)
+        ]
+        group_specs.append((total_toks, sels))
+
+    n_groups = len(group_specs)
+    n_layers = seqs.n_layers
+    d_model = seqs.d_model
+    means = [
+        np.empty((n_layers, d_model), dtype=np.float64) for _ in range(n_groups)
+    ]
+    rmss = [np.empty(n_layers, dtype=np.float64) for _ in range(n_groups)]
+    layer_clean = np.empty((clean_total_tokens, d_model), dtype=np.float32)
+
+    for layer in range(n_layers):
+        for dst_a, dst_b, src_sel in gather_chunks:
+            layer_clean[dst_a:dst_b] = seqs.data[layer, src_sel, :]
+        for g_idx, (total_toks, sels) in enumerate(group_specs):
+            acc = np.zeros(d_model, dtype=np.float64)
+            for sel in sels:
+                chunk64 = np.asarray(layer_clean[sel, :], dtype=np.float64)
+                acc += chunk64.sum(axis=0)
+            layer_mean = acc / float(total_toks)
+            means[g_idx][layer] = layer_mean
+            sq_sum = 0.0
+            for sel in sels:
+                chunk64 = np.asarray(layer_clean[sel, :], dtype=np.float64)
+                diff = chunk64 - layer_mean
+                sq_sum += float(np.sum(diff * diff))
+            rms_val = float(np.sqrt(sq_sum / float(total_toks * d_model)))
+            rmss[g_idx][layer] = rms_val if rms_val > eps else 1.0
+
+    full_std = LayerStandardizer(mean=means[0], rms=rmss[0])
+    fold_stds = [
+        LayerStandardizer(mean=means[i], rms=rmss[i])
+        for i in range(1, n_groups)
+    ]
+    return full_std, fold_stds
+
+
 def mean_tokens_or_none(
     seqs: TokenSequences, *, chunk_items: int = SCORE_CHUNK_ITEMS
 ) -> Float64Array | None:
@@ -795,14 +905,49 @@ def _resolve_layer_chunk(
     width: int,
     elem_bytes: int,
     layer_chunk: int | None,
+    *,
+    chunk_bytes: int = LOGISTIC_CHUNK_BYTES,
 ) -> int:
-    """Chooses layer batch size bounded by `LOGISTIC_CHUNK_BYTES`."""
+    """Chooses layer batch size bounded by `chunk_bytes`."""
     if layer_chunk is not None:
         if layer_chunk < 1:
             raise ValueError(f"layer_chunk must be >= 1, got {layer_chunk}")
         return min(n_layers, layer_chunk)
     bytes_per_layer = max(1, n_rows * width * elem_bytes)
-    return min(n_layers, max(1, LOGISTIC_CHUNK_BYTES // bytes_per_layer))
+    return min(n_layers, max(1, chunk_bytes // bytes_per_layer))
+
+
+def _resolve_device_layer_chunk(
+    n_layers: int,
+    n_rows: int,
+    width: int,
+    device: str | torch.device,
+    layer_chunk: int | None,
+) -> int:
+    """Chooses layer batch size using the CUDA or CPU logistic budget."""
+    if isinstance(device, torch.device):
+        dev = device
+    elif device == "auto":
+        dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    else:
+        dev = torch.device(device)
+    if dev.type == "cuda":
+        return _resolve_layer_chunk(
+            n_layers,
+            n_rows,
+            width,
+            4,
+            layer_chunk,
+            chunk_bytes=CUDA_LOGISTIC_CHUNK_BYTES,
+        )
+    return _resolve_layer_chunk(
+        n_layers,
+        n_rows,
+        width,
+        8,
+        layer_chunk,
+        chunk_bytes=LOGISTIC_CHUNK_BYTES,
+    )
 
 
 def _fit_l2_logistic_chunk(
@@ -987,7 +1132,8 @@ def fit_l2_logistic_weights(
         max_iter: Maximum outer Newton iterations.
         tol: Infinity-norm tolerance on the mean-loss gradient.
         layer_chunk: Optional maximum layers solved simultaneously on `device`.
-            When None, adapts to keep each chunk within `LOGISTIC_CHUNK_BYTES`.
+            When None, adapts to keep each chunk within `LOGISTIC_CHUNK_BYTES`
+            on CPU or `CUDA_LOGISTIC_CHUNK_BYTES` on CUDA.
 
     Returns:
         Tuple `(weights, biases)` in float64 with shapes `(L, G, d)` and
@@ -1021,8 +1167,8 @@ def fit_l2_logistic_weights(
         else device
     )
     use_f64 = dev.type == "cpu"
-    eff_chunk = _resolve_layer_chunk(
-        k_layers, n_train, width, 8 if use_f64 else 4, layer_chunk
+    eff_chunk = _resolve_device_layer_chunk(
+        k_layers, n_train, width, dev, layer_chunk
     )
     # Scale penalty by n_train so summed data loss matches mean-loss lam.
     alpha_arr = lam_arr * float(n_train)
@@ -1610,6 +1756,295 @@ def _build_layer_chunk_design(
     return x_chunk
 
 
+def _project_layer_chunk(
+    base_chunk: Float64Array,
+    basis: OrthogonalBasis,
+    c_start: int,
+    c_end: int,
+    n_sub: int,
+    use_mean: bool,
+) -> Float64Array:
+    """Projects out `basis` from a standardized `[z_last; z_mean]` chunk."""
+    if all(basis.bases[layer].shape[1] == 0 for layer in range(c_start, c_end)):
+        return base_chunk
+    projected = base_chunk.copy()
+    for pos, layer in enumerate(range(c_start, c_end)):
+        q = basis.bases[layer]
+        if q.shape[1] > 0:
+            dst = projected[pos, :n_sub, :]
+            dst -= (dst @ q) @ q.T
+            if use_mean:
+                dst_m = projected[pos, n_sub:, :]
+                dst_m -= (dst_m @ q) @ q.T
+    return projected
+
+
+def _fit_part_a_layers_multi(
+    train_seqs: TokenSequences,
+    train_last: Float32Array,
+    train_mean: Float64Array | None,
+    row_labels: IntArray,
+    n_train_renderings: int,
+    folds: Sequence[tuple[IntArray, IntArray]],
+    fold_stds: Sequence[LayerStandardizer],
+    select_seqs: TokenSequences,
+    select_labels: IntArray,
+    n_sel_conditions: int,
+    standardizer: LayerStandardizer,
+    bases: Sequence[OrthogonalBasis],
+    *,
+    lambdas: Sequence[float],
+    window: int,
+    chunk_items: int,
+    layer_chunk: int | None,
+    device: str,
+) -> list[
+    tuple[
+        Float64Array,
+        Float64Array,
+        Float64Array,
+        Float64Array,
+        Float64Array,
+        Float64Array,
+    ]
+]:
+    """Fits Part A across multiple candidate bases with single-pass memmap I/O.
+
+    Produces outputs bit-identical to calling `_fit_part_a_layers` separately
+    for each basis, while reading `select_seqs` and `train_seqs` in one
+    monotonic layer-outer pass shared across all bases and folds.
+    """
+    n_bases = len(bases)
+    if n_bases == 0:
+        return []
+    n_layers = train_seqs.n_layers
+    d_model = train_seqs.d_model
+    n_train_items = int(row_labels.size)
+    n_sel_texts = int(select_labels.size)
+    lam_arr = np.asarray(lambdas, dtype=np.float64)
+    n_lam = int(lam_arr.size)
+    empty_basis = OrthogonalBasis.empty(n_layers, d_model)
+
+    y_train = (
+        row_labels
+        if train_mean is None
+        else np.concatenate([row_labels, row_labels])
+    )
+    use_full_mean = train_mean is not None
+    eff_full_chunk = _resolve_device_layer_chunk(
+        n_layers, int(y_train.size), d_model, device, layer_chunk
+    )
+    grid_w_all = [
+        np.empty((n_layers, n_lam, d_model), dtype=np.float64)
+        for _ in range(n_bases)
+    ]
+    grid_b_all = [
+        np.empty((n_layers, n_lam), dtype=np.float64) for _ in range(n_bases)
+    ]
+    for c_start in range(0, n_layers, eff_full_chunk):
+        c_end = min(c_start + eff_full_chunk, n_layers)
+        base_chunk = _build_layer_chunk_design(
+            train_last,
+            train_mean,
+            standardizer,
+            empty_basis,
+            c_start,
+            c_end,
+            include_mean=use_full_mean,
+        )
+        for b_idx, basis in enumerate(bases):
+            x_chunk = _project_layer_chunk(
+                base_chunk, basis, c_start, c_end, n_train_items, use_full_mean
+            )
+            w_c, b_c = fit_l2_logistic_weights(
+                x_chunk,
+                y_train,
+                lam_arr,
+                per_layer=False,
+                device=device,
+                layer_chunk=eff_full_chunk,
+            )
+            grid_w_all[b_idx][c_start:c_end] = w_c
+            grid_b_all[b_idx][c_start:c_end] = b_c
+            del x_chunk
+        del base_chunk
+
+    # Single layer-outer pass over select_seqs shared across candidate bases.
+    sel_w_raw: list[Float64Array] = []
+    sel_b_raw: list[Float64Array] = []
+    for b_idx, basis in enumerate(bases):
+        w_r, b_r = _fold_linear_weights(
+            standardizer, basis, grid_w_all[b_idx], grid_b_all[b_idx]
+        )
+        sel_w_raw.append(w_r)
+        sel_b_raw.append(b_r)
+
+    n_sel_out, sel_chunks = _prepare_item_chunks(select_seqs, None, chunk_items)
+    sel_stats_all = [
+        np.empty((n_lam, n_sel_out, 4 * n_layers), dtype=np.float64)
+        for _ in range(n_bases)
+    ]
+    for layer in range(n_layers):
+        base_col = 4 * layer
+        for pos_a, pos_b, sel, local_offs in sel_chunks:
+            chunk64 = np.asarray(
+                select_seqs.data[layer, sel, :], dtype=np.float64
+            )
+            for b_idx in range(n_bases):
+                w_l = sel_w_raw[b_idx][layer]
+                b_l = sel_b_raw[b_idx][layer]
+                tok_scores = (chunk64 @ w_l.T + b_l[None, :]).T
+                chunk_stats = trajectory_stats(
+                    tok_scores, local_offs, window=window
+                )
+                sel_stats_b = sel_stats_all[b_idx]
+                for j in range(n_lam):
+                    sel_stats_b[j, pos_a:pos_b, base_col : base_col + 4] = (
+                        chunk_stats[:, 4 * j : 4 * j + 4]
+                    )
+
+    chosen_w_all: list[Float64Array] = []
+    chosen_b_all: list[Float64Array] = []
+    chosen_lam_all: list[Float64Array] = []
+    chosen_crit_all: list[Float64Array] = []
+    sel_raw_all: list[Float64Array] = []
+    layer_idx = np.arange(n_layers)
+    for b_idx in range(n_bases):
+        sel_stats_grid = sel_stats_all[b_idx]
+        layer_crit = np.empty((n_layers, n_lam), dtype=np.float64)
+        for j in range(n_lam):
+            stats_j = sel_stats_grid[j]
+            layer_summary = np.empty(
+                (n_layers, n_sel_texts, n_sel_conditions), dtype=np.float64
+            )
+            for layer in range(n_layers):
+                base_col = 4 * layer
+                avg_signed = stats_j[:, base_col : base_col + 3].mean(axis=1)
+                layer_summary[layer] = avg_signed.reshape(
+                    n_sel_texts, n_sel_conditions
+                )
+            layer_crit[:, j] = worst_condition_auroc(
+                layer_summary, select_labels
+            )
+        best_j = pick_grid(layer_crit, lam_arr)
+        chosen_lam_all.append(lam_arr[best_j])
+        chosen_crit_all.append(layer_crit[layer_idx, best_j])
+        chosen_w_all.append(grid_w_all[b_idx][layer_idx, best_j])
+        chosen_b_all.append(grid_b_all[b_idx][layer_idx, best_j])
+        sel_raw_feats = np.empty(
+            (select_seqs.n_items, 4 * n_layers), dtype=np.float64
+        )
+        for layer in range(n_layers):
+            base_col = 4 * layer
+            sel_raw_feats[:, base_col : base_col + 4] = sel_stats_grid[
+                int(best_j[layer]), :, base_col : base_col + 4
+            ]
+        sel_raw_all.append(sel_raw_feats)
+    del sel_stats_all
+
+    # Fit OOF weights for all folds and bases from in-RAM train_last/train_mean.
+    train_lengths = train_seqs.lengths
+    fold_chunks_list: list[
+        tuple[IntArray, list[tuple[int, int, slice | IntArray, IntArray]]]
+    ] = []
+    oof_w_raw: list[list[Float64Array]] = [[] for _ in range(n_bases)]
+    oof_b_raw: list[list[Float64Array]] = [[] for _ in range(n_bases)]
+
+    for (fit_texts, held_texts), fold_std in zip(folds, fold_stds, strict=True):
+        fit_rows = _rendering_row_indices(fit_texts, n_train_renderings)
+        held_rows = _rendering_row_indices(held_texts, n_train_renderings)
+        _, f_chunks = _prepare_item_chunks(train_seqs, held_rows, chunk_items)
+        fold_chunks_list.append((held_rows, f_chunks))
+
+        use_fold_mean = train_mean is not None and not bool(
+            np.all(train_lengths[fit_rows] == 1)
+        )
+        y_f = (
+            np.concatenate([row_labels[fit_rows], row_labels[fit_rows]])
+            if use_fold_mean
+            else row_labels[fit_rows]
+        )
+        eff_fold_chunk = _resolve_device_layer_chunk(
+            n_layers, int(y_f.size), d_model, device, layer_chunk
+        )
+        w_f_bases = [
+            np.empty((n_layers, d_model), dtype=np.float64)
+            for _ in range(n_bases)
+        ]
+        b_f_bases = [
+            np.empty(n_layers, dtype=np.float64) for _ in range(n_bases)
+        ]
+        n_fit_sub = int(fit_rows.size)
+        for c_start in range(0, n_layers, eff_fold_chunk):
+            c_end = min(c_start + eff_fold_chunk, n_layers)
+            base_f = _build_layer_chunk_design(
+                train_last,
+                train_mean,
+                fold_std,
+                empty_basis,
+                c_start,
+                c_end,
+                row_indices=fit_rows,
+                include_mean=use_fold_mean,
+            )
+            for b_idx, basis in enumerate(bases):
+                x_f_chunk = _project_layer_chunk(
+                    base_f, basis, c_start, c_end, n_fit_sub, use_fold_mean
+                )
+                w_fc, b_fc = fit_l2_logistic_weights(
+                    x_f_chunk,
+                    y_f,
+                    chosen_lam_all[b_idx][c_start:c_end],
+                    per_layer=True,
+                    device=device,
+                    layer_chunk=eff_fold_chunk,
+                )
+                w_f_bases[b_idx][c_start:c_end] = w_fc
+                b_f_bases[b_idx][c_start:c_end] = b_fc
+                del x_f_chunk
+            del base_f
+
+        for b_idx, basis in enumerate(bases):
+            wf_r, bf_r = _fold_linear_weights(
+                fold_std, basis, w_f_bases[b_idx], b_f_bases[b_idx]
+            )
+            oof_w_raw[b_idx].append(wf_r)
+            oof_b_raw[b_idx].append(bf_r)
+
+    # Single layer-outer OOF pass over train_seqs shared across folds and bases.
+    oof_raw_all = [
+        np.empty((n_train_items, 4 * n_layers), dtype=np.float64)
+        for _ in range(n_bases)
+    ]
+    for layer in range(n_layers):
+        base_col = 4 * layer
+        for f_idx, (held_rows, f_chunks) in enumerate(fold_chunks_list):
+            for pos_a, pos_b, sel, local_offs in f_chunks:
+                chunk64 = np.asarray(
+                    train_seqs.data[layer, sel, :], dtype=np.float64
+                )
+                dst_rows = held_rows[pos_a:pos_b]
+                for b_idx in range(n_bases):
+                    w_l = oof_w_raw[b_idx][f_idx][layer]
+                    b_l = float(oof_b_raw[b_idx][f_idx][layer])
+                    tok_scores = (chunk64 @ w_l + b_l)[None, :]
+                    oof_raw_all[b_idx][dst_rows, base_col : base_col + 4] = (
+                        trajectory_stats(tok_scores, local_offs, window=window)
+                    )
+
+    return [
+        (
+            chosen_w_all[b_idx],
+            chosen_b_all[b_idx],
+            chosen_lam_all[b_idx],
+            chosen_crit_all[b_idx],
+            sel_raw_all[b_idx],
+            oof_raw_all[b_idx],
+        )
+        for b_idx in range(n_bases)
+    ]
+
+
 def _fit_part_a_layers(
     train_seqs: TokenSequences,
     train_last: Float32Array,
@@ -1650,8 +2085,8 @@ def _fit_part_a_layers(
         if train_mean is None
         else np.concatenate([row_labels, row_labels])
     )
-    eff_full_chunk = _resolve_layer_chunk(
-        n_layers, int(y_train.size), d_model, 8, layer_chunk
+    eff_full_chunk = _resolve_device_layer_chunk(
+        n_layers, int(y_train.size), d_model, device, layer_chunk
     )
     grid_w = np.empty((n_layers, n_lam, d_model), dtype=np.float64)
     grid_b = np.empty((n_layers, n_lam), dtype=np.float64)
@@ -1734,8 +2169,8 @@ def _fit_part_a_layers(
             if use_fold_mean
             else row_labels[fit_rows]
         )
-        eff_fold_chunk = _resolve_layer_chunk(
-            n_layers, int(y_f.size), d_model, 8, layer_chunk
+        eff_fold_chunk = _resolve_device_layer_chunk(
+            n_layers, int(y_f.size), d_model, device, layer_chunk
         )
         w_f = np.empty((n_layers, d_model), dtype=np.float64)
         b_f = np.empty(n_layers, dtype=np.float64)
@@ -2174,6 +2609,7 @@ class DMLTOrthLayerAccumulator:
         shard_seqs: TokenSequences,
         *,
         shard_last: Float32Array | None = None,
+        shard_mean: Float64Array | None = None,
         shard_std: LayerStandardizer | None = None,
         shard_fold_stds: Sequence[LayerStandardizer] | None = None,
     ) -> None:
@@ -2184,6 +2620,7 @@ class DMLTOrthLayerAccumulator:
             shard_seqs: Training token sequences for layers
                 `layer_offset .. layer_offset + shard_seqs.n_layers - 1`.
             shard_last: Optional precomputed float32 last tokens `(S, N, d)`.
+            shard_mean: Optional precomputed float64 mean tokens `(S, N, d)`.
             shard_std: Optional precomputed clean standardizer for the shard.
             shard_fold_stds: Optional precomputed per-fold clean standardizers.
 
@@ -2208,31 +2645,53 @@ class DMLTOrthLayerAccumulator:
         if bool(np.any(self._populated[l0:l1])):
             raise ValueError(f"shard [{l0}:{l1}] overlaps already populated")
 
-        std_cur = (
-            fit_clean_standardizer(
-                shard_seqs,
-                self._n_train_renderings,
-                chunk_items=self._chunk_items,
-            )
-            if shard_std is None
-            else shard_std
-        )
-        fold_stds_cur = (
-            fit_fold_standardizers(
+        if shard_std is None and shard_fold_stds is None:
+            std_cur, fold_stds_cur = fit_clean_and_fold_standardizers(
                 shard_seqs,
                 self.folds,
                 self._n_train_renderings,
                 chunk_items=self._chunk_items,
             )
-            if shard_fold_stds is None
-            else list(shard_fold_stds)
-        )
+        else:
+            std_cur = (
+                fit_clean_standardizer(
+                    shard_seqs,
+                    self._n_train_renderings,
+                    chunk_items=self._chunk_items,
+                )
+                if shard_std is None
+                else shard_std
+            )
+            fold_stds_cur = (
+                fit_fold_standardizers(
+                    shard_seqs,
+                    self.folds,
+                    self._n_train_renderings,
+                    chunk_items=self._chunk_items,
+                )
+                if shard_fold_stds is None
+                else list(shard_fold_stds)
+            )
         last_cur = (
             shard_seqs.last_tokens_f32() if shard_last is None else shard_last
         )
-        mean_cur = mean_tokens_or_none(
-            shard_seqs, chunk_items=self._chunk_items
-        )
+        if shard_mean is not None:
+            expected_mean = (k_s, self._n_train_items, self._d_model)
+            unit_lengths = bool(np.all(shard_seqs.lengths == 1))
+            if (
+                unit_lengths
+                or shard_mean.shape != expected_mean
+                or shard_mean.dtype != np.float64
+            ):
+                raise ValueError(
+                    f"shard_mean must be float64 of shape {expected_mean} and "
+                    "None for unit-length sequences"
+                )
+            mean_cur: Float64Array | None = shard_mean
+        else:
+            mean_cur = mean_tokens_or_none(
+                shard_seqs, chunk_items=self._chunk_items
+            )
         self._std_mean[l0:l1] = std_cur.mean
         self._std_rms[l0:l1] = std_cur.rms
 
@@ -2263,33 +2722,33 @@ class DMLTOrthLayerAccumulator:
             data=self._select_seqs.data[l0:l1],
             offsets=self._select_seqs.offsets,
         )
-        for k, basis_s in shard_candidates:
-            (
-                w_s,
-                b_s,
-                lam_s,
-                crit_s,
-                sel_s,
-                oof_s,
-            ) = _fit_part_a_layers(
-                shard_seqs,
-                last_cur,
-                mean_cur,
-                self._row_labels,
-                self._n_train_renderings,
-                self.folds,
-                fold_stds_cur,
-                select_shard,
-                self._select_labels,
-                self._n_sel_conditions,
-                std_cur,
-                basis_s,
-                lambdas=self._lambdas,
-                window=self._window,
-                chunk_items=self._chunk_items,
-                layer_chunk=self._layer_chunk,
-                device=self._device,
-            )
+        part_a_results = _fit_part_a_layers_multi(
+            shard_seqs,
+            last_cur,
+            mean_cur,
+            self._row_labels,
+            self._n_train_renderings,
+            self.folds,
+            fold_stds_cur,
+            select_shard,
+            self._select_labels,
+            self._n_sel_conditions,
+            std_cur,
+            [basis_s for _, basis_s in shard_candidates],
+            lambdas=self._lambdas,
+            window=self._window,
+            chunk_items=self._chunk_items,
+            layer_chunk=self._layer_chunk,
+            device=self._device,
+        )
+        for (k, basis_s), (
+            w_s,
+            b_s,
+            lam_s,
+            crit_s,
+            sel_s,
+            oof_s,
+        ) in zip(shard_candidates, part_a_results, strict=True):
             self._chosen_w[k][l0:l1] = w_s
             self._chosen_b[k][l0:l1] = b_s
             self._chosen_lambdas[k][l0:l1] = lam_s
@@ -2509,21 +2968,26 @@ def fit_dmlt_orth(
             fold_standardizers, len(folds), n_layers, d_model
         )
 
-    if standardizer is None:
-        standardizer = fit_clean_standardizer(
-            train_seqs, n_train_renderings, chunk_items=chunk_items
+    if standardizer is None and fold_standardizers is None:
+        standardizer, fold_stds = fit_clean_and_fold_standardizers(
+            train_seqs, folds, n_train_renderings, chunk_items=chunk_items
+        )
+    else:
+        if standardizer is None:
+            standardizer = fit_clean_standardizer(
+                train_seqs, n_train_renderings, chunk_items=chunk_items
+            )
+        fold_stds = (
+            fit_fold_standardizers(
+                train_seqs, folds, n_train_renderings, chunk_items=chunk_items
+            )
+            if fold_standardizers is None
+            else list(fold_standardizers)
         )
     if train_last is None:
         train_last = train_seqs.last_tokens_f32()
     if train_mean is None:
         train_mean = mean_tokens_or_none(train_seqs, chunk_items=chunk_items)
-    fold_stds = (
-        fit_fold_standardizers(
-            train_seqs, folds, n_train_renderings, chunk_items=chunk_items
-        )
-        if fold_standardizers is None
-        else list(fold_standardizers)
-    )
 
     if fixed_basis is not None:
         rank_fixed = max(fixed_basis.ranks, default=0)
@@ -2564,31 +3028,55 @@ def fit_dmlt_orth(
             Float64Array,
         ],
     ] = {}
-    for k, basis in candidates:
-        fit_k = _fit_part_a_for_basis(
-            train_seqs,
-            train_last,
-            train_mean,
-            labels,
-            n_train_renderings,
-            folds,
-            fold_stds,
-            select_seqs,
+    row_labels = np.repeat(labels, n_train_renderings)
+    part_a_results = _fit_part_a_layers_multi(
+        train_seqs,
+        train_last,
+        train_mean,
+        row_labels,
+        n_train_renderings,
+        folds,
+        fold_stds,
+        select_seqs,
+        select_labels,
+        n_sel_conditions,
+        standardizer,
+        [basis for _, basis in candidates],
+        lambdas=lambdas,
+        window=window,
+        chunk_items=chunk_items,
+        layer_chunk=layer_chunk,
+        device=device,
+    )
+    for (k, basis), (
+        chosen_w,
+        chosen_b,
+        chosen_lambdas,
+        chosen_criteria,
+        sel_raw_feats,
+        oof_raw,
+    ) in zip(candidates, part_a_results, strict=True):
+        stacker, crit, sel_scores_k = _finalize_part_a_stack(
+            oof_raw,
+            sel_raw_feats,
+            row_labels,
             select_labels,
-            n_sel_conditions,
-            standardizer,
-            basis,
-            lambdas=lambdas,
+            n_layers=train_seqs.n_layers,
+            n_sel_conditions=n_sel_conditions,
             stack_lambdas=stack_lambdas,
-            window=window,
-            chunk_items=chunk_items,
-            layer_chunk=layer_chunk,
-            device=device,
         )
-        sel_scores_k = fit_k[6]
         rank_clean[k] = float(auroc(sel_scores_k[:, 0], select_labels))
-        rank_worst[k] = float(fit_k[5])
-        rank_fits[k] = (basis, *fit_k)
+        rank_worst[k] = float(crit)
+        rank_fits[k] = (
+            basis,
+            chosen_w,
+            chosen_b,
+            chosen_lambdas,
+            chosen_criteria,
+            stacker,
+            crit,
+            sel_scores_k,
+        )
 
     return _assemble_dmlt_orth_fit(
         standardizer,

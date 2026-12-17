@@ -22,12 +22,15 @@ from collections.abc import Callable
 from collections.abc import Iterable
 from collections.abc import Mapping
 from collections.abc import Sequence
+from contextlib import ExitStack
+from contextlib import suppress
 from dataclasses import dataclass
 from dataclasses import replace
 import datetime
 import errno
 import gc
 import hashlib
+import io
 import json
 from pathlib import Path
 import re
@@ -105,6 +108,8 @@ FEATURE_DTYPE = torch.float32
 TOKEN_BATCH = 256
 TEST_SCORE_CHUNK = 256
 DISK_RESERVE_BYTES = 2 * 1024**3
+EMA_HOST_CACHE_BYTES = 20 * 1024**3
+_EMA_PINNED_MAX_ELEMS = (512 * 1024**2) // 4
 MAX_AUG_CACHE_BYTES: int | None = None
 ANALYSIS_RESAMPLES = srs.N_RESAMPLES
 NEURAL_EPOCHS: int | None = None
@@ -2592,72 +2597,232 @@ def _record_comparator_fit(
             directions[name] = (fit.layer_weights, None)
 
 
-def _make_ema_stream_loader(
-    loaded: LoadedModel,
-    rendered: Sequence[RenderedText],
-    *,
-    batch_size: int,
-) -> Callable[[int, int], tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
-    """Returns a streaming chunk loader for `fit_ema_max` with cached tokens.
+def _write_all(handle: io.BufferedIOBase, view: memoryview) -> None:
+    """Writes every byte in `view` to `handle`."""
+    total = len(view)
+    written = 0
+    while written < total:
+        n = handle.write(view[written:])
+        if not n:
+            raise OSError("short write to EMA replay cache")
+        written += n
 
-    Tokenizes each `(start, end)` chunk once on first access and replays the
-    cached token ids through `loaded.decoder` on subsequent epochs, avoiding
-    repeated tokenization and LM-head projection while preserving float32
-    residual activations without downcasting (bit-exact when sub-batching
-    matches extraction).
 
-    Args:
-        loaded: Float32 wrapped model.
-        rendered: Rendered training prompts in text-major order.
-        batch_size: Prompts per forward sub-batch.
+def _read_exact(handle: io.BufferedIOBase, view: memoryview) -> None:
+    """Reads `len(view)` bytes from `handle` into `view`."""
+    total = len(view)
+    pos = 0
+    while pos < total:
+        n = handle.readinto(view[pos:])
+        if not n:
+            raise OSError("unexpected EOF reading EMA replay cache")
+        pos += n
 
-    Returns:
-        Callable `(start, end) -> (x, mask, lengths)` matching `fit_ema_max`'s
-        `train_chunk_loader` contract.
 
-    Raises:
-        ValueError: If model dtype is not float32, `rendered` is empty, or
-            `batch_size < 1`.
+class _EmaStreamLoader:
+    """Streaming chunk loader for `fit_ema_max` with tiered host+disk caching.
+
+    Epoch 0 encodes each `(start, end)` chunk once, runs `loaded.decoder`, and
+    stores unpadded float32 activations in host RAM up to `host_cache_bytes`
+    and then in an ephemeral binary file inside `cache_dir` up to
+    `disk_cache_bytes`. Subsequent epochs scatter cached chunks back onto
+    `loaded.device` (bit-exact with epoch 0) and only replay `loaded.decoder`
+    for chunks that exceeded both budgets.
     """
-    if loaded.dtype != FEATURE_DTYPE:
-        raise ValueError(
-            f"I3 extraction requires float32 model, got {loaded.dtype}"
-        )
-    if not rendered:
-        raise ValueError("rendered prompts must be non-empty")
-    if batch_size < 1:
-        raise ValueError(f"batch_size must be >= 1, got {batch_size}")
 
-    n_total = len(rendered)
-    layer_ids = tuple(range(1, loaded.n_layers + 1))
-    d_model = loaded.d_model
-    width = loaded.n_layers * d_model
-    enc_cache: dict[
-        tuple[int, int],
-        tuple[
-            list[
-                tuple[
-                    torch.Tensor,
-                    torch.Tensor,
-                    torch.Tensor,
-                    tuple[int, ...],
-                ]
+    def __init__(
+        self,
+        loaded: LoadedModel,
+        rendered: Sequence[RenderedText],
+        *,
+        batch_size: int,
+        cache_dir: Path | None = None,
+        host_cache_bytes: int = 0,
+        disk_cache_bytes: int = 0,
+    ) -> None:
+        """Initializes the tiered EMA stream loader.
+
+        Args:
+            loaded: Float32 wrapped model.
+            rendered: Rendered training prompts in text-major order.
+            batch_size: Prompts per decoder forward sub-batch.
+            cache_dir: Optional directory for the ephemeral disk replay file.
+            host_cache_bytes: Host RAM cache cap in bytes.
+            disk_cache_bytes: Ephemeral disk cache cap in bytes.
+        """
+        self._loaded = loaded
+        self._rendered = rendered
+        self._batch_size = batch_size
+        self._layer_ids = tuple(range(1, loaded.n_layers + 1))
+        self._d_model = loaded.d_model
+        self._width = loaded.n_layers * loaded.d_model
+        self._cache_dir = cache_dir
+        self._host_budget = int(host_cache_bytes)
+        self._disk_budget = int(disk_cache_bytes)
+        self._host_used = 0
+        self._disk_used = 0
+        self._host_chunks: dict[tuple[int, int], torch.Tensor] = {}
+        self._disk_index: dict[tuple[int, int], tuple[int, int]] = {}
+        self._stack = ExitStack()
+        self._disk_file: io.BufferedIOBase | None = None
+        self._disk_path: Path | None = None
+        self._pinned_buf: torch.Tensor | None = None
+        self._closed = False
+        self._enc_cache: dict[
+            tuple[int, int],
+            tuple[
+                list[
+                    tuple[
+                        torch.Tensor,
+                        torch.Tensor,
+                        torch.Tensor,
+                        tuple[int, ...],
+                    ]
+                ],
+                int,
+                torch.Tensor,
+                torch.Tensor,
+                int,
             ],
-            int,
-            torch.Tensor,
-            torch.Tensor,
-        ],
-    ] = {}
+        ] = {}
 
-    def load_chunk(
-        start: int, end: int
+    def __enter__(self) -> "_EmaStreamLoader":
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        del exc_type, tb
+        if exc is None:
+            self.close()
+            return
+        with suppress(OSError):
+            self.close()
+
+    def close(self) -> None:
+        """Releases cached host tensors, pinned memory, and ephemeral files."""
+        self._closed = True
+        self._host_chunks.clear()
+        self._disk_index.clear()
+        self._enc_cache.clear()
+        self._pinned_buf = None
+        disk_path = self._disk_path
+        self._disk_path = None
+        try:
+            self._stack.close()
+        finally:
+            self._disk_file = None
+            if disk_path is not None:
+                disk_path.unlink(missing_ok=True)
+
+    def _pinned_view(self, n_tok: int) -> torch.Tensor | None:
+        n_elems = n_tok * self._width
+        if n_elems == 0 or n_elems > _EMA_PINNED_MAX_ELEMS:
+            return None
+        if self._pinned_buf is None or self._pinned_buf.numel() < n_elems:
+            self._pinned_buf = torch.empty(
+                n_elems, dtype=torch.float32, pin_memory=True
+            )
+        return self._pinned_buf[:n_elems].view(n_tok, self._width)
+
+    def _upload_unpadded(self, src_cpu: torch.Tensor) -> torch.Tensor:
+        dev = self._loaded.device
+        if dev.type != "cuda":
+            return src_cpu.to(device=dev)
+        pinned = self._pinned_view(int(src_cpu.shape[0]))
+        if pinned is None:
+            return src_cpu.to(device=dev, non_blocking=False)
+        pinned.copy_(src_cpu)
+        return pinned.to(device=dev, non_blocking=False)
+
+    def _load_disk_unpadded(self, offset: int, n_tok: int) -> torch.Tensor:
+        assert self._disk_file is not None
+        self._disk_file.seek(offset)
+        dev = self._loaded.device
+        if dev.type == "cuda":
+            pinned = self._pinned_view(n_tok)
+            if pinned is not None:
+                _read_exact(
+                    self._disk_file, memoryview(pinned.numpy()).cast("B")
+                )
+                return pinned.to(device=dev, non_blocking=False)
+        buf = torch.empty((n_tok, self._width), dtype=torch.float32)
+        _read_exact(self._disk_file, memoryview(buf.numpy()).cast("B"))
+        if dev.type == "cpu":
+            return buf
+        return buf.to(device=dev, non_blocking=False)
+
+    def _scatter_unpadded(
+        self,
+        unpadded_dev: torch.Tensor,
+        mask_cpu: torch.Tensor,
+        n_chunk: int,
+        t_max: int,
+    ) -> torch.Tensor:
+        dev = self._loaded.device
+        x_out = torch.zeros(
+            (n_chunk, t_max, self._width), dtype=torch.float32, device=dev
+        )
+        mask_dev = mask_cpu if dev.type == "cpu" else mask_cpu.to(device=dev)
+        x_out[mask_dev] = unpadded_dev
+        return x_out
+
+    def _store_chunk(
+        self,
+        key: tuple[int, int],
+        x_out: torch.Tensor,
+        mask_dev: torch.Tensor,
+        n_tok: int,
+    ) -> None:
+        n_bytes = n_tok * self._width * 4
+        if n_bytes == 0:
+            return
+        if self._host_used + n_bytes <= self._host_budget:
+            self._host_chunks[key] = x_out[mask_dev].detach().cpu().contiguous()
+            self._host_used += n_bytes
+            return
+        if (
+            self._cache_dir is not None
+            and self._disk_used + n_bytes <= self._disk_budget
+        ):
+            unpadded_cpu = x_out[mask_dev].detach().cpu().contiguous()
+            offset = self._disk_used
+            try:
+                if self._disk_file is None:
+                    tmp = self._stack.enter_context(
+                        tempfile.NamedTemporaryFile(  # noqa: SIM115
+                            dir=self._cache_dir,
+                            prefix="ema_replay_",
+                            suffix=".bin",
+                            mode="w+b",
+                            delete=False,
+                        )
+                    )
+                    self._disk_file = cast(io.BufferedIOBase, tmp.file)
+                    self._disk_path = Path(tmp.name)
+                self._disk_file.seek(offset)
+                _write_all(
+                    self._disk_file, memoryview(unpadded_cpu.numpy()).cast("B")
+                )
+            except OSError:
+                self._disk_budget = self._disk_used
+                if self._disk_file is not None:
+                    with suppress(OSError):
+                        self._disk_file.truncate(offset)
+                return
+            self._disk_index[key] = (offset, n_tok)
+            self._disk_used += n_bytes
+
+    def __call__(
+        self, start: int, end: int
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        if self._closed:
+            raise RuntimeError("EMA stream loader is closed")
+        n_total = len(self._rendered)
         if start < 0 or end <= start or end > n_total:
             raise ValueError(
                 f"invalid chunk bounds [{start}:{end}] for {n_total} items"
             )
         key = (start, end)
-        cached = enc_cache.get(key)
+        cached = self._enc_cache.get(key)
         if cached is None:
             sub_batches: list[
                 tuple[
@@ -2668,10 +2833,10 @@ def _make_ema_stream_loader(
                 ]
             ] = []
             all_lengths: list[int] = []
-            for sub_a in range(start, end, batch_size):
-                sub_b = min(sub_a + batch_size, end)
-                enc = loaded.encode(
-                    [r.text for r in rendered[sub_a:sub_b]],
+            for sub_a in range(start, end, self._batch_size):
+                sub_b = min(sub_a + self._batch_size, end)
+                enc = self._loaded.encode(
+                    [r.text for r in self._rendered[sub_a:sub_b]],
                     padding_side="right",
                 )
                 sub_batches.append(
@@ -2689,15 +2854,33 @@ def _make_ema_stream_loader(
             for row, ln in enumerate(all_lengths):
                 mask_cpu[row, :ln] = True
             lengths_cpu = torch.tensor(all_lengths, dtype=torch.int64)
-            cached = (sub_batches, t_max, mask_cpu, lengths_cpu)
-            enc_cache[key] = cached
+            n_tok = sum(all_lengths)
+            cached = (sub_batches, t_max, mask_cpu, lengths_cpu, n_tok)
+            self._enc_cache[key] = cached
 
-        sub_batches, t_max, mask_cpu, lengths_cpu = cached
+        sub_batches, t_max, mask_cpu, lengths_cpu, n_tok = cached
         n_chunk = end - start
+
+        host_hit = self._host_chunks.get(key)
+        if host_hit is not None:
+            unpadded_dev = self._upload_unpadded(host_hit)
+            x_out = self._scatter_unpadded(
+                unpadded_dev, mask_cpu, n_chunk, t_max
+            )
+            return x_out, mask_cpu, lengths_cpu
+
+        disk_hit = self._disk_index.get(key)
+        if disk_hit is not None:
+            offset, disk_tok = disk_hit
+            unpadded_dev = self._load_disk_unpadded(offset, disk_tok)
+            x_out = self._scatter_unpadded(
+                unpadded_dev, mask_cpu, n_chunk, t_max
+            )
+            return x_out, mask_cpu, lengths_cpu
+
+        dev = self._loaded.device
         x_out = torch.zeros(
-            (n_chunk, t_max, width),
-            dtype=torch.float32,
-            device=loaded.device,
+            (n_chunk, t_max, self._width), dtype=torch.float32, device=dev
         )
         row_cursor = 0
         for (
@@ -2709,27 +2892,91 @@ def _make_ema_stream_loader(
             sub_n = len(sub_lengths)
             with (
                 torch.inference_mode(),
-                capture_residuals(loaded, layer_ids) as captured,
+                capture_residuals(self._loaded, self._layer_ids) as captured,
             ):
-                loaded.decoder(
-                    input_ids=input_ids.to(loaded.device),
-                    attention_mask=attention_mask.to(loaded.device),
-                    position_ids=position_ids.to(loaded.device),
+                self._loaded.decoder(
+                    input_ids=input_ids.to(dev),
+                    attention_mask=attention_mask.to(dev),
+                    position_ids=position_ids.to(dev),
                     use_cache=False,
                 )
-                for l_pos, layer in enumerate(layer_ids):
+                for l_pos, layer in enumerate(self._layer_ids):
                     act = captured[layer].float()
-                    c0 = l_pos * d_model
-                    c1 = c0 + d_model
+                    c0 = l_pos * self._d_model
+                    c1 = c0 + self._d_model
                     sub_t = act.shape[1]
                     x_out[row_cursor : row_cursor + sub_n, :sub_t, c0:c1] = act
             row_cursor += sub_n
-        x_out.masked_fill_(
-            ~mask_cpu.to(device=loaded.device).unsqueeze(-1), 0.0
-        )
+        mask_dev = mask_cpu.to(device=dev)
+        x_out.masked_fill_(~mask_dev.unsqueeze(-1), 0.0)
+        self._store_chunk(key, x_out, mask_dev, n_tok)
         return x_out, mask_cpu, lengths_cpu
 
-    return load_chunk
+
+def _make_ema_stream_loader(
+    loaded: LoadedModel,
+    rendered: Sequence[RenderedText],
+    *,
+    batch_size: int,
+    cache_dir: Path | None = None,
+    host_cache_bytes: int = 0,
+    disk_cache_bytes: int = 0,
+) -> _EmaStreamLoader:
+    """Returns a streaming chunk loader for `fit_ema_max` with tiered caching.
+
+    Tokenizes each `(start, end)` chunk once on first access, caches unpadded
+    float32 activations in host RAM up to `host_cache_bytes` and then an
+    ephemeral binary file in `cache_dir` up to `disk_cache_bytes`, and replays
+    `loaded.decoder` only for overflow chunks. Preserves float32 residual
+    activations without downcasting (bit-exact across epochs).
+
+    Args:
+        loaded: Float32 wrapped model.
+        rendered: Rendered training prompts in text-major order.
+        batch_size: Prompts per forward sub-batch.
+        cache_dir: Directory for the ephemeral disk replay file when
+            `disk_cache_bytes > 0`.
+        host_cache_bytes: Maximum bytes of unpadded float32 chunks held in
+            host RAM.
+        disk_cache_bytes: Maximum bytes of unpadded float32 chunks spilled to
+            an ephemeral file in `cache_dir`.
+
+    Returns:
+        Context-managed `_EmaStreamLoader` callable `(start, end) -> (x, mask,
+        lengths)` matching `fit_ema_max`'s `train_chunk_loader` contract.
+
+    Raises:
+        ValueError: If model dtype is not float32, `rendered` is empty,
+            `batch_size < 1`, a cache budget is negative, or `disk_cache_bytes
+            > 0` without `cache_dir`.
+    """
+    if loaded.dtype != FEATURE_DTYPE:
+        raise ValueError(
+            f"I3 extraction requires float32 model, got {loaded.dtype}"
+        )
+    if not rendered:
+        raise ValueError("rendered prompts must be non-empty")
+    if batch_size < 1:
+        raise ValueError(f"batch_size must be >= 1, got {batch_size}")
+    if host_cache_bytes < 0:
+        raise ValueError(
+            f"host_cache_bytes must be >= 0, got {host_cache_bytes}"
+        )
+    if disk_cache_bytes < 0:
+        raise ValueError(
+            f"disk_cache_bytes must be >= 0, got {disk_cache_bytes}"
+        )
+    if disk_cache_bytes > 0 and cache_dir is None:
+        raise ValueError("cache_dir is required when disk_cache_bytes > 0")
+
+    return _EmaStreamLoader(
+        loaded,
+        rendered,
+        batch_size=batch_size,
+        cache_dir=cache_dir,
+        host_cache_bytes=host_cache_bytes,
+        disk_cache_bytes=disk_cache_bytes,
+    )
 
 
 def _fit_aug_suite_sharded(
@@ -2899,6 +3146,7 @@ def _fit_aug_suite_sharded(
             shard_path = tmp_dir / f"tr_aug_shard_{l0}_{l1}.dat"
             shard_ext: ExtractedPrompts | None = None
             shard_seqs: TokenSequences | None = None
+            shard_mean: Float64Array | None = None
             try:
                 shard_ext = extract_prompts(
                     loaded,
@@ -2911,22 +3159,23 @@ def _fit_aug_suite_sharded(
                 _track_mmap(tracked_mmaps, shard_ext.full_data)
                 shard_seqs = shard_ext.as_regime2()
 
-                shard_std = dmlt.fit_layer_standardizer(shard_seqs, clean_idx)
-                std_mean[l0:l1] = shard_std.mean
-                std_rms[l0:l1] = shard_std.rms
-
                 shard_fold_stds: list[dmlt.LayerStandardizer] | None = None
                 if need_folds:
-                    shard_fold_stds = [
-                        dmlt.fit_layer_standardizer(
-                            shard_seqs, fit_t * n_train_renderings
+                    shard_std, shard_fold_stds = (
+                        dmlt.fit_clean_and_fold_standardizers(
+                            shard_seqs, folds, n_train_renderings
                         )
-                        for fit_t, _ in folds
-                    ]
+                    )
                     if need_logistic_stack:
                         for f_idx, f_std in enumerate(shard_fold_stds):
                             fold_means[f_idx][l0:l1] = f_std.mean
                             fold_rmss[f_idx][l0:l1] = f_std.rms
+                else:
+                    shard_std = dmlt.fit_layer_standardizer(
+                        shard_seqs, clean_idx
+                    )
+                std_mean[l0:l1] = shard_std.mean
+                std_rms[l0:l1] = shard_std.rms
 
                 shard_last: NDArray[np.float32] | None = None
                 if need_dmlt or need_anchor:
@@ -2934,11 +3183,19 @@ def _fit_aug_suite_sharded(
                     if tr_aug_last is not None:
                         tr_aug_last[l0:l1] = shard_last
 
+                if (
+                    need_dmlt
+                    or "attention_probe_aug" in single_fits
+                    or "goodfire_rolling_max_aug" in single_fits
+                ):
+                    shard_mean = dmlt.mean_tokens_or_none(shard_seqs)
+
                 if dmlt_acc is not None:
                     dmlt_acc.add_shard(
                         l0,
                         shard_seqs,
                         shard_last=shard_last,
+                        shard_mean=shard_mean,
                         shard_std=shard_std,
                         shard_fold_stds=shard_fold_stds,
                     )
@@ -2959,6 +3216,7 @@ def _fit_aug_suite_sharded(
                             epochs=_neural_epochs(60),
                             layer_offset=l0,
                             standardizer=shard_std,
+                            train_mean=shard_mean,
                         )
                     )
                 if "multimax_aug" in single_fits:
@@ -3015,8 +3273,10 @@ def _fit_aug_suite_sharded(
                             device=device,
                             layer_offset=l0,
                             standardizer=shard_std,
+                            train_mean=shard_mean,
                         )
                     )
+                shard_mean = None
                 if "goodfire_cov_span_aug" in single_fits:
                     single_fits["goodfire_cov_span_aug"].append(
                         sc.fit_goodfire_cov_span(
@@ -3037,6 +3297,7 @@ def _fit_aug_suite_sharded(
                         )
                     )
             finally:
+                shard_mean = None
                 shard_seqs = None
                 if shard_ext is not None:
                     _release_mmap(tracked_mmaps, shard_ext.full_data)
@@ -3077,6 +3338,31 @@ def _fit_aug_suite_sharded(
 
         if tr_aug_last is not None:
             anchor_seqs = TokenSequences.from_single_token(tr_aug_last)
+            need_anchor_lr = bool(
+                {
+                    "l2_lr_aug",
+                    "layer_mix_aug",
+                    "hallutracer_aug",
+                    "logistic_stack_aug",
+                }
+                & wanted
+            )
+            anchor_lr = (
+                sc.precompute_anchor_lr(
+                    anchor_seqs,
+                    labels,
+                    select_seqs,
+                    select_labels,
+                    n_train_renderings=n_train_renderings,
+                    n_sel_conditions=n_sel_conditions,
+                    lambdas=LAMBDAS,
+                    device=device,
+                    standardizer=std_full,
+                    train_last=tr_aug_last,
+                )
+                if need_anchor_lr
+                else None
+            )
             if "l2_lr_aug" in wanted:
                 _record_comparator_fit(
                     "l2_lr_aug",
@@ -3091,6 +3377,7 @@ def _fit_aug_suite_sharded(
                         lambdas=LAMBDAS,
                         device=device,
                         standardizer=std_full,
+                        anchor_lr=anchor_lr,
                     ),
                     results,
                     directions,
@@ -3127,6 +3414,7 @@ def _fit_aug_suite_sharded(
                         lambdas=LAMBDAS,
                         device=device,
                         standardizer=std_full,
+                        anchor_lr=anchor_lr,
                     ),
                     results,
                     directions,
@@ -3146,6 +3434,7 @@ def _fit_aug_suite_sharded(
                         lambdas=LAMBDAS,
                         device=device,
                         standardizer=std_full,
+                        anchor_lr=anchor_lr,
                     ),
                     results,
                     directions,
@@ -3170,11 +3459,14 @@ def _fit_aug_suite_sharded(
                         device=device,
                         standardizer=std_full,
                         fold_standardizers=fold_stds_full,
+                        anchor_lr=anchor_lr,
+                        train_last=tr_aug_last,
                     ),
                     results,
                     directions,
                     predictors,
                 )
+            del anchor_lr
             if "care" in wanted:
                 _record_comparator_fit(
                     "care",
@@ -3274,30 +3566,43 @@ def _fit_aug_suite_sharded(
 
     if need_ema:
         assert std_full is not None
-        ema_loader = _make_ema_stream_loader(
-            loaded, rendered_aug, batch_size=batch_size
+        avail_ema = _available_cache_bytes(
+            tmp_dir, reserve_bytes=2 * DISK_RESERVE_BYTES
         )
-        _record_comparator_fit(
-            "ema_max_aug",
-            sc.fit_ema_max(
-                None,
-                labels,
-                select_seqs,
-                select_labels,
-                n_train_renderings=n_train_renderings,
-                n_sel_conditions=n_sel_conditions,
-                reports=(),
-                lambdas=NEURAL_LAMBDAS,
-                seed=seed,
-                device=device,
-                epochs=_neural_epochs(50),
-                standardizer=std_full,
-                train_chunk_loader=ema_loader,
-            ),
-            results,
-            directions,
-            predictors,
+        ema_disk_budget = (
+            avail_ema
+            if MAX_AUG_CACHE_BYTES is None
+            else min(avail_ema, MAX_AUG_CACHE_BYTES)
         )
+        with _make_ema_stream_loader(
+            loaded,
+            rendered_aug,
+            batch_size=batch_size,
+            cache_dir=tmp_dir,
+            host_cache_bytes=EMA_HOST_CACHE_BYTES,
+            disk_cache_bytes=ema_disk_budget,
+        ) as ema_loader:
+            _record_comparator_fit(
+                "ema_max_aug",
+                sc.fit_ema_max(
+                    None,
+                    labels,
+                    select_seqs,
+                    select_labels,
+                    n_train_renderings=n_train_renderings,
+                    n_sel_conditions=n_sel_conditions,
+                    reports=(),
+                    lambdas=NEURAL_LAMBDAS,
+                    seed=seed,
+                    device=device,
+                    epochs=_neural_epochs(50),
+                    standardizer=std_full,
+                    train_chunk_loader=ema_loader,
+                ),
+                results,
+                directions,
+                predictors,
+            )
 
     return results, directions, predictors
 
@@ -3338,6 +3643,10 @@ class _ArmFitCache:
         self._fold_stds: list[dmlt.LayerStandardizer] | None = None
         self._last: NDArray[np.float32] | None = None
         self._mean: Float64Array | None = None
+        self._mean_loaded = False
+        self._anchor_lr: dict[
+            tuple[Any, ...], tuple[tuple[Any, ...], sc.AnchorLRResult]
+        ] = {}
 
     def check_bound_to(
         self,
@@ -3389,7 +3698,12 @@ class _ArmFitCache:
         return self._std
 
     def fold_standardizers(self) -> list[dmlt.LayerStandardizer]:
-        """Returns the per-fold clean standardizers, fitting them once."""
+        """Returns the per-fold clean standardizers, fitting them once.
+
+        Uses `fit_clean_and_fold_standardizers` so both the full and per-fold
+        standardizers are computed in a single layer-outer pass when neither
+        has been fitted yet.
+        """
         if self._fold_stds is None:
             folds = mr.cluster_pair_folds(
                 pair_matrix(self._pairs),
@@ -3397,9 +3711,12 @@ class _ArmFitCache:
                 n_folds=N_FOLDS,
                 seed=self._fold_seed,
             )
-            self._fold_stds = dmlt.fit_fold_standardizers(
+            full_std, fold_stds = dmlt.fit_clean_and_fold_standardizers(
                 self._seqs, folds, self._n_train_renderings
             )
+            if self._std is None:
+                self._std = full_std
+            self._fold_stds = fold_stds
         return self._fold_stds
 
     def standardizer_kwargs(self) -> dict[str, Any]:
@@ -3408,10 +3725,24 @@ class _ArmFitCache:
         Returns:
             Mapping with `standardizer` and `fold_standardizers`.
         """
+        fold_stds = self.fold_standardizers()
         return {
             "standardizer": self.standardizer(),
-            "fold_standardizers": self.fold_standardizers(),
+            "fold_standardizers": fold_stds,
         }
+
+    def train_last(self) -> NDArray[np.float32]:
+        """Returns the cached float32 last-token array, building it once."""
+        if self._last is None:
+            self._last = self._seqs.last_tokens_f32()
+        return self._last
+
+    def train_mean(self) -> Float64Array | None:
+        """Returns the cached float64 mean-token array (or None for T=1)."""
+        if not self._mean_loaded:
+            self._mean = dmlt.mean_tokens_or_none(self._seqs)
+            self._mean_loaded = True
+        return self._mean
 
     def dmlt_kwargs(self) -> dict[str, Any]:
         """Returns the standardizers and token arrays as `fit_dmlt_orth` kwargs.
@@ -3420,19 +3751,73 @@ class _ArmFitCache:
             Mapping with `standardizer`, `fold_standardizers`, `train_last`,
             and `train_mean`.
         """
-        if self._last is None:
-            self._last = self._seqs.last_tokens_f32()
-            self._mean = dmlt.mean_tokens_or_none(self._seqs)
         return {
             **self.standardizer_kwargs(),
-            "train_last": self._last,
-            "train_mean": self._mean,
+            "train_last": self.train_last(),
+            "train_mean": self.train_mean(),
         }
 
-    def release_tokens(self) -> None:
-        """Drops the cached last and mean token arrays."""
+    def anchor_lr(
+        self,
+        labels: NDArray[np.int64],
+        select_seqs: TokenSequences,
+        select_labels: NDArray[np.int64],
+        *,
+        n_sel_conditions: int,
+        basis: dmlt.OrthogonalBasis | None = None,
+        lambdas: Sequence[float] = LAMBDAS,
+        device: str = "cpu",
+    ) -> sc.AnchorLRResult:
+        """Returns cached per-layer anchor-token L2 LR for this arm."""
+        key = (
+            id(labels),
+            id(select_seqs),
+            id(select_labels),
+            int(n_sel_conditions),
+            id(basis),
+            tuple(float(v) for v in lambdas),
+            str(device),
+        )
+        hit = self._anchor_lr.get(key)
+        if hit is not None:
+            return hit[1]
+        res = sc.precompute_anchor_lr(
+            self._seqs,
+            labels,
+            select_seqs,
+            select_labels,
+            n_train_renderings=self._n_train_renderings,
+            n_sel_conditions=n_sel_conditions,
+            basis=basis,
+            lambdas=lambdas,
+            device=device,
+            standardizer=self.standardizer(),
+            train_last=self.train_last(),
+        )
+        self._anchor_lr[key] = (
+            (labels, select_seqs, select_labels, basis),
+            res,
+        )
+        return res
+
+    def release_last(self) -> None:
+        """Drops the cached last-token array."""
         self._last = None
+
+    def release_mean(self) -> None:
+        """Drops the cached mean-token array."""
         self._mean = None
+        self._mean_loaded = False
+
+    def release_anchor_lr(self) -> None:
+        """Drops cached anchor-token LR results."""
+        self._anchor_lr.clear()
+
+    def release_tokens(self) -> None:
+        """Drops cached token arrays and anchor-LR results."""
+        self.release_last()
+        self.release_mean()
+        self.release_anchor_lr()
 
 
 def _fit_comparator_suite(
@@ -3501,121 +3886,52 @@ def _fit_comparator_suite(
             n_train_renderings=n_train_renderings,
             fold_seed=fold_seed,
         )
+    dmlt_name = f"dmlt_orth{suffix}"
+    need_dmlt_any = bool(
+        dmlt_name in wanted
+        or (
+            suffix == ""
+            and (
+                {
+                    "dmlt_no_orth",
+                    "dmlt_qprd3",
+                    "dmlt_qhyb13",
+                    "dmlt_qpaired13",
+                    "layer_mix_qpaired",
+                    "hallutracer_qpaired",
+                }
+                & wanted
+            )
+        )
+    )
+    need_folds = need_dmlt_any or (f"logistic_stack{suffix}" in wanted)
+    if need_folds:
+        shared.fold_standardizers()
     std = shared.standardizer()
     rms = std.rms
 
-    dmlt_name = f"dmlt_orth{suffix}"
-    dmlt_fit: dmlt.DMLTOrthFit | None = None
-    if (
-        dmlt_name in wanted
-        or {
-            "layer_mix_qpaired",
-            "hallutracer_qpaired",
-        }
-        & wanted
-    ):
-        dmlt_fit = dmlt.fit_dmlt_orth(
-            train_seqs,
-            labels,
-            pairs,
-            raw_texts,
-            select_seqs,
-            select_labels,
-            n_train_renderings=n_train_renderings,
-            n_sel_conditions=n_sel_conditions,
-            pool_high=pool_high,
-            pool_low=pool_low,
-            candidate_ranks=CANDIDATE_RANKS,
-            reports=reports,
-            lambdas=LAMBDAS,
-            stack_lambdas=STACK_LAMBDAS,
-            n_folds=N_FOLDS,
-            fold_seed=fold_seed,
-            device=device,
-            **shared.dmlt_kwargs(),
-        )
-        if dmlt_name in wanted:
-            results[dmlt_name] = (
-                dmlt_fit.select_scores,
-                dmlt_fit.report_scores,
-                {
-                    "selected_rank": dmlt_fit.selected_rank,
-                    "stack_lambda": dmlt_fit.stacker.lam,
-                    "criterion": dmlt_fit.criterion,
-                },
-            )
-            directions[dmlt_name] = (dmlt_fit.steering_directions(), None)
-            predictors[dmlt_name] = (_make_dmlt_scorer(dmlt_fit), None)
-
-    if suffix == "" and "dmlt_no_orth" in wanted:
-        no_fit = dmlt.fit_dmlt_orth(
-            train_seqs,
-            labels,
-            pairs,
-            raw_texts,
-            select_seqs,
-            select_labels,
-            n_train_renderings=1,
-            n_sel_conditions=n_sel_conditions,
-            candidate_ranks=(0,),
-            reports=reports,
-            lambdas=LAMBDAS,
-            stack_lambdas=STACK_LAMBDAS,
-            n_folds=N_FOLDS,
-            fold_seed=fold_seed,
-            device=device,
-            **shared.dmlt_kwargs(),
-        )
-        results["dmlt_no_orth"] = (
-            no_fit.select_scores,
-            no_fit.report_scores,
-            {
-                "selected_rank": 0,
-                "stack_lambda": no_fit.stacker.lam,
-                "criterion": no_fit.criterion,
-            },
-        )
-        directions["dmlt_no_orth"] = (no_fit.steering_directions(), None)
-        predictors["dmlt_no_orth"] = (_make_dmlt_scorer(no_fit), None)
-
-    if suffix == "":
-        ablation_bases: list[tuple[str, dmlt.OrthogonalBasis]] = []
-        if "dmlt_qprd3" in wanted:
-            ablation_bases.append(
-                (
-                    "dmlt_qprd3",
-                    dmlt.build_prd3_subspace(pool_high, pool_low, rms),
-                )
-            )
-        if "dmlt_qhyb13" in wanted:
-            ablation_bases.append(
-                (
-                    "dmlt_qhyb13",
-                    dmlt.build_hyb13_subspace(
-                        pool_high, pool_low, pool_clean, rms
-                    ),
-                )
-            )
-        if "dmlt_qpaired13" in wanted:
-            ablation_bases.append(
-                (
-                    "dmlt_qpaired13",
-                    dmlt.build_paired_subspace(
-                        pool_high, pool_low, rms, max_rank=13
-                    ),
-                )
-            )
-        for abl_name, abl_basis in ablation_bases:
-            abl_fit = dmlt.fit_dmlt_orth(
+    try:
+        dmlt_fit: dmlt.DMLTOrthFit | None = None
+        if (
+            dmlt_name in wanted
+            or {
+                "layer_mix_qpaired",
+                "hallutracer_qpaired",
+            }
+            & wanted
+        ):
+            dmlt_fit = dmlt.fit_dmlt_orth(
                 train_seqs,
                 labels,
                 pairs,
                 raw_texts,
                 select_seqs,
                 select_labels,
-                n_train_renderings=1,
+                n_train_renderings=n_train_renderings,
                 n_sel_conditions=n_sel_conditions,
-                fixed_basis=abl_basis,
+                pool_high=pool_high,
+                pool_low=pool_low,
+                candidate_ranks=CANDIDATE_RANKS,
                 reports=reports,
                 lambdas=LAMBDAS,
                 stack_lambdas=STACK_LAMBDAS,
@@ -3624,340 +3940,487 @@ def _fit_comparator_suite(
                 device=device,
                 **shared.dmlt_kwargs(),
             )
-            results[abl_name] = (
-                abl_fit.select_scores,
-                abl_fit.report_scores,
-                {
-                    "selected_rank": abl_fit.selected_rank,
-                    "stack_lambda": abl_fit.stacker.lam,
-                    "criterion": abl_fit.criterion,
-                },
-            )
-            predictors[abl_name] = (_make_dmlt_scorer(abl_fit), None)
+            if dmlt_name in wanted:
+                results[dmlt_name] = (
+                    dmlt_fit.select_scores,
+                    dmlt_fit.report_scores,
+                    {
+                        "selected_rank": dmlt_fit.selected_rank,
+                        "stack_lambda": dmlt_fit.stacker.lam,
+                        "criterion": dmlt_fit.criterion,
+                    },
+                )
+                directions[dmlt_name] = (dmlt_fit.steering_directions(), None)
+                predictors[dmlt_name] = (_make_dmlt_scorer(dmlt_fit), None)
 
-    shared.release_tokens()
-
-    if suffix == "" and "layer_mix_qpaired" in wanted and dmlt_fit is not None:
-        lm_q = sc.fit_layer_mix(
-            train_seqs,
-            labels,
-            select_seqs,
-            select_labels,
-            n_train_renderings=1,
-            n_sel_conditions=n_sel_conditions,
-            standardizer=std,
-            basis=dmlt_fit.basis,
-            reports=reports,
-            lambdas=LAMBDAS,
-            device=device,
-        )
-        results["layer_mix_qpaired"] = (
-            lm_q.select_scores,
-            lm_q.report_scores,
-            dict(lm_q.params),
-        )
-        predictors["layer_mix_qpaired"] = (lm_q.score_sequences, None)
-
-    if (
-        suffix == ""
-        and "hallutracer_qpaired" in wanted
-        and dmlt_fit is not None
-    ):
-        ht_q = sc.fit_hallutracer(
-            train_seqs,
-            labels,
-            select_seqs,
-            select_labels,
-            n_train_renderings=1,
-            n_sel_conditions=n_sel_conditions,
-            standardizer=std,
-            basis=dmlt_fit.basis,
-            reports=reports,
-            lambdas=LAMBDAS,
-            device=device,
-        )
-        results["hallutracer_qpaired"] = (
-            ht_q.select_scores,
-            ht_q.report_scores,
-            dict(ht_q.params),
-        )
-        predictors["hallutracer_qpaired"] = (ht_q.score_sequences, None)
-
-    if suffix == "" and "mlp_stack" in wanted:
-        mlp_fit, mlp_predict = _fit_mlp_stack(
-            train_seqs=train_seqs,
-            labels=labels,
-            pairs=pairs,
-            raw_texts=raw_texts,
-            select_seqs=select_seqs,
-            select_labels=select_labels,
-            n_train_renderings=n_train_renderings,
-            n_sel_conditions=n_sel_conditions,
-            reports=reports,
-            seed=seed,
-            fold_seed=fold_seed,
-            device=device,
-        )
-        results["mlp_stack"] = (
-            mlp_fit.select_scores,
-            mlp_fit.report_scores,
-            {
-                "aggregator_alpha": mlp_fit.aggregator_alpha,
-                "criterion": mlp_fit.criterion,
-            },
-        )
-        predictors["mlp_stack"] = (mlp_predict, None)
-
-    def _record_comp(name: str, fit: sc.ComparatorFit) -> None:
-        _record_comparator_fit(name, fit, results, directions, predictors)
-
-    if f"l2_lr{suffix}" in wanted:
-        _record_comp(
-            f"l2_lr{suffix}",
-            sc.fit_l2_lr(
-                train_seqs,
-                labels,
-                select_seqs,
-                select_labels,
-                n_train_renderings=n_train_renderings,
-                n_sel_conditions=n_sel_conditions,
-                standardizer=std,
-                reports=reports,
-                lambdas=LAMBDAS,
-                device=device,
-            ),
-        )
-    if f"diff_mean{suffix}" in wanted:
-        _record_comp(
-            f"diff_mean{suffix}",
-            sc.fit_diff_mean(
-                train_seqs,
-                labels,
-                select_seqs,
-                select_labels,
-                n_train_renderings=n_train_renderings,
-                n_sel_conditions=n_sel_conditions,
-                standardizer=std,
-                reports=reports,
-            ),
-        )
-    if f"layer_mix{suffix}" in wanted:
-        _record_comp(
-            f"layer_mix{suffix}",
-            sc.fit_layer_mix(
-                train_seqs,
-                labels,
-                select_seqs,
-                select_labels,
-                n_train_renderings=n_train_renderings,
-                n_sel_conditions=n_sel_conditions,
-                standardizer=std,
-                reports=reports,
-                lambdas=LAMBDAS,
-                device=device,
-            ),
-        )
-    if f"hallutracer{suffix}" in wanted:
-        _record_comp(
-            f"hallutracer{suffix}",
-            sc.fit_hallutracer(
-                train_seqs,
-                labels,
-                select_seqs,
-                select_labels,
-                n_train_renderings=n_train_renderings,
-                n_sel_conditions=n_sel_conditions,
-                standardizer=std,
-                reports=reports,
-                lambdas=LAMBDAS,
-                device=device,
-            ),
-        )
-    if f"logistic_stack{suffix}" in wanted:
-        _record_comp(
-            f"logistic_stack{suffix}",
-            sc.fit_logistic_stack(
+        if suffix == "" and "dmlt_no_orth" in wanted:
+            no_fit = dmlt.fit_dmlt_orth(
                 train_seqs,
                 labels,
                 pairs,
                 raw_texts,
                 select_seqs,
                 select_labels,
-                n_train_renderings=n_train_renderings,
+                n_train_renderings=1,
                 n_sel_conditions=n_sel_conditions,
-                standardizer=std,
-                fold_standardizers=shared.fold_standardizers(),
+                candidate_ranks=(0,),
                 reports=reports,
                 lambdas=LAMBDAS,
+                stack_lambdas=STACK_LAMBDAS,
                 n_folds=N_FOLDS,
                 fold_seed=fold_seed,
                 device=device,
-            ),
-        )
-    if f"attention_probe{suffix}" in wanted:
-        _record_comp(
-            f"attention_probe{suffix}",
-            sc.fit_attention_probe(
-                train_seqs,
+                **shared.dmlt_kwargs(),
+            )
+            results["dmlt_no_orth"] = (
+                no_fit.select_scores,
+                no_fit.report_scores,
+                {
+                    "selected_rank": 0,
+                    "stack_lambda": no_fit.stacker.lam,
+                    "criterion": no_fit.criterion,
+                },
+            )
+            directions["dmlt_no_orth"] = (no_fit.steering_directions(), None)
+            predictors["dmlt_no_orth"] = (_make_dmlt_scorer(no_fit), None)
+
+        if suffix == "":
+            ablation_bases: list[tuple[str, dmlt.OrthogonalBasis]] = []
+            if "dmlt_qprd3" in wanted:
+                ablation_bases.append(
+                    (
+                        "dmlt_qprd3",
+                        dmlt.build_prd3_subspace(pool_high, pool_low, rms),
+                    )
+                )
+            if "dmlt_qhyb13" in wanted:
+                ablation_bases.append(
+                    (
+                        "dmlt_qhyb13",
+                        dmlt.build_hyb13_subspace(
+                            pool_high, pool_low, pool_clean, rms
+                        ),
+                    )
+                )
+            if "dmlt_qpaired13" in wanted:
+                ablation_bases.append(
+                    (
+                        "dmlt_qpaired13",
+                        dmlt.build_paired_subspace(
+                            pool_high, pool_low, rms, max_rank=13
+                        ),
+                    )
+                )
+            for abl_name, abl_basis in ablation_bases:
+                abl_fit = dmlt.fit_dmlt_orth(
+                    train_seqs,
+                    labels,
+                    pairs,
+                    raw_texts,
+                    select_seqs,
+                    select_labels,
+                    n_train_renderings=1,
+                    n_sel_conditions=n_sel_conditions,
+                    fixed_basis=abl_basis,
+                    reports=reports,
+                    lambdas=LAMBDAS,
+                    stack_lambdas=STACK_LAMBDAS,
+                    n_folds=N_FOLDS,
+                    fold_seed=fold_seed,
+                    device=device,
+                    **shared.dmlt_kwargs(),
+                )
+                results[abl_name] = (
+                    abl_fit.select_scores,
+                    abl_fit.report_scores,
+                    {
+                        "selected_rank": abl_fit.selected_rank,
+                        "stack_lambda": abl_fit.stacker.lam,
+                        "criterion": abl_fit.criterion,
+                    },
+                )
+                predictors[abl_name] = (_make_dmlt_scorer(abl_fit), None)
+
+        qpaired_anchor: sc.AnchorLRResult | None = None
+        if (
+            suffix == ""
+            and dmlt_fit is not None
+            and ({"layer_mix_qpaired", "hallutracer_qpaired"} & wanted)
+        ):
+            qpaired_anchor = shared.anchor_lr(
                 labels,
                 select_seqs,
                 select_labels,
-                n_train_renderings=n_train_renderings,
                 n_sel_conditions=n_sel_conditions,
-                standardizer=std,
-                reports=reports,
-                lambdas=NEURAL_LAMBDAS,
-                seed=seed,
+                basis=dmlt_fit.basis,
+                lambdas=LAMBDAS,
                 device=device,
-                epochs=_neural_epochs(60),
-            ),
-        )
-    if f"multimax{suffix}" in wanted:
-        _record_comp(
-            f"multimax{suffix}",
-            sc.fit_multimax(
+            )
+
+        if (
+            suffix == ""
+            and "layer_mix_qpaired" in wanted
+            and dmlt_fit is not None
+        ):
+            lm_q = sc.fit_layer_mix(
                 train_seqs,
                 labels,
                 select_seqs,
                 select_labels,
-                n_train_renderings=n_train_renderings,
+                n_train_renderings=1,
                 n_sel_conditions=n_sel_conditions,
                 standardizer=std,
-                reports=reports,
-                mlp_width=KRAMAR_MLP_WIDTH,
-                n_heads=KRAMAR_HEADS,
-                lambdas=NEURAL_LAMBDAS,
-                seed=seed,
-                device=device,
-                epochs=_neural_epochs(50),
-            ),
-        )
-    if f"rolling_mean_attention{suffix}" in wanted:
-        _record_comp(
-            f"rolling_mean_attention{suffix}",
-            sc.fit_rolling_mean_attention(
-                train_seqs,
-                labels,
-                select_seqs,
-                select_labels,
-                n_train_renderings=n_train_renderings,
-                n_sel_conditions=n_sel_conditions,
-                standardizer=std,
-                reports=reports,
-                mlp_width=KRAMAR_MLP_WIDTH,
-                n_heads=KRAMAR_HEADS,
-                lambdas=NEURAL_LAMBDAS,
-                seed=seed,
-                device=device,
-                epochs=_neural_epochs(50),
-            ),
-        )
-    if f"ema_max{suffix}" in wanted:
-        _record_comp(
-            f"ema_max{suffix}",
-            sc.fit_ema_max(
-                train_seqs,
-                labels,
-                select_seqs,
-                select_labels,
-                n_train_renderings=n_train_renderings,
-                n_sel_conditions=n_sel_conditions,
-                standardizer=std,
-                reports=reports,
-                lambdas=NEURAL_LAMBDAS,
-                seed=seed,
-                device=device,
-                epochs=_neural_epochs(50),
-            ),
-        )
-    if f"goodfire_rolling_max{suffix}" in wanted:
-        _record_comp(
-            f"goodfire_rolling_max{suffix}",
-            sc.fit_goodfire_rolling_max(
-                train_seqs,
-                labels,
-                select_seqs,
-                select_labels,
-                n_train_renderings=n_train_renderings,
-                n_sel_conditions=n_sel_conditions,
-                standardizer=std,
+                basis=dmlt_fit.basis,
                 reports=reports,
                 lambdas=LAMBDAS,
                 device=device,
-            ),
-        )
-    if f"goodfire_cov_span{suffix}" in wanted:
-        _record_comp(
-            f"goodfire_cov_span{suffix}",
-            sc.fit_goodfire_cov_span(
+                anchor_lr=qpaired_anchor,
+            )
+            results["layer_mix_qpaired"] = (
+                lm_q.select_scores,
+                lm_q.report_scores,
+                dict(lm_q.params),
+            )
+            predictors["layer_mix_qpaired"] = (lm_q.score_sequences, None)
+
+        if (
+            suffix == ""
+            and "hallutracer_qpaired" in wanted
+            and dmlt_fit is not None
+        ):
+            ht_q = sc.fit_hallutracer(
                 train_seqs,
                 labels,
                 select_seqs,
                 select_labels,
-                n_train_renderings=n_train_renderings,
+                n_train_renderings=1,
                 n_sel_conditions=n_sel_conditions,
                 standardizer=std,
+                basis=dmlt_fit.basis,
                 reports=reports,
-                rank=GOODFIRE_RANK,
-                lambdas=NEURAL_LAMBDAS,
-                seed=seed,
-                device=device,
-                epochs=_neural_epochs(50),
-            ),
-        )
-    if f"far_efc{suffix}" in wanted:
-        _record_comp(
-            f"far_efc{suffix}",
-            sc.fit_far_efc(
-                train_seqs,
-                labels,
-                select_seqs,
-                select_labels,
-                n_train_renderings=n_train_renderings,
-                n_sel_conditions=n_sel_conditions,
-                standardizer=std,
-                reports=reports,
-                d_proj=EFC_PROJ_DIM,
-                n_factors=EFC_FACTORS,
-                lambdas=NEURAL_LAMBDAS,
-                seed=seed,
-                device=device,
-                epochs=_neural_epochs(50),
-            ),
-        )
-    if suffix == "_aug" and "care" in wanted:
-        _record_comp(
-            "care",
-            sc.fit_care(
-                train_seqs,
-                labels,
-                select_seqs,
-                select_labels,
-                n_train_renderings=n_train_renderings,
-                n_sel_conditions=n_sel_conditions,
-                standardizer=std,
-                reports=reports,
-                lambdas=NEURAL_LAMBDAS,
-                vrex_betas=CARE_VREX_BETAS,
-                seed=seed,
-                device=device,
-                epochs=_neural_epochs(80),
-            ),
-        )
-    if f"tfidf{suffix}" in wanted:
-        _record_comp(
-            f"tfidf{suffix}",
-            sc.fit_tfidf_control(
-                train_texts,
-                labels,
-                select_texts,
-                select_labels,
-                n_train_renderings=n_train_renderings,
-                n_sel_conditions=n_sel_conditions,
-                reports=report_texts,
                 lambdas=LAMBDAS,
-            ),
+                device=device,
+                anchor_lr=qpaired_anchor,
+            )
+            results["hallutracer_qpaired"] = (
+                ht_q.select_scores,
+                ht_q.report_scores,
+                dict(ht_q.params),
+            )
+            predictors["hallutracer_qpaired"] = (ht_q.score_sequences, None)
+        del qpaired_anchor
+
+        if suffix == "" and "mlp_stack" in wanted:
+            mlp_fit, mlp_predict = _fit_mlp_stack(
+                train_seqs=train_seqs,
+                labels=labels,
+                pairs=pairs,
+                raw_texts=raw_texts,
+                select_seqs=select_seqs,
+                select_labels=select_labels,
+                n_train_renderings=n_train_renderings,
+                n_sel_conditions=n_sel_conditions,
+                reports=reports,
+                seed=seed,
+                fold_seed=fold_seed,
+                device=device,
+            )
+            results["mlp_stack"] = (
+                mlp_fit.select_scores,
+                mlp_fit.report_scores,
+                {
+                    "aggregator_alpha": mlp_fit.aggregator_alpha,
+                    "criterion": mlp_fit.criterion,
+                },
+            )
+            predictors["mlp_stack"] = (mlp_predict, None)
+
+        def _record_comp(name: str, fit: sc.ComparatorFit) -> None:
+            _record_comparator_fit(name, fit, results, directions, predictors)
+
+        need_unproj_anchor = bool(
+            {
+                f"l2_lr{suffix}",
+                f"layer_mix{suffix}",
+                f"hallutracer{suffix}",
+                f"logistic_stack{suffix}",
+            }
+            & wanted
         )
+        unproj_anchor = (
+            shared.anchor_lr(
+                labels,
+                select_seqs,
+                select_labels,
+                n_sel_conditions=n_sel_conditions,
+                lambdas=LAMBDAS,
+                device=device,
+            )
+            if need_unproj_anchor
+            else None
+        )
+
+        if f"l2_lr{suffix}" in wanted:
+            _record_comp(
+                f"l2_lr{suffix}",
+                sc.fit_l2_lr(
+                    train_seqs,
+                    labels,
+                    select_seqs,
+                    select_labels,
+                    n_train_renderings=n_train_renderings,
+                    n_sel_conditions=n_sel_conditions,
+                    standardizer=std,
+                    reports=reports,
+                    lambdas=LAMBDAS,
+                    device=device,
+                    anchor_lr=unproj_anchor,
+                ),
+            )
+        if f"diff_mean{suffix}" in wanted:
+            _record_comp(
+                f"diff_mean{suffix}",
+                sc.fit_diff_mean(
+                    train_seqs,
+                    labels,
+                    select_seqs,
+                    select_labels,
+                    n_train_renderings=n_train_renderings,
+                    n_sel_conditions=n_sel_conditions,
+                    standardizer=std,
+                    reports=reports,
+                ),
+            )
+        if f"layer_mix{suffix}" in wanted:
+            _record_comp(
+                f"layer_mix{suffix}",
+                sc.fit_layer_mix(
+                    train_seqs,
+                    labels,
+                    select_seqs,
+                    select_labels,
+                    n_train_renderings=n_train_renderings,
+                    n_sel_conditions=n_sel_conditions,
+                    standardizer=std,
+                    reports=reports,
+                    lambdas=LAMBDAS,
+                    device=device,
+                    anchor_lr=unproj_anchor,
+                ),
+            )
+        if f"hallutracer{suffix}" in wanted:
+            _record_comp(
+                f"hallutracer{suffix}",
+                sc.fit_hallutracer(
+                    train_seqs,
+                    labels,
+                    select_seqs,
+                    select_labels,
+                    n_train_renderings=n_train_renderings,
+                    n_sel_conditions=n_sel_conditions,
+                    standardizer=std,
+                    reports=reports,
+                    lambdas=LAMBDAS,
+                    device=device,
+                    anchor_lr=unproj_anchor,
+                ),
+            )
+        if f"logistic_stack{suffix}" in wanted:
+            _record_comp(
+                f"logistic_stack{suffix}",
+                sc.fit_logistic_stack(
+                    train_seqs,
+                    labels,
+                    pairs,
+                    raw_texts,
+                    select_seqs,
+                    select_labels,
+                    n_train_renderings=n_train_renderings,
+                    n_sel_conditions=n_sel_conditions,
+                    standardizer=std,
+                    fold_standardizers=shared.fold_standardizers(),
+                    reports=reports,
+                    lambdas=LAMBDAS,
+                    n_folds=N_FOLDS,
+                    fold_seed=fold_seed,
+                    device=device,
+                    anchor_lr=unproj_anchor,
+                    train_last=shared.train_last(),
+                ),
+            )
+        del unproj_anchor
+        shared.release_anchor_lr()
+        shared.release_last()
+
+        if f"attention_probe{suffix}" in wanted:
+            _record_comp(
+                f"attention_probe{suffix}",
+                sc.fit_attention_probe(
+                    train_seqs,
+                    labels,
+                    select_seqs,
+                    select_labels,
+                    n_train_renderings=n_train_renderings,
+                    n_sel_conditions=n_sel_conditions,
+                    standardizer=std,
+                    reports=reports,
+                    lambdas=NEURAL_LAMBDAS,
+                    seed=seed,
+                    device=device,
+                    epochs=_neural_epochs(60),
+                    train_mean=shared.train_mean(),
+                ),
+            )
+        if f"multimax{suffix}" in wanted:
+            _record_comp(
+                f"multimax{suffix}",
+                sc.fit_multimax(
+                    train_seqs,
+                    labels,
+                    select_seqs,
+                    select_labels,
+                    n_train_renderings=n_train_renderings,
+                    n_sel_conditions=n_sel_conditions,
+                    standardizer=std,
+                    reports=reports,
+                    mlp_width=KRAMAR_MLP_WIDTH,
+                    n_heads=KRAMAR_HEADS,
+                    lambdas=NEURAL_LAMBDAS,
+                    seed=seed,
+                    device=device,
+                    epochs=_neural_epochs(50),
+                ),
+            )
+        if f"rolling_mean_attention{suffix}" in wanted:
+            _record_comp(
+                f"rolling_mean_attention{suffix}",
+                sc.fit_rolling_mean_attention(
+                    train_seqs,
+                    labels,
+                    select_seqs,
+                    select_labels,
+                    n_train_renderings=n_train_renderings,
+                    n_sel_conditions=n_sel_conditions,
+                    standardizer=std,
+                    reports=reports,
+                    mlp_width=KRAMAR_MLP_WIDTH,
+                    n_heads=KRAMAR_HEADS,
+                    lambdas=NEURAL_LAMBDAS,
+                    seed=seed,
+                    device=device,
+                    epochs=_neural_epochs(50),
+                ),
+            )
+        if f"ema_max{suffix}" in wanted:
+            _record_comp(
+                f"ema_max{suffix}",
+                sc.fit_ema_max(
+                    train_seqs,
+                    labels,
+                    select_seqs,
+                    select_labels,
+                    n_train_renderings=n_train_renderings,
+                    n_sel_conditions=n_sel_conditions,
+                    standardizer=std,
+                    reports=reports,
+                    lambdas=NEURAL_LAMBDAS,
+                    seed=seed,
+                    device=device,
+                    epochs=_neural_epochs(50),
+                ),
+            )
+        if f"goodfire_rolling_max{suffix}" in wanted:
+            _record_comp(
+                f"goodfire_rolling_max{suffix}",
+                sc.fit_goodfire_rolling_max(
+                    train_seqs,
+                    labels,
+                    select_seqs,
+                    select_labels,
+                    n_train_renderings=n_train_renderings,
+                    n_sel_conditions=n_sel_conditions,
+                    standardizer=std,
+                    reports=reports,
+                    lambdas=LAMBDAS,
+                    device=device,
+                    train_mean=shared.train_mean(),
+                ),
+            )
+        shared.release_mean()
+        if f"goodfire_cov_span{suffix}" in wanted:
+            _record_comp(
+                f"goodfire_cov_span{suffix}",
+                sc.fit_goodfire_cov_span(
+                    train_seqs,
+                    labels,
+                    select_seqs,
+                    select_labels,
+                    n_train_renderings=n_train_renderings,
+                    n_sel_conditions=n_sel_conditions,
+                    standardizer=std,
+                    reports=reports,
+                    rank=GOODFIRE_RANK,
+                    lambdas=NEURAL_LAMBDAS,
+                    seed=seed,
+                    device=device,
+                    epochs=_neural_epochs(50),
+                ),
+            )
+        if f"far_efc{suffix}" in wanted:
+            _record_comp(
+                f"far_efc{suffix}",
+                sc.fit_far_efc(
+                    train_seqs,
+                    labels,
+                    select_seqs,
+                    select_labels,
+                    n_train_renderings=n_train_renderings,
+                    n_sel_conditions=n_sel_conditions,
+                    standardizer=std,
+                    reports=reports,
+                    d_proj=EFC_PROJ_DIM,
+                    n_factors=EFC_FACTORS,
+                    lambdas=NEURAL_LAMBDAS,
+                    seed=seed,
+                    device=device,
+                    epochs=_neural_epochs(50),
+                ),
+            )
+        if suffix == "_aug" and "care" in wanted:
+            _record_comp(
+                "care",
+                sc.fit_care(
+                    train_seqs,
+                    labels,
+                    select_seqs,
+                    select_labels,
+                    n_train_renderings=n_train_renderings,
+                    n_sel_conditions=n_sel_conditions,
+                    standardizer=std,
+                    reports=reports,
+                    lambdas=NEURAL_LAMBDAS,
+                    vrex_betas=CARE_VREX_BETAS,
+                    seed=seed,
+                    device=device,
+                    epochs=_neural_epochs(80),
+                ),
+            )
+        if f"tfidf{suffix}" in wanted:
+            _record_comp(
+                f"tfidf{suffix}",
+                sc.fit_tfidf_control(
+                    train_texts,
+                    labels,
+                    select_texts,
+                    select_labels,
+                    n_train_renderings=n_train_renderings,
+                    n_sel_conditions=n_sel_conditions,
+                    reports=report_texts,
+                    lambdas=LAMBDAS,
+                ),
+            )
+    finally:
+        shared.release_tokens()
     return results, directions, predictors
 
 
