@@ -1065,22 +1065,29 @@ Deviations: none at the time of writing.
     `stage="fit"`: each clean `(regime, size)` unit (`clean_<regime>_n<size>`),
     each augmented `(size, draw_idx)` unit (`aug_regime2_n<size>_d<draw_idx>`),
     and the logit controls unit (`controls`, piggybacked on the first scored
-    unit with `0` extra forwards on uninterrupted runs, plus a minimal
+    unit with `0` extra controls forwards on uninterrupted runs, plus a minimal
     `predictors=()` fallback if only `controls` is missing or corrupted) is
     scored on test endpoints, suppression, steering (`regime2` `max_size`
     clean), and `truth_universal` OOD anchors immediately after fitting,
     persisted atomically via `np.savez(..., allow_pickle=False)` and atomic
     JSON with sha256 file digests (zero pickle, zero changes to `dmlt_orth.py`
-    or `sota_comparators.py`), and freed immediately.
+    or `sota_comparators.py`), and freed immediately. Scoring each unit right
+    after fit repeats test/suppression forwards once per unit (`8` clean + `18`
+    aug = `26` passes per task, and `4` OOD passes on `truth_universal`); this
+    test-forward cost will be measured on L4 and included in the Stage A
+    relaunch wall-time and CCU proposal before requesting user approval.
   - Added fail-fast pre-load identity verification (`_load_unit_markers`
     alongside `_load_task_markers` before `load_reader_model`) refusing any
     unit marker from another `git_sha`, `config`, or `device`, plus smart
     extraction skipping on resume (`tr_clean`, `regime1` packing, `sel`/`pool`)
     and automatic cleanup of `resume/units/<task>/` (and empty `resume/units/`)
-    once `resume/task_<task>.json` is committed.
-  - Added `self._disk_file.flush()` inside `_EmaStreamLoader._store_chunk`'s
-    `try:` block so delayed `ENOSPC` errors during buffered flush trigger
-    clean truncation and overflow replay fallback.
+    once `resume/task_<task>.json` is committed (and when restoring an intact
+    task marker).
+  - Opened `_EmaStreamLoader._store_chunk`'s ephemeral disk spill file
+    unbuffered (`buffering=0`) and added `self._disk_file.flush()` inside its
+    `try:` block so `ENOSPC` errors trigger immediate truncation without
+    leaving an unflushed user-space buffer tail and fall back cleanly to
+    overflow replay.
 - **Equivalence verification:** CPU differential tests on `sentiment` and
   `truth_universal` (`2` sizes x `2` draws, all clean and augmented readers:
   `14` output files and `748` `.npz` arrays) confirm `100%` byte-identical

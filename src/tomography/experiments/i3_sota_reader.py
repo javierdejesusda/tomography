@@ -2601,7 +2601,7 @@ def _record_comparator_fit(
             directions[name] = (fit.layer_weights, None)
 
 
-def _write_all(handle: io.BufferedIOBase, view: memoryview) -> None:
+def _write_all(handle: io.RawIOBase, view: memoryview) -> None:
     """Writes every byte in `view` to `handle`."""
     total = len(view)
     written = 0
@@ -2612,7 +2612,7 @@ def _write_all(handle: io.BufferedIOBase, view: memoryview) -> None:
         written += n
 
 
-def _read_exact(handle: io.BufferedIOBase, view: memoryview) -> None:
+def _read_exact(handle: io.RawIOBase, view: memoryview) -> None:
     """Reads `len(view)` bytes from `handle` into `view`."""
     total = len(view)
     pos = 0
@@ -2668,7 +2668,7 @@ class _EmaStreamLoader:
         self._host_chunks: dict[tuple[int, int], torch.Tensor] = {}
         self._disk_index: dict[tuple[int, int], tuple[int, int]] = {}
         self._stack = ExitStack()
-        self._disk_file: io.BufferedIOBase | None = None
+        self._disk_file: io.RawIOBase | None = None
         self._disk_path: Path | None = None
         self._pinned_buf: torch.Tensor | None = None
         self._closed = False
@@ -2797,10 +2797,11 @@ class _EmaStreamLoader:
                             prefix="ema_replay_",
                             suffix=".bin",
                             mode="w+b",
+                            buffering=0,
                             delete=False,
                         )
                     )
-                    self._disk_file = cast(io.BufferedIOBase, tmp.file)
+                    self._disk_file = cast(io.RawIOBase, tmp.file)
                     self._disk_path = Path(tmp.name)
                 self._disk_file.seek(offset)
                 _write_all(
@@ -4921,7 +4922,20 @@ def _intact_controls_unit(
     n_test: int,
     n_ep: int,
 ) -> dict[str, Any] | None:
-    """Returns `marker` when the `controls` unit checkpoint is intact."""
+    """Returns `marker` when the `controls` unit checkpoint is intact.
+
+    Args:
+        run_dir: The fit run directory.
+        task: Task name owning the unit.
+        marker: Pre-validated unit marker dict, or None.
+        n_sel: Number of selection examples.
+        n_sel_conds: Number of selection conditions.
+        n_test: Number of test examples.
+        n_ep: Number of test endpoint conditions.
+
+    Returns:
+        The intact marker dict, or None if missing, modified, or malformed.
+    """
     base = _intact_unit_base(run_dir, task, _CONTROLS_UNIT, marker)
     if base is None:
         return None
@@ -4957,7 +4971,21 @@ def _intact_clean_unit(
     need_steering: bool,
     need_ood: bool,
 ) -> dict[str, Any] | None:
-    """Returns `marker` when a clean `(regime, size)` unit checkpoint holds."""
+    """Returns `marker` when a clean `(regime, size)` unit checkpoint holds.
+
+    Args:
+        run_dir: The fit run directory.
+        task: Task name owning the unit.
+        regime: Regime (`regime1` or `regime2`).
+        size: Pair count of the training draw size.
+        n_draws: Number of draws expected at `size`.
+        marker: Pre-validated unit marker dict, or None.
+        need_steering: Whether steering records must be present in payload.
+        need_ood: Whether `truth_universal` OOD arrays must be present.
+
+    Returns:
+        The intact marker dict, or None if missing, modified, or malformed.
+    """
     unit = _clean_unit_name(regime, size)
     base = _intact_unit_base(run_dir, task, unit, marker)
     if base is None:
@@ -5006,7 +5034,19 @@ def _intact_aug_unit(
     *,
     need_ood: bool,
 ) -> dict[str, Any] | None:
-    """Returns `marker` when an aug `(size, draw_idx)` unit checkpoint holds."""
+    """Returns `marker` when an aug `(size, draw_idx)` unit checkpoint holds.
+
+    Args:
+        run_dir: The fit run directory.
+        task: Task name owning the unit.
+        size: Pair count of the training draw size.
+        draw_idx: Zero-based draw index.
+        marker: Pre-validated unit marker dict, or None.
+        need_ood: Whether `truth_universal` OOD arrays must be present.
+
+    Returns:
+        The intact marker dict, or None if missing, modified, or malformed.
+    """
     unit = _aug_unit_name(size, draw_idx)
     base = _intact_unit_base(run_dir, task, unit, marker)
     if base is None:
@@ -5116,7 +5156,26 @@ def _score_unit_test_and_sup(
     Float64Array | None,
     dict[str, Any] | None,
 ]:
-    """Scores one unit's predictors on test endpoints, suppression, steering."""
+    """Scores one unit's predictors on test endpoints, suppression, steering.
+
+    Args:
+        loaded: Float32 wrapped model.
+        ep_conds: Test endpoint conditions in evaluation order.
+        ep_rendered: Rendered test prompts per endpoint condition.
+        sup_rendered: Rendered suppression prompts.
+        predictors: Active fitted predictors for this unit.
+        task: Task name.
+        batch_size: Prompts per forward pass.
+        need_r1: Whether Regime I views are needed for `predictors`.
+        need_ctrl: Whether zero-shot and entropy controls should be collected.
+        steering_dirs: Steering directions by reader when computing steering
+            diagnostics, or None.
+        test_labels: Binary labels aligned to `ep_rendered`.
+
+    Returns:
+        Tuple of `(ep_scores, sup_scores, ep_zs, ep_ent, sup_zs, sup_ent,
+        steering_out)`.
+    """
     n_test = len(test_labels)
     n_ep = len(ep_conds)
     ep_scores = [np.empty((n_test, n_ep), dtype=np.float64) for _ in predictors]
@@ -5262,6 +5321,17 @@ def _extract_selection_controls(
 
     Chunks by a multiple of `batch_size` so forward batch padding matches an
     uninterrupted full `extract_prompts` call bit-for-bit.
+
+    Args:
+        loaded: Float32 wrapped model.
+        rendered_sel: Rendered selection prompts in example-major order.
+        task: Task name.
+        batch_size: Prompts per forward pass.
+        n_sel: Number of selection examples.
+        n_sel_conds: Number of selection conditions per example.
+
+    Returns:
+        Tuple `(sel_zero_shot, sel_entropy)` shaped `(n_sel, n_sel_conds)`.
     """
     n_total = len(rendered_sel)
     zs_out = np.empty(n_total, dtype=np.float64)
@@ -5308,7 +5378,27 @@ def _assemble_task_from_units(
     dict[str, Any] | None,
     dict[str, Any] | None,
 ]:
-    """Rebuilds exact task arrays, audits, steering, and OOD summaries."""
+    """Rebuilds exact task arrays, audits, steering, and OOD summaries.
+
+    Args:
+        run_dir: The fit run directory.
+        task: Task name being assembled.
+        active_regimes: Active regimes in canonical order.
+        t_draws: Draw plan mapping size to draw pairs.
+        sel_ex: Selection examples.
+        test_ex: Test examples.
+        test_labels: Binary labels aligned to `test_ex`.
+        compound_ex: Compound anchor examples for `truth_universal`.
+        tqa_ex: TruthfulQA anchor examples for `truth_universal`.
+        intact_clean: Validated clean unit markers keyed by `(regime, size)`.
+        intact_aug: Validated aug unit markers keyed by `(size, draw_idx)`.
+        controls_marker: Validated `controls` unit marker.
+
+    Returns:
+        Tuple `(arrays, audits, steering_out, aug_cache_modes, sup_task,
+        comp_out, tqa_out)` matching an uninterrupted run in value and key
+        order.
+    """
     max_size = max(t_draws)
     ctrl_npz, _ = _unit_paths(run_dir, task, _CONTROLS_UNIT)
     ctrl_arrs = _load_unit_npz(ctrl_npz, controls_marker["array_keys"])
@@ -6078,6 +6168,8 @@ def _fit_stage(run_dir: RunDir, config: Config, cuda: str | None) -> None:
                     timings=timings,
                     ood_summary=ood_summary,
                 )
+                if not is_pilot:
+                    _cleanup_task_units(run_dir, task)
                 continue
 
             used = {pair for per in t_draws.values() for d in per for pair in d}

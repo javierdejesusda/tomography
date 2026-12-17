@@ -2399,12 +2399,16 @@ def _assert_same_outputs(expected: Path, actual: Path) -> tuple[int, int]:
 
 
 def _assert_same_key_order(expected: Path, actual: Path) -> None:
-    for name in ("checks", "ood_anchors", "scores", "summary"):
-        want = json.loads((expected / f"{name}.json").read_text("utf-8"))
-        got = json.loads((actual / f"{name}.json").read_text("utf-8"))
-        assert json.dumps(_strip_volatile(got["data"])) == json.dumps(
-            _strip_volatile(want["data"])
-        ), name
+    json_files = [
+        rel for rel in _output_files(expected) if rel.suffix == ".json"
+    ]
+    assert json_files
+    for rel in json_files:
+        want = json.loads((expected / rel).read_text("utf-8"))
+        got = json.loads((actual / rel).read_text("utf-8"))
+        assert json.dumps(_strip_volatile(got)) == json.dumps(
+            _strip_volatile(want)
+        ), rel
 
 
 def _resume_cfg(tag: str) -> i3.Config:
@@ -2596,11 +2600,15 @@ def test_fit_restores_a_valid_marker_without_extracting(
         tiny_qwen3_long, tmp_path, monkeypatch, "resume-restore"
     )
     _fake_marker(rdir, "sentiment")
+    stale_units = rdir.path / "resume" / "units" / "sentiment"
+    stale_units.mkdir(parents=True, exist_ok=True)
+    (stale_units / "stale.npz").write_bytes(b"leftover")
     seen: list[str] = []
     _spy_extraction(monkeypatch, seen, raise_on="sentiment")
     i3.run(cfg, rdir)
 
     assert seen == []
+    assert not (rdir.path / "resume" / "units").exists()
     checks = rdir.read_json("checks")
     assert checks == {
         "sentiment": {"binding_checked": 7, "aug_cache_modes": []}
@@ -3537,6 +3545,7 @@ def test_ema_stream_loader_flush_oserror_falls_back_cleanly(
     orig_ntf = tempfile.NamedTemporaryFile
     flush_calls = 0
     truncates: list[int] = []
+    seen_buffering: list[int | None] = []
 
     class _FlushFailFile:
         def __init__(self, inner: Any) -> None:
@@ -3574,6 +3583,7 @@ def test_ema_stream_loader_flush_oserror_falls_back_cleanly(
             self._inner.close()
 
     def wrapped_ntf(*args: Any, **kwargs: Any) -> Any:
+        seen_buffering.append(kwargs.get("buffering"))
         return _WrappedTmp(orig_ntf(*args, **kwargs))
 
     monkeypatch.setattr(tempfile, "NamedTemporaryFile", wrapped_ntf)
@@ -3591,6 +3601,7 @@ def test_ema_stream_loader_flush_oserror_falls_back_cleanly(
             for key in chunks:
                 x, _, _ = loader(*key)
                 assert torch.equal(x, refs[key])
+        assert seen_buffering == [0]
         assert flush_calls >= 2
         assert set(loader._disk_index) == {chunks[0]}
         assert truncates == [loader._disk_used]
