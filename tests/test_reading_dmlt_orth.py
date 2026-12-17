@@ -1471,3 +1471,264 @@ def test_fit_dmlt_orth_rejects_precomputed_mean_for_unit_lengths() -> None:
     )
     with pytest.raises(ValueError, match="train_mean"):
         fit(train_mean=unit_train.last_tokens())
+
+
+class _LayerReadTracker(np.ndarray):
+    """Float32 ndarray subclass recording the sequence of layer indices read."""
+
+    layer_reads: list[int]
+
+    def __new__(cls, arr: np.ndarray) -> "_LayerReadTracker":
+        obj = np.asarray(arr, dtype=np.float32).view(cls)
+        obj.layer_reads = []
+        return obj
+
+    def __array_finalize__(self, obj: object) -> None:
+        if obj is None:
+            return
+        self.layer_reads = getattr(obj, "layer_reads", [])
+
+    def __getitem__(self, key: Any) -> Any:
+        if (
+            isinstance(key, tuple)
+            and len(key) >= 1
+            and isinstance(key[0], (int, np.integer))
+        ):
+            self.layer_reads.append(int(key[0]))
+        return super().__getitem__(key)
+
+
+def _assert_monotonic_layers(reads: list[int], n_layers: int) -> None:
+    assert reads, "expected at least one layer read"
+    assert set(reads) == set(range(n_layers))
+    assert reads == sorted(reads), f"layers revisited out of order: {reads}"
+
+
+@pytest.mark.parametrize("n_renderings", [1, 3])
+def test_fit_clean_and_fold_standardizers_bit_identical_and_single_pass(
+    n_renderings: int,
+) -> None:
+    inp = _synthetic_dmlt_inputs(n_renderings, seed=19 + n_renderings)
+    raw_seqs: TokenSequences = inp["train_seqs"]
+    folds = mr.cluster_pair_folds(
+        pair_matrix(inp["pairs"]),
+        inp["raw_texts"],
+        n_folds=3,
+        seed=11,
+    )
+    ref_std = dmlt_orth.fit_clean_standardizer(
+        raw_seqs, n_renderings, chunk_items=5
+    )
+    ref_folds = dmlt_orth.fit_fold_standardizers(
+        raw_seqs, folds, n_renderings, chunk_items=5
+    )
+
+    tracked = _LayerReadTracker(raw_seqs.data)
+    tracked_seqs = TokenSequences(data=tracked, offsets=raw_seqs.offsets)
+    got_std, got_folds = dmlt_orth.fit_clean_and_fold_standardizers(
+        tracked_seqs, folds, n_renderings, chunk_items=5
+    )
+
+    assert np.array_equal(got_std.mean, ref_std.mean)
+    assert np.array_equal(got_std.rms, ref_std.rms)
+    assert len(got_folds) == len(ref_folds)
+    for got_f, ref_f in zip(got_folds, ref_folds, strict=True):
+        assert np.array_equal(got_f.mean, ref_f.mean)
+        assert np.array_equal(got_f.rms, ref_f.rms)
+    _assert_monotonic_layers(tracked.layer_reads, raw_seqs.n_layers)
+    # One read per layer (or per clean chunk), never 6x2 sweeps.
+    assert len(tracked.layer_reads) <= raw_seqs.n_layers * (
+        (inp["labels"].size + 4) // 5
+    )
+
+
+def test_fit_dmlt_orth_multi_rank_hoisted_matches_reference() -> None:
+    inp = _synthetic_dmlt_inputs(2, seed=29)
+    raw_tr: TokenSequences = inp["train_seqs"]
+    raw_sel: TokenSequences = inp["select_seqs"]
+    ranks = (0, 2, 4)
+    n_folds = 3
+    fold_seed = 7
+    chunk_items = 5
+
+    folds = mr.cluster_pair_folds(
+        pair_matrix(inp["pairs"]),
+        inp["raw_texts"],
+        n_folds=n_folds,
+        seed=fold_seed,
+    )
+    std = dmlt_orth.fit_clean_standardizer(raw_tr, 2, chunk_items=chunk_items)
+    fold_stds = dmlt_orth.fit_fold_standardizers(
+        raw_tr, folds, 2, chunk_items=chunk_items
+    )
+    tr_last = raw_tr.last_tokens_f32()
+    tr_mean = dmlt_orth.mean_tokens_or_none(raw_tr, chunk_items=chunk_items)
+    full_basis = build_paired_subspace(
+        inp["pool_high"], inp["pool_low"], std.rms, max_rank=max(ranks)
+    )
+
+    # Reference: run _fit_part_a_for_basis independently per candidate rank.
+    ref_clean: dict[int, float] = {}
+    ref_worst: dict[int, float] = {}
+    ref_fits: dict[int, Any] = {}
+    for k in ranks:
+        basis_k = full_basis.truncate(k)
+        fit_k = dmlt_orth._fit_part_a_for_basis(
+            raw_tr,
+            tr_last,
+            tr_mean,
+            inp["labels"],
+            2,
+            folds,
+            fold_stds,
+            raw_sel,
+            inp["select_labels"],
+            2,
+            std,
+            basis_k,
+            lambdas=LAMBDAS,
+            stack_lambdas=dmlt_orth.STACK_LAMBDAS,
+            window=dmlt_orth.ROLLING_WINDOW,
+            chunk_items=chunk_items,
+            layer_chunk=None,
+            device="cpu",
+        )
+        ref_clean[k] = float(auroc(fit_k[6][:, 0], inp["select_labels"]))
+        ref_worst[k] = float(fit_k[5])
+        ref_fits[k] = (basis_k, *fit_k)
+    ref = dmlt_orth._assemble_dmlt_orth_fit(
+        std,
+        ref_clean,
+        ref_worst,
+        ref_fits,
+        clean_guard_tol=dmlt_orth.CLEAN_GUARD_TOL,
+        window=dmlt_orth.ROLLING_WINDOW,
+        reports=(),
+        chunk_items=chunk_items,
+    )
+
+    tr_tracked = _LayerReadTracker(raw_tr.data)
+    sel_tracked = _LayerReadTracker(raw_sel.data)
+    got = fit_dmlt_orth(
+        TokenSequences(data=tr_tracked, offsets=raw_tr.offsets),
+        inp["labels"],
+        inp["pairs"],
+        inp["raw_texts"],
+        TokenSequences(data=sel_tracked, offsets=raw_sel.offsets),
+        inp["select_labels"],
+        n_train_renderings=2,
+        n_sel_conditions=2,
+        pool_high=inp["pool_high"],
+        pool_low=inp["pool_low"],
+        candidate_ranks=ranks,
+        n_folds=n_folds,
+        fold_seed=fold_seed,
+        chunk_items=chunk_items,
+        standardizer=std,
+        fold_standardizers=fold_stds,
+        train_last=tr_last,
+        train_mean=tr_mean,
+    )
+
+    _assert_dmlt_fits_identical(got, ref)
+    _assert_monotonic_layers(sel_tracked.layer_reads, raw_sel.n_layers)
+    _assert_monotonic_layers(tr_tracked.layer_reads, raw_tr.n_layers)
+    # Selection read once per (layer, chunk), not once per rank.
+    n_sel_chunks = (raw_sel.n_items + chunk_items - 1) // chunk_items
+    assert len(sel_tracked.layer_reads) == raw_sel.n_layers * n_sel_chunks
+
+
+def test_dmlt_accumulator_add_shard_hoisted_matches_monolithic() -> None:
+    inp = _synthetic_dmlt_inputs(2, seed=31)
+    raw_tr: TokenSequences = inp["train_seqs"]
+    raw_sel: TokenSequences = inp["select_seqs"]
+    ranks = (0, 2, 4)
+    chunk_items = 5
+
+    ref = fit_dmlt_orth(
+        raw_tr,
+        inp["labels"],
+        inp["pairs"],
+        inp["raw_texts"],
+        raw_sel,
+        inp["select_labels"],
+        n_train_renderings=2,
+        n_sel_conditions=2,
+        pool_high=inp["pool_high"],
+        pool_low=inp["pool_low"],
+        candidate_ranks=ranks,
+        n_folds=3,
+        fold_seed=5,
+        chunk_items=chunk_items,
+        layer_chunk=1,
+    )
+
+    sel_tracked = _LayerReadTracker(raw_sel.data)
+    acc = dmlt_orth.DMLTOrthLayerAccumulator(
+        n_layers=raw_tr.n_layers,
+        d_model=raw_tr.d_model,
+        labels=inp["labels"],
+        pairs=inp["pairs"],
+        texts=inp["raw_texts"],
+        select_seqs=TokenSequences(data=sel_tracked, offsets=raw_sel.offsets),
+        select_labels=inp["select_labels"],
+        n_train_renderings=2,
+        n_sel_conditions=2,
+        pool_high=inp["pool_high"],
+        pool_low=inp["pool_low"],
+        candidate_ranks=ranks,
+        n_folds=3,
+        fold_seed=5,
+        chunk_items=chunk_items,
+        layer_chunk=1,
+    )
+    mid = raw_tr.n_layers // 2
+    for l0, l1 in ((0, mid), (mid, raw_tr.n_layers)):
+        shard_tr = _LayerReadTracker(raw_tr.data[l0:l1])
+        shard_seqs = TokenSequences(data=shard_tr, offsets=raw_tr.offsets)
+        shard_std, shard_fold_stds = dmlt_orth.fit_clean_and_fold_standardizers(
+            shard_seqs, acc.folds, 2, chunk_items=chunk_items
+        )
+        shard_last = shard_seqs.last_tokens_f32()
+        shard_mean = dmlt_orth.mean_tokens_or_none(
+            shard_seqs, chunk_items=chunk_items
+        )
+        shard_tr.layer_reads.clear()
+        acc.add_shard(
+            l0,
+            shard_seqs,
+            shard_last=shard_last,
+            shard_mean=shard_mean,
+            shard_std=shard_std,
+            shard_fold_stds=shard_fold_stds,
+        )
+        _assert_monotonic_layers(shard_tr.layer_reads, l1 - l0)
+
+    got = acc.finalize()
+    _assert_dmlt_fits_identical(got, ref)
+    n_sel_chunks = (raw_sel.n_items + chunk_items - 1) // chunk_items
+    assert len(sel_tracked.layer_reads) == raw_sel.n_layers * n_sel_chunks
+
+
+def test_resolve_device_layer_chunk_and_exact_logistic_chunk_parity() -> None:
+    cpu_chunk = dmlt_orth._resolve_device_layer_chunk(
+        28, 8192, 1024, "cpu", None
+    )
+    cuda_chunk = dmlt_orth._resolve_device_layer_chunk(
+        28, 8192, 1024, "cuda", None
+    )
+    assert cpu_chunk == 4
+    assert cuda_chunk == 28
+    assert dmlt_orth._resolve_device_layer_chunk(28, 8192, 1024, "cuda", 3) == 3
+
+    rng = np.random.default_rng(307)
+    x = rng.standard_normal((5, 32, 10))
+    labels = np.array([i % 2 for i in range(32)], dtype=np.int64)
+    w_full, b_full = fit_l2_logistic_weights(
+        x, labels, LAMBDAS, per_layer=False, layer_chunk=5
+    )
+    w_one, b_one = fit_l2_logistic_weights(
+        x, labels, LAMBDAS, per_layer=False, layer_chunk=1
+    )
+    assert np.array_equal(w_one, w_full)
+    assert np.array_equal(b_one, b_full)
