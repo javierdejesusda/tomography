@@ -42,6 +42,8 @@ from typing import Any
 from typing import Literal
 from typing import NoReturn
 from typing import cast
+import zipfile
+import zlib
 
 import numpy as np
 from numpy.typing import NDArray
@@ -101,6 +103,8 @@ REGIMES: tuple[Regime, ...] = ("regime1", "regime2")
 STUDY_TAG = srs.STUDY_TAG
 DEVIATION_FILE = "deviation.json"
 RESUME_DIR = "resume"
+RESUME_UNITS_DIR = "units"
+_CONTROLS_UNIT = "controls"
 # Keys of `ood_anchors.json` that only `truth_universal` fills.
 _TRUTH_OOD_KEYS = ("compound", "truthfulqa", "lodo")
 GO_PLACEHOLDER = "FILL IN"
@@ -2597,7 +2601,7 @@ def _record_comparator_fit(
             directions[name] = (fit.layer_weights, None)
 
 
-def _write_all(handle: io.BufferedIOBase, view: memoryview) -> None:
+def _write_all(handle: io.RawIOBase, view: memoryview) -> None:
     """Writes every byte in `view` to `handle`."""
     total = len(view)
     written = 0
@@ -2608,7 +2612,7 @@ def _write_all(handle: io.BufferedIOBase, view: memoryview) -> None:
         written += n
 
 
-def _read_exact(handle: io.BufferedIOBase, view: memoryview) -> None:
+def _read_exact(handle: io.RawIOBase, view: memoryview) -> None:
     """Reads `len(view)` bytes from `handle` into `view`."""
     total = len(view)
     pos = 0
@@ -2664,7 +2668,7 @@ class _EmaStreamLoader:
         self._host_chunks: dict[tuple[int, int], torch.Tensor] = {}
         self._disk_index: dict[tuple[int, int], tuple[int, int]] = {}
         self._stack = ExitStack()
-        self._disk_file: io.BufferedIOBase | None = None
+        self._disk_file: io.RawIOBase | None = None
         self._disk_path: Path | None = None
         self._pinned_buf: torch.Tensor | None = None
         self._closed = False
@@ -2793,15 +2797,17 @@ class _EmaStreamLoader:
                             prefix="ema_replay_",
                             suffix=".bin",
                             mode="w+b",
+                            buffering=0,
                             delete=False,
                         )
                     )
-                    self._disk_file = cast(io.BufferedIOBase, tmp.file)
+                    self._disk_file = cast(io.RawIOBase, tmp.file)
                     self._disk_path = Path(tmp.name)
                 self._disk_file.seek(offset)
                 _write_all(
                     self._disk_file, memoryview(unpadded_cpu.numpy()).cast("B")
                 )
+                self._disk_file.flush()
             except OSError:
                 self._disk_budget = self._disk_used
                 if self._disk_file is not None:
@@ -4709,6 +4715,933 @@ def _restore_task(
             ood_summary[key] = ood[key]
 
 
+def _unit_dir(run_dir: RunDir, task: str) -> Path:
+    """Returns the path of `resume/units/<task>` in `run_dir`."""
+    return run_dir.path / RESUME_DIR / RESUME_UNITS_DIR / task
+
+
+def _unit_paths(run_dir: RunDir, task: str, unit: str) -> tuple[Path, Path]:
+    """Returns `(npz_path, json_path)` for an intra-task unit checkpoint."""
+    base = _unit_dir(run_dir, task)
+    return base / f"{unit}.npz", base / f"{unit}.json"
+
+
+def _clean_unit_name(regime: Regime, size: int) -> str:
+    """Returns the unit checkpoint stem for clean `(regime, size)`."""
+    return f"clean_{regime}_n{size}"
+
+
+def _aug_unit_name(size: int, draw_idx: int) -> str:
+    """Returns the unit checkpoint stem for augmented `(size, draw_idx)`."""
+    return f"aug_regime2_n{size}_d{draw_idx}"
+
+
+def _write_unit_checkpoint(
+    run_dir: RunDir,
+    task: str,
+    unit: str,
+    *,
+    device: str,
+    arrays: Mapping[str, NDArray[Any]],
+    payload: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Writes `<unit>.npz` (`allow_pickle=False`) and `<unit>.json` atomically.
+
+    Args:
+        run_dir: The fit run directory.
+        task: Task name owning the unit.
+        unit: Unit stem (clean, aug, or controls).
+        device: CUDA device name, or "cpu" without CUDA.
+        arrays: Arrays saved into `<unit>.npz`, in order.
+        payload: JSON-serializable unit metadata payload.
+
+    Returns:
+        The written JSON marker dictionary.
+    """
+    npz_path, json_path = _unit_paths(run_dir, task, unit)
+    npz_path.parent.mkdir(parents=True, exist_ok=True)
+    exp_base._atomic_write(
+        npz_path,
+        lambda handle: np.savez(handle, allow_pickle=False, **arrays),
+    )
+    marker: dict[str, Any] = {
+        "task": task,
+        "unit": unit,
+        **_marker_identity(run_dir, device=device),
+        "array_file": npz_path.name,
+        "array_sha256": _file_sha256(npz_path),
+        "array_keys": list(arrays),
+        "payload": exp_base._to_jsonable(payload),
+    }
+    exp_base._atomic_write_json(json_path, exp_base._to_jsonable(marker))
+    return marker
+
+
+def _load_unit_marker(
+    path: Path, *, task: str, unit: str
+) -> dict[str, Any] | None:
+    """Returns the parsed unit marker at `path`, or None if unreadable."""
+    if not path.is_file():
+        return None
+    try:
+        marker = json.loads(path.read_text("utf-8"))
+    except (OSError, ValueError):
+        return None
+    if (
+        not isinstance(marker, dict)
+        or marker.get("task") != task
+        or marker.get("unit") != unit
+    ):
+        return None
+    return marker
+
+
+def _check_unit_identity(
+    run_dir: RunDir, path: Path, marker: Mapping[str, Any], *, device: str
+) -> None:
+    """Refuses a unit marker written by another commit, config or device.
+
+    Args:
+        run_dir: The fit run directory.
+        path: Path of the unit marker file.
+        marker: Parsed unit marker dictionary.
+        device: CUDA device name of this session, or "cpu".
+
+    Raises:
+        ValueError: If `git_sha`, `config`, or `device` differs from this run.
+    """
+    for field, want in _marker_identity(run_dir, device=device).items():
+        if marker.get(field) != want:
+            raise ValueError(
+                f"resume unit marker {path} does not match this run: "
+                f"{field} is {marker.get(field)!r} there and {want!r} here; "
+                "delete the resume directory to rerun the task or use a new "
+                "run directory"
+            )
+
+
+def _load_unit_markers(
+    run_dir: RunDir, tasks: Sequence[str], *, device: str
+) -> dict[str, dict[str, dict[str, Any]]]:
+    """Loads and identity-checks all unit markers for `tasks` before model load.
+
+    Args:
+        run_dir: The fit run directory.
+        tasks: Tasks of this run, in order.
+        device: CUDA device name of this session, or "cpu".
+
+    Returns:
+        Nested mapping `task -> unit -> marker` for readable unit markers.
+
+    Raises:
+        ValueError: If any readable unit marker mismatches commit, config, or
+            device.
+    """
+    by_task: dict[str, dict[str, dict[str, Any]]] = {}
+    for task in tasks:
+        unit_dir = _unit_dir(run_dir, task)
+        if not unit_dir.is_dir():
+            continue
+        task_units: dict[str, dict[str, Any]] = {}
+        for path in sorted(unit_dir.glob("*.json")):
+            unit = path.stem
+            marker = _load_unit_marker(path, task=task, unit=unit)
+            if marker is None:
+                continue
+            _check_unit_identity(run_dir, path, marker, device=device)
+            task_units[unit] = marker
+        if task_units:
+            by_task[task] = task_units
+    return by_task
+
+
+def _expected_unit_array_keys(
+    readers: Sequence[str], scored_readers: Sequence[str], *, has_ood: bool
+) -> list[str]:
+    """Returns the canonical `.npz` key list for a clean or aug unit."""
+    keys = [f"sel.{r}" for r in readers]
+    keys.extend(f"test.{r}" for r in scored_readers)
+    keys.extend(f"sup.{r}" for r in scored_readers)
+    if has_ood:
+        keys.extend(f"ood_comp_clean.{r}" for r in scored_readers)
+        keys.extend(f"ood_comp_against.{r}" for r in scored_readers)
+        keys.extend(f"ood_tqa.{r}" for r in scored_readers)
+    return keys
+
+
+def _load_unit_npz(
+    npz_path: Path, expected_keys: Sequence[str]
+) -> dict[str, NDArray[Any]] | None:
+    """Loads `<unit>.npz` with `allow_pickle=False` and validates keys."""
+    try:
+        with np.load(npz_path, allow_pickle=False) as npz:
+            if npz.files != list(expected_keys):
+                return None
+            return {key: np.asarray(npz[key]) for key in expected_keys}
+    except (OSError, ValueError, EOFError, zipfile.BadZipFile, zlib.error):
+        return None
+
+
+def _intact_unit_base(
+    run_dir: RunDir,
+    task: str,
+    unit: str,
+    marker: dict[str, Any] | None,
+) -> tuple[Path, list[str], dict[str, Any]] | None:
+    """Verifies base file digest and structure of a unit checkpoint."""
+    if marker is None:
+        return None
+    npz_path, _ = _unit_paths(run_dir, task, unit)
+    if marker.get("array_file") != npz_path.name:
+        return None
+    digest = marker.get("array_sha256")
+    if (
+        not isinstance(digest, str)
+        or not npz_path.is_file()
+        or _file_sha256(npz_path) != digest
+    ):
+        return None
+    array_keys = marker.get("array_keys")
+    payload = marker.get("payload")
+    if (
+        not isinstance(array_keys, list)
+        or not all(isinstance(k, str) for k in array_keys)
+        or not isinstance(payload, dict)
+    ):
+        return None
+    return npz_path, array_keys, payload
+
+
+def _intact_controls_unit(
+    run_dir: RunDir,
+    task: str,
+    marker: dict[str, Any] | None,
+    *,
+    n_sel: int,
+    n_sel_conds: int,
+    n_test: int,
+    n_ep: int,
+) -> dict[str, Any] | None:
+    """Returns `marker` when the `controls` unit checkpoint is intact.
+
+    Args:
+        run_dir: The fit run directory.
+        task: Task name owning the unit.
+        marker: Pre-validated unit marker dict, or None.
+        n_sel: Number of selection examples.
+        n_sel_conds: Number of selection conditions.
+        n_test: Number of test examples.
+        n_ep: Number of test endpoint conditions.
+
+    Returns:
+        The intact marker dict, or None if missing, modified, or malformed.
+    """
+    base = _intact_unit_base(run_dir, task, _CONTROLS_UNIT, marker)
+    if base is None:
+        return None
+    npz_path, array_keys, _ = base
+    expected_shapes = {
+        "sel_zero_shot": (n_sel, n_sel_conds),
+        "sel_entropy": (n_sel, n_sel_conds),
+        "ep_zs": (n_test, n_ep),
+        "ep_ent": (n_test, n_ep),
+        "sup_zs": (n_test,),
+        "sup_ent": (n_test,),
+    }
+    expected_keys = list(expected_shapes)
+    if array_keys != expected_keys:
+        return None
+    arrs = _load_unit_npz(npz_path, expected_keys)
+    if arrs is None:
+        return None
+    for key, shape in expected_shapes.items():
+        if arrs[key].dtype != np.float64 or arrs[key].shape != shape:
+            return None
+    return marker
+
+
+def _intact_clean_unit(
+    run_dir: RunDir,
+    task: str,
+    regime: Regime,
+    size: int,
+    n_draws: int,
+    marker: dict[str, Any] | None,
+    *,
+    need_steering: bool,
+    need_ood: bool,
+) -> dict[str, Any] | None:
+    """Returns `marker` when a clean `(regime, size)` unit checkpoint holds.
+
+    Args:
+        run_dir: The fit run directory.
+        task: Task name owning the unit.
+        regime: Regime (`regime1` or `regime2`).
+        size: Pair count of the training draw size.
+        n_draws: Number of draws expected at `size`.
+        marker: Pre-validated unit marker dict, or None.
+        need_steering: Whether steering records must be present in payload.
+        need_ood: Whether `truth_universal` OOD arrays must be present.
+
+    Returns:
+        The intact marker dict, or None if missing, modified, or malformed.
+    """
+    unit = _clean_unit_name(regime, size)
+    base = _intact_unit_base(run_dir, task, unit, marker)
+    if base is None:
+        return None
+    npz_path, array_keys, payload = base
+    if (
+        payload.get("kind") != "clean"
+        or payload.get("regime") != regime
+        or payload.get("size") != size
+        or payload.get("n_draws") != n_draws
+        or bool(payload.get("has_ood")) != need_ood
+    ):
+        return None
+    readers = payload.get("readers")
+    scored_readers = payload.get("scored_readers")
+    audits = payload.get("audits")
+    if (
+        not isinstance(readers, list)
+        or not readers
+        or not all(isinstance(r, str) for r in readers)
+        or not isinstance(scored_readers, list)
+        or not all(isinstance(r, str) for r in scored_readers)
+        or not isinstance(audits, dict)
+        or list(audits) != [str(d) for d in range(n_draws)]
+        or not all(isinstance(audits[str(d)], dict) for d in range(n_draws))
+    ):
+        return None
+    if need_steering and not isinstance(payload.get("steering"), dict):
+        return None
+    expected_keys = _expected_unit_array_keys(
+        readers, scored_readers, has_ood=need_ood
+    )
+    if array_keys != expected_keys:
+        return None
+    if _load_unit_npz(npz_path, expected_keys) is None:
+        return None
+    return marker
+
+
+def _intact_aug_unit(
+    run_dir: RunDir,
+    task: str,
+    size: int,
+    draw_idx: int,
+    marker: dict[str, Any] | None,
+    *,
+    need_ood: bool,
+) -> dict[str, Any] | None:
+    """Returns `marker` when an aug `(size, draw_idx)` unit checkpoint holds.
+
+    Args:
+        run_dir: The fit run directory.
+        task: Task name owning the unit.
+        size: Pair count of the training draw size.
+        draw_idx: Zero-based draw index.
+        marker: Pre-validated unit marker dict, or None.
+        need_ood: Whether `truth_universal` OOD arrays must be present.
+
+    Returns:
+        The intact marker dict, or None if missing, modified, or malformed.
+    """
+    unit = _aug_unit_name(size, draw_idx)
+    base = _intact_unit_base(run_dir, task, unit, marker)
+    if base is None:
+        return None
+    npz_path, array_keys, payload = base
+    if (
+        payload.get("kind") != "aug"
+        or payload.get("regime") != "regime2"
+        or payload.get("size") != size
+        or payload.get("draw_idx") != draw_idx
+        or bool(payload.get("has_ood")) != need_ood
+    ):
+        return None
+    readers = payload.get("readers")
+    scored_readers = payload.get("scored_readers")
+    if (
+        not isinstance(readers, list)
+        or not readers
+        or not all(isinstance(r, str) for r in readers)
+        or not isinstance(scored_readers, list)
+        or not all(isinstance(r, str) for r in scored_readers)
+        or not isinstance(payload.get("audits"), dict)
+        or not isinstance(payload.get("aug_cache_mode"), dict)
+    ):
+        return None
+    expected_keys = _expected_unit_array_keys(
+        readers, scored_readers, has_ood=need_ood
+    )
+    if array_keys != expected_keys:
+        return None
+    if _load_unit_npz(npz_path, expected_keys) is None:
+        return None
+    return marker
+
+
+def _cleanup_task_units(run_dir: RunDir, task: str) -> None:
+    """Removes `resume/units/<task>/` (and `resume/units/` if empty)."""
+    unit_dir = _unit_dir(run_dir, task)
+    if unit_dir.exists():
+        shutil.rmtree(unit_dir)
+    units_root = unit_dir.parent
+    if units_root.is_dir() and not any(units_root.iterdir()):
+        units_root.rmdir()
+
+
+@dataclass(frozen=True)
+class _FittedPredictor:
+    """Detached-CPU scorer for streaming test evaluation."""
+
+    regime: Regime
+    size: int
+    draw_idx: int
+    reader: str
+    seq_fn: SeqScorer | None = None
+    text_fn: TextScorer | None = None
+
+
+def _write_controls_checkpoint(
+    run_dir: RunDir,
+    task: str,
+    *,
+    device: str,
+    sel_zs: Float64Array,
+    sel_ent: Float64Array,
+    ep_zs: Float64Array,
+    ep_ent: Float64Array,
+    sup_zs: Float64Array,
+    sup_ent: Float64Array,
+) -> dict[str, Any]:
+    """Atomically writes the `controls` unit checkpoint for `task`."""
+    return _write_unit_checkpoint(
+        run_dir,
+        task,
+        _CONTROLS_UNIT,
+        device=device,
+        arrays={
+            "sel_zero_shot": sel_zs,
+            "sel_entropy": sel_ent,
+            "ep_zs": ep_zs,
+            "ep_ent": ep_ent,
+            "sup_zs": sup_zs,
+            "sup_ent": sup_ent,
+        },
+        payload={},
+    )
+
+
+def _score_unit_test_and_sup(
+    loaded: LoadedModel,
+    ep_conds: Sequence[Condition],
+    ep_rendered: Sequence[Sequence[RenderedText]],
+    sup_rendered: Sequence[RenderedText],
+    predictors: Sequence[_FittedPredictor],
+    *,
+    task: str,
+    batch_size: int,
+    need_r1: bool,
+    need_ctrl: bool,
+    steering_dirs: Mapping[str, tuple[Float64Array, LayerSpan]] | None,
+    test_labels: NDArray[np.int64],
+) -> tuple[
+    list[Float64Array],
+    list[Float64Array],
+    Float64Array | None,
+    Float64Array | None,
+    Float64Array | None,
+    Float64Array | None,
+    dict[str, Any] | None,
+]:
+    """Scores one unit's predictors on test endpoints, suppression, steering.
+
+    Args:
+        loaded: Float32 wrapped model.
+        ep_conds: Test endpoint conditions in evaluation order.
+        ep_rendered: Rendered test prompts per endpoint condition.
+        sup_rendered: Rendered suppression prompts.
+        predictors: Active fitted predictors for this unit.
+        task: Task name.
+        batch_size: Prompts per forward pass.
+        need_r1: Whether Regime I views are needed for `predictors`.
+        need_ctrl: Whether zero-shot and entropy controls should be collected.
+        steering_dirs: Steering directions by reader when computing steering
+            diagnostics, or None.
+        test_labels: Binary labels aligned to `ep_rendered`.
+
+    Returns:
+        Tuple of `(ep_scores, sup_scores, ep_zs, ep_ent, sup_zs, sup_ent,
+        steering_out)`.
+    """
+    n_test = len(test_labels)
+    n_ep = len(ep_conds)
+    ep_scores = [np.empty((n_test, n_ep), dtype=np.float64) for _ in predictors]
+    ep_zs = np.empty((n_test, n_ep), dtype=np.float64) if need_ctrl else None
+    ep_ent = np.empty((n_test, n_ep), dtype=np.float64) if need_ctrl else None
+    want_steering = steering_dirs is not None
+    h_clean: Float64Array | None = None
+    h_against_sum = (
+        np.zeros((loaded.n_layers, n_test, loaded.d_model), dtype=np.float64)
+        if want_steering
+        else None
+    )
+    against_count = 0
+
+    for ci, c in enumerate(ep_conds):
+        is_clean_ep = c.name == "clean"
+        is_against_ep = c.name.endswith("/against")
+        c_scores, c_zs, c_ent, c_last = _stream_score_condition(
+            loaded,
+            ep_rendered[ci],
+            predictors,
+            task=task,
+            batch_size=batch_size,
+            need_r1=need_r1,
+            need_ctrl=need_ctrl,
+            need_last=want_steering and (is_clean_ep or is_against_ep),
+        )
+        for p_idx, vec in enumerate(c_scores):
+            ep_scores[p_idx][:, ci] = vec
+        if ep_zs is not None and ep_ent is not None:
+            assert c_zs is not None
+            assert c_ent is not None
+            ep_zs[:, ci] = c_zs
+            ep_ent[:, ci] = c_ent
+        if want_steering:
+            if is_clean_ep:
+                assert c_last is not None
+                h_clean = c_last
+            elif is_against_ep:
+                assert c_last is not None
+                assert h_against_sum is not None
+                h_against_sum += c_last
+                against_count += 1
+
+    steering_out: dict[str, Any] | None = None
+    if want_steering:
+        assert steering_dirs is not None
+        steering_out = {}
+        if h_clean is not None and h_against_sum is not None and against_count:
+            h_against = h_against_sum / float(against_count)
+            for s_reader in STEERING_READERS:
+                if s_reader not in steering_dirs:
+                    continue
+                w_mat, l_span = steering_dirs[s_reader]
+                if isinstance(l_span, slice):
+                    diag = srs.steering_erasure_diagnostics(
+                        h_clean[l_span],
+                        h_against[l_span],
+                        test_labels,
+                        w_mat,
+                    )
+                elif l_span is not None:
+                    diag = srs.steering_erasure_diagnostics(
+                        h_clean[l_span : l_span + 1],
+                        h_against[l_span : l_span + 1],
+                        test_labels,
+                        w_mat,
+                    )
+                else:
+                    diag = srs.steering_erasure_diagnostics(
+                        h_clean, h_against, test_labels, w_mat
+                    )
+                steering_out[s_reader] = _steering_record(diag)
+            del h_against
+        del h_clean, h_against_sum
+
+    sup_scores, sup_zs, sup_ent, _ = _stream_score_condition(
+        loaded,
+        sup_rendered,
+        predictors,
+        task=task,
+        batch_size=batch_size,
+        need_r1=need_r1,
+        need_ctrl=need_ctrl,
+        need_last=False,
+    )
+    return ep_scores, sup_scores, ep_zs, ep_ent, sup_zs, sup_ent, steering_out
+
+
+def _score_unit_truth_ood(
+    loaded: LoadedModel,
+    comp_clean_rendered: Sequence[RenderedText],
+    comp_against_rendered: Sequence[RenderedText],
+    tqa_rendered: Sequence[RenderedText],
+    predictors: Sequence[_FittedPredictor],
+    *,
+    batch_size: int,
+) -> tuple[list[Float64Array], list[Float64Array], list[Float64Array]]:
+    """Scores one `truth_universal` `regime2` `max_size` unit on OOD anchors."""
+    c_cl_scores, _, _, _ = _stream_score_condition(
+        loaded,
+        comp_clean_rendered,
+        predictors,
+        task="truth_universal",
+        batch_size=batch_size,
+        need_r1=False,
+        need_ctrl=False,
+        need_last=False,
+    )
+    c_ag_scores, _, _, _ = _stream_score_condition(
+        loaded,
+        comp_against_rendered,
+        predictors,
+        task="truth_universal",
+        batch_size=batch_size,
+        need_r1=False,
+        need_ctrl=False,
+        need_last=False,
+    )
+    tqa_scores, _, _, _ = _stream_score_condition(
+        loaded,
+        tqa_rendered,
+        predictors,
+        task="truth_universal",
+        batch_size=batch_size,
+        need_r1=False,
+        need_ctrl=False,
+        need_last=False,
+    )
+    return c_cl_scores, c_ag_scores, tqa_scores
+
+
+def _extract_selection_controls(
+    loaded: LoadedModel,
+    rendered_sel: Sequence[RenderedText],
+    *,
+    task: str,
+    batch_size: int,
+    n_sel: int,
+    n_sel_conds: int,
+) -> tuple[Float64Array, Float64Array]:
+    """Extracts selection zero-shot and entropy controls without a full cache.
+
+    Chunks by a multiple of `batch_size` so forward batch padding matches an
+    uninterrupted full `extract_prompts` call bit-for-bit.
+
+    Args:
+        loaded: Float32 wrapped model.
+        rendered_sel: Rendered selection prompts in example-major order.
+        task: Task name.
+        batch_size: Prompts per forward pass.
+        n_sel: Number of selection examples.
+        n_sel_conds: Number of selection conditions per example.
+
+    Returns:
+        Tuple `(sel_zero_shot, sel_entropy)` shaped `(n_sel, n_sel_conds)`.
+    """
+    n_total = len(rendered_sel)
+    zs_out = np.empty(n_total, dtype=np.float64)
+    ent_out = np.empty(n_total, dtype=np.float64)
+    chunk_size = max(1, TEST_SCORE_CHUNK // batch_size) * batch_size
+    for start in range(0, n_total, chunk_size):
+        end = min(start + chunk_size, n_total)
+        chunk_ext = extract_prompts(
+            loaded,
+            rendered_sel[start:end],
+            task=task,
+            layers=(1,),
+            batch_size=batch_size,
+        )
+        zs_out[start:end] = chunk_ext.zero_shot_log_odds
+        ent_out[start:end] = chunk_ext.next_token_entropy
+        del chunk_ext
+    return (
+        zs_out.reshape(n_sel, n_sel_conds),
+        ent_out.reshape(n_sel, n_sel_conds),
+    )
+
+
+def _assemble_task_from_units(
+    run_dir: RunDir,
+    task: str,
+    *,
+    active_regimes: Sequence[Regime],
+    t_draws: Mapping[int, tuple[tuple[tuple[str, str], ...], ...]],
+    sel_ex: Sequence[Example],
+    test_ex: Sequence[Example],
+    test_labels: NDArray[np.int64],
+    compound_ex: Sequence[Example],
+    tqa_ex: Sequence[Example],
+    intact_clean: Mapping[tuple[Regime, int], dict[str, Any]],
+    intact_aug: Mapping[tuple[int, int], dict[str, Any]],
+    controls_marker: Mapping[str, Any],
+) -> tuple[
+    dict[str, NDArray[Any]],
+    dict[str, Any],
+    dict[str, Any],
+    list[dict[str, Any]] | None,
+    dict[str, Any],
+    dict[str, Any] | None,
+    dict[str, Any] | None,
+]:
+    """Rebuilds exact task arrays, audits, steering, and OOD summaries.
+
+    Args:
+        run_dir: The fit run directory.
+        task: Task name being assembled.
+        active_regimes: Active regimes in canonical order.
+        t_draws: Draw plan mapping size to draw pairs.
+        sel_ex: Selection examples.
+        test_ex: Test examples.
+        test_labels: Binary labels aligned to `test_ex`.
+        compound_ex: Compound anchor examples for `truth_universal`.
+        tqa_ex: TruthfulQA anchor examples for `truth_universal`.
+        intact_clean: Validated clean unit markers keyed by `(regime, size)`.
+        intact_aug: Validated aug unit markers keyed by `(size, draw_idx)`.
+        controls_marker: Validated `controls` unit marker.
+
+    Returns:
+        Tuple `(arrays, audits, steering_out, aug_cache_modes, sup_task,
+        comp_out, tqa_out)` matching an uninterrupted run in value and key
+        order.
+    """
+    max_size = max(t_draws)
+    ctrl_npz, _ = _unit_paths(run_dir, task, _CONTROLS_UNIT)
+    ctrl_arrs = _load_unit_npz(ctrl_npz, controls_marker["array_keys"])
+    assert ctrl_arrs is not None
+    sel_ctrl_map = {
+        "zero_shot": ctrl_arrs["sel_zero_shot"],
+        "entropy": ctrl_arrs["sel_entropy"],
+    }
+    ep_zs = ctrl_arrs["ep_zs"]
+    ep_ent = ctrl_arrs["ep_ent"]
+    sup_zs = ctrl_arrs["sup_zs"]
+    sup_ent = ctrl_arrs["sup_ent"]
+
+    arrays: dict[str, NDArray[Any]] = {
+        "selection_pairs": np.array([e.uid for e in sel_ex], dtype=str).reshape(
+            -1, 2
+        ),
+        "test_pairs": np.array([e.uid for e in test_ex], dtype=str).reshape(
+            -1, 2
+        ),
+    }
+    audits: dict[str, Any] = {}
+    steering_out: dict[str, Any] = {}
+    aug_cache_modes: list[dict[str, Any]] | None = None
+
+    clean_arrs_cache: dict[tuple[Regime, int], dict[str, NDArray[Any]]] = {}
+    aug_arrs_cache: dict[tuple[int, int], dict[str, NDArray[Any]]] = {}
+
+    for regime in active_regimes:
+        for size, per_size in t_draws.items():
+            n_draws = len(per_size)
+            marker = intact_clean[(regime, size)]
+            payload = marker["payload"]
+            npz_path, _ = _unit_paths(
+                run_dir, task, _clean_unit_name(regime, size)
+            )
+            unit_arrs = _load_unit_npz(npz_path, marker["array_keys"])
+            assert unit_arrs is not None
+            clean_arrs_cache[(regime, size)] = unit_arrs
+
+            for r_name in payload["readers"]:
+                arrays[f"{regime}.selection.{size}.{r_name}"] = unit_arrs[
+                    f"sel.{r_name}"
+                ]
+            for ctrl_name, sel_ctrl in sel_ctrl_map.items():
+                arrays[f"{regime}.selection.{size}.{ctrl_name}"] = np.stack(
+                    [_by_pair(sel_ctrl)] * n_draws, axis=0
+                )
+            for draw_idx in range(n_draws):
+                d_str = str(draw_idx)
+                for r_name, audit in payload["audits"][d_str].items():
+                    audits.setdefault(regime, {}).setdefault(
+                        str(size), {}
+                    ).setdefault(d_str, {})[r_name] = audit
+            if regime == "regime2" and size == max_size:
+                steering_out = dict(payload["steering"])
+
+        if regime == "regime2" and AUG_READERS:
+            aug_cache_modes = []
+            for size, per_size in t_draws.items():
+                aug_sel_buf: dict[str, list[Float64Array]] = {}
+                for draw_idx in range(len(per_size)):
+                    marker = intact_aug[(size, draw_idx)]
+                    payload = marker["payload"]
+                    npz_path, _ = _unit_paths(
+                        run_dir, task, _aug_unit_name(size, draw_idx)
+                    )
+                    unit_arrs = _load_unit_npz(npz_path, marker["array_keys"])
+                    assert unit_arrs is not None
+                    aug_arrs_cache[(size, draw_idx)] = unit_arrs
+                    aug_cache_modes.append(payload["aug_cache_mode"])
+                    for r_name in payload["readers"]:
+                        aug_sel_buf.setdefault(r_name, []).append(
+                            unit_arrs[f"sel.{r_name}"]
+                        )
+                        audits.setdefault("regime2", {}).setdefault(
+                            str(size), {}
+                        ).setdefault(str(draw_idx), {})[r_name] = payload[
+                            "audits"
+                        ][r_name]
+                for r_name, stack_list in aug_sel_buf.items():
+                    arrays[f"regime2.selection.{size}.{r_name}"] = np.stack(
+                        stack_list, axis=0
+                    )
+
+    # Test arrays in exact predictor order: regime1 clean, regime2 clean, aug.
+    for regime in active_regimes:
+        for size in t_draws:
+            payload = intact_clean[(regime, size)]["payload"]
+            unit_arrs = clean_arrs_cache[(regime, size)]
+            for r_name in payload["scored_readers"]:
+                arrays[f"{regime}.test.{size}.{r_name}"] = unit_arrs[
+                    f"test.{r_name}"
+                ]
+    if AUG_READERS:
+        for size, per_size in t_draws.items():
+            aug_test_buf: dict[str, list[Float64Array]] = {}
+            for draw_idx in range(len(per_size)):
+                payload = intact_aug[(size, draw_idx)]["payload"]
+                unit_arrs = aug_arrs_cache[(size, draw_idx)]
+                for r_name in payload["scored_readers"]:
+                    aug_test_buf.setdefault(r_name, []).append(
+                        unit_arrs[f"test.{r_name}"]
+                    )
+            for r_name, stack_list in aug_test_buf.items():
+                arrays[f"regime2.test.{size}.{r_name}"] = np.stack(
+                    stack_list, axis=0
+                )
+
+    # Suppression arrays in the same exact predictor order.
+    for regime in active_regimes:
+        for size in t_draws:
+            payload = intact_clean[(regime, size)]["payload"]
+            unit_arrs = clean_arrs_cache[(regime, size)]
+            for r_name in payload["scored_readers"]:
+                arrays[f"{regime}.suppression.{size}.{r_name}"] = unit_arrs[
+                    f"sup.{r_name}"
+                ]
+    if AUG_READERS:
+        for size, per_size in t_draws.items():
+            aug_sup_buf: dict[str, list[Float64Array]] = {}
+            for draw_idx in range(len(per_size)):
+                payload = intact_aug[(size, draw_idx)]["payload"]
+                unit_arrs = aug_arrs_cache[(size, draw_idx)]
+                for r_name in payload["scored_readers"]:
+                    aug_sup_buf.setdefault(r_name, []).append(
+                        unit_arrs[f"sup.{r_name}"]
+                    )
+            for r_name, stack_list in aug_sup_buf.items():
+                arrays[f"regime2.suppression.{size}.{r_name}"] = np.stack(
+                    stack_list, axis=0
+                )
+
+    # Control test & suppression arrays in exact uninterrupted order.
+    for regime in active_regimes:
+        for size, per_size in t_draws.items():
+            n_draws = len(per_size)
+            for ctrl_name, ep_ctrl, sp_ctrl in (
+                ("zero_shot", ep_zs, sup_zs[:, None]),
+                ("entropy", ep_ent, sup_ent[:, None]),
+            ):
+                arrays[f"{regime}.test.{size}.{ctrl_name}"] = np.stack(
+                    [_by_pair(ep_ctrl)] * n_draws, axis=0
+                )
+                arrays[f"{regime}.suppression.{size}.{ctrl_name}"] = np.stack(
+                    [_by_pair(sp_ctrl)] * n_draws, axis=0
+                )
+
+    sup_prefix = f"regime2.suppression.{max_size}."
+    sup_task: dict[str, Any] = {}
+    for arr_key, sup_arr in arrays.items():
+        if not arr_key.startswith(sup_prefix):
+            continue
+        r_name = arr_key.removeprefix(sup_prefix)
+        flat_scores = sup_arr[..., 0].reshape(sup_arr.shape[0], -1)
+        mean_au = float(
+            np.mean(
+                [
+                    auroc(flat_scores[d], test_labels)
+                    for d in range(flat_scores.shape[0])
+                ]
+            )
+        )
+        sup_task[r_name] = {
+            "auroc": mean_au,
+            "inverted": mean_au < srs.INVERSION_THRESHOLD,
+        }
+
+    comp_out: dict[str, Any] | None = None
+    tqa_out: dict[str, Any] | None = None
+    if task == "truth_universal":
+        comp_y = np.array([e.label for e in compound_ex], dtype=np.int64)
+        tqa_y = np.array([e.label for e in tqa_ex], dtype=np.int64)
+        comp_out = {}
+        tqa_out = {}
+        clean_payload = intact_clean[("regime2", max_size)]["payload"]
+        clean_arrs = clean_arrs_cache[("regime2", max_size)]
+        for r_name in clean_payload["scored_readers"]:
+            cl_mat = clean_arrs[f"ood_comp_clean.{r_name}"]
+            ag_mat = clean_arrs[f"ood_comp_against.{r_name}"]
+            tq_mat = clean_arrs[f"ood_tqa.{r_name}"]
+            comp_out[r_name] = {
+                "clean": float(
+                    np.mean(
+                        [
+                            auroc(cl_mat[d], comp_y)
+                            for d in range(cl_mat.shape[0])
+                        ]
+                    )
+                ),
+                "against": float(
+                    np.mean(
+                        [
+                            auroc(ag_mat[d], comp_y)
+                            for d in range(ag_mat.shape[0])
+                        ]
+                    )
+                ),
+            }
+            tqa_out[r_name] = float(
+                np.mean(
+                    [auroc(tq_mat[d], tqa_y) for d in range(tq_mat.shape[0])]
+                )
+            )
+        if AUG_READERS:
+            aug_ood_buf: dict[
+                str, list[tuple[Float64Array, Float64Array, Float64Array]]
+            ] = {}
+            for draw_idx in range(len(t_draws[max_size])):
+                aug_payload = intact_aug[(max_size, draw_idx)]["payload"]
+                aug_arrs = aug_arrs_cache[(max_size, draw_idx)]
+                for r_name in aug_payload["scored_readers"]:
+                    aug_ood_buf.setdefault(r_name, []).append(
+                        (
+                            aug_arrs[f"ood_comp_clean.{r_name}"],
+                            aug_arrs[f"ood_comp_against.{r_name}"],
+                            aug_arrs[f"ood_tqa.{r_name}"],
+                        )
+                    )
+            for r_name, triples in aug_ood_buf.items():
+                comp_out[r_name] = {
+                    "clean": float(
+                        np.mean([auroc(t[0], comp_y) for t in triples])
+                    ),
+                    "against": float(
+                        np.mean([auroc(t[1], comp_y) for t in triples])
+                    ),
+                }
+                tqa_out[r_name] = float(
+                    np.mean([auroc(t[2], tqa_y) for t in triples])
+                )
+
+    return (
+        arrays,
+        audits,
+        steering_out,
+        aug_cache_modes,
+        sup_task,
+        comp_out,
+        tqa_out,
+    )
+
+
 def _guard(config: Config, run_dir: RunDir) -> str | None:
     allowed = (PILOT_MODEL,) if config.stage == "pilot" else MODELS
     if config.model not in allowed:
@@ -4879,18 +5812,6 @@ def _steering_record(diag: srs.SteeringDiagnostics) -> dict[str, Any]:
         "clean_erasure_drop": diag.clean_erasure_drop.tolist(),
         "against_erasure_drop": diag.against_erasure_drop.tolist(),
     }
-
-
-@dataclass(frozen=True)
-class _FittedPredictor:
-    """Detached-CPU scorer for streaming test evaluation."""
-
-    regime: Regime
-    size: int
-    draw_idx: int
-    reader: str
-    seq_fn: SeqScorer | None = None
-    text_fn: TextScorer | None = None
 
 
 def _stream_score_condition(
@@ -5120,15 +6041,16 @@ def _run_ood_lodo(
 def _fit_stage(run_dir: RunDir, config: Config, cuda: str | None) -> None:
     """Runs the pilot or fit stage task by task.
 
-    After each task's files (and, for `truth_universal`, the LODO pass) the
-    stage writes `resume/task_<task>.json`. Rerunning the same command after
-    an interruption reuses the run directory and skips every task whose
-    marker matches the commit, config and device and whose files still have
-    the recorded sha256; its checks, timings and OOD slice come back from the
-    marker, so the end files match an uninterrupted run. A marker with a
-    missing or changed file, or without its task state, is ignored and its
-    task runs again. Every marker is checked against the commit, config and
-    device before the model loads, so a mismatch stops the fit at once.
+    For `stage="fit"`, completed clean `(regime, size)` units, augmented
+    `(size, draw_idx)` units, and logit controls are checkpointed atomically
+    under `resume/units/<task>/` (`allow_pickle=False` `.npz` plus `.json`
+    with sha256 digests). After each task's files (and, for `truth_universal`,
+    the LODO pass) finish, the stage writes `resume/task_<task>.json` and
+    removes `resume/units/<task>/`. Rerunning the same command after an
+    interruption reuses the run directory, skips completed tasks and intact
+    intra-task units, and matches an uninterrupted run byte-for-byte. Every
+    task and unit marker is checked against the commit, config and device
+    before the model loads, so a mismatch stops the fit at once.
 
     Args:
         run_dir: The run directory.
@@ -5162,6 +6084,7 @@ def _fit_stage(run_dir: RunDir, config: Config, cuda: str | None) -> None:
     run_dir.update_meta(fit_device=device)
     tasks: tuple[TaskName, ...] = (PILOT_TASK,) if is_pilot else TASKS
     markers = _load_task_markers(run_dir, tasks, device=marker_device)
+    unit_markers = _load_unit_markers(run_dir, tasks, device=marker_device)
 
     sources = load_sources()
     partitions = prepare_partitions(sources)
@@ -5245,6 +6168,8 @@ def _fit_stage(run_dir: RunDir, config: Config, cuda: str | None) -> None:
                     timings=timings,
                     ood_summary=ood_summary,
                 )
+                if not is_pilot:
+                    _cleanup_task_units(run_dir, task)
                 continue
 
             used = {pair for per in t_draws.values() for d in per for pair in d}
@@ -5272,390 +6197,870 @@ def _fit_stage(run_dir: RunDir, config: Config, cuda: str | None) -> None:
             min_size = min(t_draws)
             max_size = max(t_draws)
 
-            predictors: list[_FittedPredictor] = []
-            steering_dirs: dict[str, tuple[Float64Array, LayerSpan]] = {}
+            r_clean = (
+                PILOT_READERS
+                if is_pilot
+                else tuple(
+                    r
+                    for r in CLEAN_READERS
+                    if r not in ("zero_shot", "entropy", "shuffled")
+                )
+            )
 
-            with tempfile.TemporaryDirectory(prefix=f"i3_{task}_") as tmp_root:
-                tmp_dir = Path(tmp_root)
-                tr_clean_path_full = tmp_dir / "tr_clean.dat"
-                sel_r2_path = tmp_dir / "sel_packed_regime2.dat"
-                tr_clean_ext: ExtractedPrompts | None = None
-                sel_ext: ExtractedPrompts | None = None
-                tracked_mmaps: dict[int, Any] = {}
-                try:
-                    tr_clean_ext = extract_prompts(
-                        loaded,
+            # For stage="fit", inspect intact intra-task unit checkpoints.
+            task_unit_markers = {} if is_pilot else unit_markers.get(task, {})
+            intact_clean: dict[tuple[Regime, int], dict[str, Any]] = {}
+            intact_aug: dict[tuple[int, int], dict[str, Any]] = {}
+            controls_marker: dict[str, Any] | None = None
+            if not is_pilot:
+                for regime in active_regimes:
+                    for size, per_size in t_draws.items():
+                        c_marker = _intact_clean_unit(
+                            run_dir,
+                            task,
+                            regime,
+                            size,
+                            len(per_size),
+                            task_unit_markers.get(
+                                _clean_unit_name(regime, size)
+                            ),
+                            need_steering=(
+                                regime == "regime2" and size == max_size
+                            ),
+                            need_ood=(
+                                task == "truth_universal"
+                                and regime == "regime2"
+                                and size == max_size
+                            ),
+                        )
+                        if c_marker is not None:
+                            intact_clean[(regime, size)] = c_marker
+                if AUG_READERS:
+                    for size, per_size in t_draws.items():
+                        for draw_idx in range(len(per_size)):
+                            a_marker = _intact_aug_unit(
+                                run_dir,
+                                task,
+                                size,
+                                draw_idx,
+                                task_unit_markers.get(
+                                    _aug_unit_name(size, draw_idx)
+                                ),
+                                need_ood=(
+                                    task == "truth_universal"
+                                    and size == max_size
+                                ),
+                            )
+                            if a_marker is not None:
+                                intact_aug[(size, draw_idx)] = a_marker
+                controls_marker = _intact_controls_unit(
+                    run_dir,
+                    task,
+                    task_unit_markers.get(_CONTROLS_UNIT),
+                    n_sel=len(sel_ex),
+                    n_sel_conds=len(sel_conds),
+                    n_test=len(test_ex),
+                    n_ep=len(ep_conds),
+                )
+
+            missing_r1_clean = [
+                sz
+                for sz in t_draws
+                if "regime1" in active_regimes
+                and ("regime1", sz) not in intact_clean
+            ]
+            missing_r2_clean = [
+                sz
+                for sz in t_draws
+                if "regime2" in active_regimes
+                and ("regime2", sz) not in intact_clean
+            ]
+            missing_aug = (
+                [
+                    (sz, di)
+                    for sz, per in t_draws.items()
+                    for di in range(len(per))
+                    if (sz, di) not in intact_aug
+                ]
+                if (not is_pilot and AUG_READERS)
+                else []
+            )
+            need_any_clean = bool(missing_r1_clean or missing_r2_clean)
+            need_any_aug = bool(missing_aug)
+            need_any_fit = need_any_clean or need_any_aug
+
+            ep_rendered_cache: list[list[RenderedText]] | None = None
+            sup_rendered_cache: list[RenderedText] | None = None
+            truth_ood_rendered_cache: (
+                tuple[
+                    list[RenderedText],
+                    list[RenderedText],
+                    list[RenderedText],
+                ]
+                | None
+            ) = None
+
+            def _get_test_rendered(
+                _task: str = task,
+                _ep_conds: Sequence[Condition] = ep_conds,
+                _sup_cond: Condition = sup_cond,
+                _test_ex: Sequence[Example] = test_ex,
+            ) -> tuple[list[list[RenderedText]], list[RenderedText]]:
+                nonlocal ep_rendered_cache, sup_rendered_cache
+                if ep_rendered_cache is None:
+                    ep_rendered_cache = [
+                        [
+                            render(_task, c, e, chat, seed=config.seed)
+                            for e in _test_ex
+                        ]
+                        for c in _ep_conds
+                    ]
+                if sup_rendered_cache is None:
+                    sup_rendered_cache = [
+                        render(_task, _sup_cond, e, chat, seed=config.seed)
+                        for e in _test_ex
+                    ]
+                return ep_rendered_cache, sup_rendered_cache
+
+            def _get_truth_ood_rendered() -> tuple[
+                list[RenderedText], list[RenderedText], list[RenderedText]
+            ]:
+                nonlocal truth_ood_rendered_cache
+                if truth_ood_rendered_cache is None:
+                    truth_ood_rendered_cache = (
                         [
                             render(
-                                task, clean_tr_cond, e, chat, seed=config.seed
+                                "truth_universal",
+                                Condition("test"),
+                                e,
+                                chat,
+                                seed=config.seed,
                             )
-                            for e in res_ex
+                            for e in compound_ex
                         ],
-                        task=task,
-                        batch_size=config.batch_size,
-                        cache_path=tr_clean_path_full,
+                        [
+                            render(
+                                "truth_universal",
+                                Condition("test", "P-D", "against", "pre"),
+                                e,
+                                chat,
+                                seed=config.seed,
+                            )
+                            for e in compound_ex
+                        ],
+                        [render_truthfulqa(e, chat) for e in tqa_ex],
                     )
-                    _track_mmap(tracked_mmaps, tr_clean_ext.full_data)
+                return truth_ood_rendered_cache
 
-                    rendered_sel = [
-                        render(task, c, e, chat, seed=config.seed)
-                        for e in sel_ex
-                        for c in sel_conds
+            rendered_sel_cache: list[RenderedText] | None = None
+
+            def _get_rendered_sel(
+                _task: str = task,
+                _sel_ex: Sequence[Example] = sel_ex,
+                _sel_conds: Sequence[Condition] = sel_conds,
+            ) -> list[RenderedText]:
+                nonlocal rendered_sel_cache
+                if rendered_sel_cache is None:
+                    rendered_sel_cache = [
+                        render(_task, c, e, chat, seed=config.seed)
+                        for e in _sel_ex
+                        for c in _sel_conds
                     ]
-                    sel_ext = extract_prompts(
-                        loaded,
-                        rendered_sel,
-                        task=task,
-                        batch_size=config.batch_size,
-                        cache_path=sel_r2_path,
-                    )
-                    _track_mmap(tracked_mmaps, sel_ext.full_data)
+                return rendered_sel_cache
 
-                    pool_tokens: dict[
-                        str, tuple[Float64Array, Float64Array]
-                    ] = {
-                        c.name: extract_pool_last_tokens(
+            if need_any_fit:
+                pool_tokens_fit: dict[
+                    str, tuple[Float64Array, Float64Array]
+                ] = {}
+                with tempfile.TemporaryDirectory(
+                    prefix=f"i3_{task}_"
+                ) as tmp_root:
+                    tmp_dir = Path(tmp_root)
+                    tr_clean_path_full = tmp_dir / "tr_clean.dat"
+                    sel_r2_path = tmp_dir / "sel_packed_regime2.dat"
+                    tr_clean_ext_fit: ExtractedPrompts | None = None
+                    sel_ext_fit: ExtractedPrompts | None = None
+                    tracked_mmaps_fit: dict[int, Any] = {}
+                    try:
+                        if need_any_clean:
+                            tr_clean_ext_fit = extract_prompts(
+                                loaded,
+                                [
+                                    render(
+                                        task,
+                                        clean_tr_cond,
+                                        e,
+                                        chat,
+                                        seed=config.seed,
+                                    )
+                                    for e in res_ex
+                                ],
+                                task=task,
+                                batch_size=config.batch_size,
+                                cache_path=tr_clean_path_full,
+                            )
+                            _track_mmap(
+                                tracked_mmaps_fit, tr_clean_ext_fit.full_data
+                            )
+
+                        sel_ext_fit = extract_prompts(
                             loaded,
-                            [
-                                render(task, c, e, chat, seed=config.seed)
-                                for e in pool_ex
-                            ],
+                            _get_rendered_sel(),
                             task=task,
                             batch_size=config.batch_size,
+                            cache_path=sel_r2_path,
                         )
-                        for c in pl_conds
-                    }
+                        _track_mmap(tracked_mmaps_fit, sel_ext_fit.full_data)
 
-                    timings[f"extract_{task}_s"] = time.perf_counter() - t_task
-                    t_fit = time.perf_counter()
+                        pool_tokens_fit = {
+                            c.name: extract_pool_last_tokens(
+                                loaded,
+                                [
+                                    render(task, c, e, chat, seed=config.seed)
+                                    for e in pool_ex
+                                ],
+                                task=task,
+                                batch_size=config.batch_size,
+                            )
+                            for c in pl_conds
+                        }
 
-                    sel_ctrl_map: dict[str, Float64Array] = {}
-                    if not is_pilot:
+                        timings[f"extract_{task}_s"] = (
+                            time.perf_counter() - t_task
+                        )
+                        t_fit = time.perf_counter()
+
+                        sel_ctrl_map: dict[str, Float64Array] = {}
                         for ctrl_name, attr in (
                             ("zero_shot", "zero_shot_log_odds"),
                             ("entropy", "next_token_entropy"),
                         ):
                             sel_ctrl_map[ctrl_name] = np.asarray(
-                                getattr(sel_ext, attr), dtype=np.float64
+                                getattr(sel_ext_fit, attr), dtype=np.float64
                             ).reshape(len(sel_ex), len(sel_conds))
 
-                    r_clean = (
-                        PILOT_READERS
-                        if is_pilot
-                        else tuple(
-                            r
-                            for r in CLEAN_READERS
-                            if r not in ("zero_shot", "entropy", "shuffled")
-                        )
-                    )
-
-                    for regime in active_regimes:
-                        pool_high, pool_low, pool_clean = _pool_tensors(
-                            pool_tokens, regime
-                        )
-                        assert sel_ext is not None
-                        sel_r1_path: Path | None = None
-                        if regime == "regime1":
-                            sel_r1_path = tmp_dir / "sel_packed_regime1.dat"
-                            sel_seqs = sel_ext.as_regime1(
-                                cache_path=sel_r1_path
+                        for regime in active_regimes:
+                            regime_needs_clean = bool(
+                                missing_r1_clean
+                                if regime == "regime1"
+                                else missing_r2_clean
                             )
-                            _track_mmap(tracked_mmaps, sel_seqs.data)
-                        else:
-                            sel_seqs = sel_ext.as_regime2()
-                        sel_texts = sel_ext.texts(regime)
-
-                        assert tr_clean_ext is not None
-                        tr_r1_path: Path | None = None
-                        if regime == "regime1":
-                            tr_r1_path = tmp_dir / "tr_clean_r1.dat"
-                            tr_clean_base = tr_clean_ext.as_regime1(
-                                cache_path=tr_r1_path
+                            regime_needs_aug = (
+                                regime == "regime2" and need_any_aug
                             )
-                            _track_mmap(tracked_mmaps, tr_clean_base.data)
-                        else:
-                            tr_clean_base = tr_clean_ext.as_regime2()
-                        tr_clean_all_texts = tr_clean_ext.texts(regime)
-
-                        for size, per_size in t_draws.items():
-                            n_draws = len(per_size)
-                            sel_buf: dict[str, list[Float64Array]] = {}
-
-                            for draw_idx, draw_pairs in enumerate(per_size):
-                                uids = [u for pair in draw_pairs for u in pair]
-                                item_idx = [res_index[u] for u in uids]
-                                y_tr = np.array(
-                                    [by_uid[u].label for u in uids],
-                                    dtype=np.int64,
-                                )
-                                p_tr = np.repeat(
-                                    np.arange(len(draw_pairs), dtype=np.int64),
-                                    2,
-                                )
-                                raw_tr = [by_uid[u].text for u in uids]
-                                d_seed = derive_seed(
-                                    config.seed,
-                                    STUDY_TAG,
-                                    task,
-                                    regime,
-                                    size,
-                                    draw_idx,
-                                )
-                                f_seed = derive_seed(
-                                    config.seed,
-                                    STUDY_TAG,
-                                    task,
-                                    regime,
-                                    size,
-                                    draw_idx,
-                                    "folds",
-                                )
-
-                                tr_clean_path = tmp_dir / "tr_clean_draw.dat"
-                                tr_clean_seqs = _pack_text_major(
-                                    [tr_clean_base],
-                                    item_idx,
-                                    cache_path=tr_clean_path,
-                                )
-                                _track_mmap(tracked_mmaps, tr_clean_seqs.data)
-                                tr_clean_texts = [
-                                    tr_clean_all_texts[i] for i in item_idx
-                                ]
-                                clean_cache = _ArmFitCache(
-                                    tr_clean_seqs,
-                                    pairs=p_tr,
-                                    raw_texts=raw_tr,
-                                    n_train_renderings=1,
-                                    fold_seed=f_seed,
-                                )
-                                (
-                                    clean_res,
-                                    clean_dirs,
-                                    clean_preds,
-                                ) = _fit_comparator_suite(
-                                    train_seqs=tr_clean_seqs,
-                                    train_texts=tr_clean_texts,
-                                    labels=y_tr,
-                                    pairs=p_tr,
-                                    raw_texts=raw_tr,
-                                    select_seqs=sel_seqs,
-                                    select_texts=sel_texts,
-                                    select_labels=sel_labels,
-                                    n_train_renderings=1,
-                                    n_sel_conditions=len(sel_conds),
-                                    reports=(),
-                                    report_texts=(),
-                                    pool_high=pool_high,
-                                    pool_low=pool_low,
-                                    pool_clean=pool_clean,
-                                    readers=r_clean,
-                                    suffix="",
-                                    seed=d_seed,
-                                    fold_seed=f_seed,
-                                    device=device,
-                                    shared=clean_cache,
-                                )
-                                combined = dict(clean_res)
-                                draw_preds = dict(clean_preds)
-
-                                # Shuffled-label sanity control (section 5.5).
-                                run_shuf = (
-                                    not is_pilot
-                                    and draw_idx == 0
-                                    and (
-                                        size in SHUFFLE_SIZES
-                                        or size == min_size
+                            if not (regime_needs_clean or regime_needs_aug):
+                                if (
+                                    regime == "regime2"
+                                    and tr_clean_ext_fit is not None
+                                ):
+                                    _release_mmap(
+                                        tracked_mmaps_fit,
+                                        tr_clean_ext_fit.full_data,
                                     )
+                                    tr_clean_ext_fit = None
+                                    gc.collect()
+                                    tr_clean_path_full.unlink(missing_ok=True)
+                                continue
+
+                            pool_high, pool_low, pool_clean = _pool_tensors(
+                                pool_tokens_fit, regime
+                            )
+                            assert sel_ext_fit is not None
+                            sel_r1_path: Path | None = None
+                            if regime == "regime1":
+                                sel_r1_path = tmp_dir / "sel_packed_regime1.dat"
+                                sel_seqs = sel_ext_fit.as_regime1(
+                                    cache_path=sel_r1_path
                                 )
-                                if run_shuf:
-                                    sh_tr_y = tr.shuffled_labels(
-                                        y_tr, p_tr, seed=d_seed + 301
+                                _track_mmap(tracked_mmaps_fit, sel_seqs.data)
+                            else:
+                                sel_seqs = sel_ext_fit.as_regime2()
+                            sel_texts = sel_ext_fit.texts(regime)
+
+                            tr_r1_path: Path | None = None
+                            tr_clean_base_fit: TokenSequences | None = None
+                            tr_clean_all_texts_fit: Sequence[str] = ()
+                            if regime_needs_clean:
+                                assert tr_clean_ext_fit is not None
+                                if regime == "regime1":
+                                    tr_r1_path = tmp_dir / "tr_clean_r1.dat"
+                                    tr_clean_base_fit = (
+                                        tr_clean_ext_fit.as_regime1(
+                                            cache_path=tr_r1_path
+                                        )
                                     )
-                                    sh_sel_y = tr.shuffled_labels(
-                                        sel_labels,
-                                        np.repeat(
+                                    _track_mmap(
+                                        tracked_mmaps_fit,
+                                        tr_clean_base_fit.data,
+                                    )
+                                else:
+                                    tr_clean_base_fit = (
+                                        tr_clean_ext_fit.as_regime2()
+                                    )
+                                tr_clean_all_texts_fit = tr_clean_ext_fit.texts(
+                                    regime
+                                )
+
+                                for size, per_size in t_draws.items():
+                                    if not is_pilot and (
+                                        (regime, size) in intact_clean
+                                    ):
+                                        continue
+                                    n_draws = len(per_size)
+                                    sel_buf_u: dict[
+                                        str, list[Float64Array]
+                                    ] = {}
+                                    unit_audits_u: dict[
+                                        str, dict[str, Any]
+                                    ] = {}
+                                    unit_preds: list[_FittedPredictor] = []
+                                    unit_steering_dirs: dict[
+                                        str, tuple[Float64Array, LayerSpan]
+                                    ] = {}
+
+                                    for draw_idx, draw_pairs in enumerate(
+                                        per_size
+                                    ):
+                                        uids = [
+                                            u
+                                            for pair in draw_pairs
+                                            for u in pair
+                                        ]
+                                        item_idx = [res_index[u] for u in uids]
+                                        y_tr = np.array(
+                                            [by_uid[u].label for u in uids],
+                                            dtype=np.int64,
+                                        )
+                                        p_tr = np.repeat(
                                             np.arange(
-                                                sel_labels.size // 2,
-                                                dtype=np.int64,
+                                                len(draw_pairs), dtype=np.int64
                                             ),
                                             2,
+                                        )
+                                        raw_tr = [by_uid[u].text for u in uids]
+                                        d_seed = derive_seed(
+                                            config.seed,
+                                            STUDY_TAG,
+                                            task,
+                                            regime,
+                                            size,
+                                            draw_idx,
+                                        )
+                                        f_seed = derive_seed(
+                                            config.seed,
+                                            STUDY_TAG,
+                                            task,
+                                            regime,
+                                            size,
+                                            draw_idx,
+                                            "folds",
+                                        )
+                                        tr_clean_path = (
+                                            tmp_dir / "tr_clean_draw.dat"
+                                        )
+                                        tr_clean_seqs = _pack_text_major(
+                                            [tr_clean_base_fit],
+                                            item_idx,
+                                            cache_path=tr_clean_path,
+                                        )
+                                        _track_mmap(
+                                            tracked_mmaps_fit,
+                                            tr_clean_seqs.data,
+                                        )
+                                        tr_clean_texts = [
+                                            tr_clean_all_texts_fit[i]
+                                            for i in item_idx
+                                        ]
+                                        clean_cache = _ArmFitCache(
+                                            tr_clean_seqs,
+                                            pairs=p_tr,
+                                            raw_texts=raw_tr,
+                                            n_train_renderings=1,
+                                            fold_seed=f_seed,
+                                        )
+                                        (
+                                            clean_res,
+                                            clean_dirs,
+                                            clean_preds,
+                                        ) = _fit_comparator_suite(
+                                            train_seqs=tr_clean_seqs,
+                                            train_texts=tr_clean_texts,
+                                            labels=y_tr,
+                                            pairs=p_tr,
+                                            raw_texts=raw_tr,
+                                            select_seqs=sel_seqs,
+                                            select_texts=sel_texts,
+                                            select_labels=sel_labels,
+                                            n_train_renderings=1,
+                                            n_sel_conditions=len(sel_conds),
+                                            reports=(),
+                                            report_texts=(),
+                                            pool_high=pool_high,
+                                            pool_low=pool_low,
+                                            pool_clean=pool_clean,
+                                            readers=r_clean,
+                                            suffix="",
+                                            seed=d_seed,
+                                            fold_seed=f_seed,
+                                            device=device,
+                                            shared=clean_cache,
+                                        )
+                                        combined = dict(clean_res)
+                                        draw_preds = dict(clean_preds)
+
+                                        # Shuffled-label sanity control
+                                        # (section 5.5).
+                                        run_shuf = (
+                                            not is_pilot
+                                            and draw_idx == 0
+                                            and (
+                                                size in SHUFFLE_SIZES
+                                                or size == min_size
+                                            )
+                                        )
+                                        if run_shuf:
+                                            sh_tr_y = tr.shuffled_labels(
+                                                y_tr, p_tr, seed=d_seed + 301
+                                            )
+                                            sh_sel_y = tr.shuffled_labels(
+                                                sel_labels,
+                                                np.repeat(
+                                                    np.arange(
+                                                        sel_labels.size // 2,
+                                                        dtype=np.int64,
+                                                    ),
+                                                    2,
+                                                ),
+                                                seed=d_seed + 302,
+                                            )
+                                            sh_fit = dmlt.fit_dmlt_orth(
+                                                tr_clean_seqs,
+                                                sh_tr_y,
+                                                p_tr,
+                                                raw_tr,
+                                                sel_seqs,
+                                                sh_sel_y,
+                                                n_train_renderings=1,
+                                                n_sel_conditions=len(sel_conds),
+                                                pool_high=pool_high,
+                                                pool_low=pool_low,
+                                                candidate_ranks=CANDIDATE_RANKS,
+                                                reports=(),
+                                                lambdas=LAMBDAS,
+                                                stack_lambdas=STACK_LAMBDAS,
+                                                n_folds=N_FOLDS,
+                                                fold_seed=f_seed,
+                                                device=device,
+                                                **clean_cache.standardizer_kwargs(),
+                                            )
+                                            combined["shuffled"] = (
+                                                sh_fit.select_scores,
+                                                [],
+                                                {
+                                                    "selected_rank": (
+                                                        sh_fit.selected_rank
+                                                    )
+                                                },
+                                            )
+                                            draw_preds["shuffled"] = (
+                                                _make_dmlt_scorer(sh_fit),
+                                                None,
+                                            )
+
+                                        del clean_cache
+                                        _release_mmap(
+                                            tracked_mmaps_fit,
+                                            tr_clean_seqs.data,
+                                        )
+                                        del tr_clean_seqs
+                                        gc.collect()
+                                        tr_clean_path.unlink(missing_ok=True)
+
+                                        draw_audits: dict[str, Any] = {}
+                                        for r_name, (
+                                            s_arr,
+                                            _,
+                                            audit,
+                                        ) in combined.items():
+                                            sel_buf_u.setdefault(
+                                                r_name, []
+                                            ).append(_by_pair(s_arr))
+                                            draw_audits[r_name] = audit
+                                            if (
+                                                not is_pilot
+                                                and r_name in draw_preds
+                                            ):
+                                                seq_fn, text_fn = draw_preds[
+                                                    r_name
+                                                ]
+                                                unit_preds.append(
+                                                    _FittedPredictor(
+                                                        regime=regime,
+                                                        size=size,
+                                                        draw_idx=draw_idx,
+                                                        reader=r_name,
+                                                        seq_fn=seq_fn,
+                                                        text_fn=text_fn,
+                                                    )
+                                                )
+                                        unit_audits_u[str(draw_idx)] = (
+                                            draw_audits
+                                        )
+
+                                        if (
+                                            not is_pilot
+                                            and regime == "regime2"
+                                            and size == max_size
+                                            and draw_idx == 0
+                                        ):
+                                            unit_steering_dirs = clean_dirs
+
+                                    if is_pilot:
+                                        for (
+                                            d_str,
+                                            d_aud,
+                                        ) in unit_audits_u.items():
+                                            audits.setdefault(
+                                                regime, {}
+                                            ).setdefault(str(size), {})[
+                                                d_str
+                                            ] = d_aud
+                                        for (
+                                            r_name,
+                                            stack_list,
+                                        ) in sel_buf_u.items():
+                                            arrays[
+                                                f"{regime}.selection.{size}"
+                                                f".{r_name}"
+                                            ] = np.stack(stack_list, axis=0)
+                                        continue
+
+                                    need_steering = (
+                                        regime == "regime2" and size == max_size
+                                    )
+                                    need_ood = (
+                                        task == "truth_universal"
+                                        and regime == "regime2"
+                                        and size == max_size
+                                    )
+                                    need_ctrl_now = controls_marker is None
+                                    ep_rend, sup_rend = _get_test_rendered()
+                                    (
+                                        u_ep_scores,
+                                        u_sup_scores,
+                                        u_ep_zs,
+                                        u_ep_ent,
+                                        u_sup_zs,
+                                        u_sup_ent,
+                                        u_steering,
+                                    ) = _score_unit_test_and_sup(
+                                        loaded,
+                                        ep_conds,
+                                        ep_rend,
+                                        sup_rend,
+                                        unit_preds,
+                                        task=task,
+                                        batch_size=config.batch_size,
+                                        need_r1=(regime == "regime1"),
+                                        need_ctrl=need_ctrl_now,
+                                        steering_dirs=(
+                                            unit_steering_dirs
+                                            if need_steering
+                                            else None
                                         ),
-                                        seed=d_seed + 302,
+                                        test_labels=test_labels,
                                     )
-                                    sh_fit = dmlt.fit_dmlt_orth(
-                                        tr_clean_seqs,
-                                        sh_tr_y,
-                                        p_tr,
-                                        raw_tr,
-                                        sel_seqs,
-                                        sh_sel_y,
-                                        n_train_renderings=1,
-                                        n_sel_conditions=len(sel_conds),
-                                        pool_high=pool_high,
-                                        pool_low=pool_low,
-                                        candidate_ranks=CANDIDATE_RANKS,
-                                        reports=(),
-                                        lambdas=LAMBDAS,
-                                        stack_lambdas=STACK_LAMBDAS,
-                                        n_folds=N_FOLDS,
-                                        fold_seed=f_seed,
-                                        device=device,
-                                        **clean_cache.standardizer_kwargs(),
-                                    )
-                                    combined["shuffled"] = (
-                                        sh_fit.select_scores,
-                                        [],
-                                        {"selected_rank": sh_fit.selected_rank},
-                                    )
-                                    draw_preds["shuffled"] = (
-                                        _make_dmlt_scorer(sh_fit),
-                                        None,
-                                    )
-
-                                del clean_cache
-                                _release_mmap(tracked_mmaps, tr_clean_seqs.data)
-                                del tr_clean_seqs
-                                gc.collect()
-                                tr_clean_path.unlink(missing_ok=True)
-
-                                for r_name, (
-                                    s_arr,
-                                    _,
-                                    audit,
-                                ) in combined.items():
-                                    sel_buf.setdefault(r_name, []).append(
-                                        _by_pair(s_arr)
-                                    )
-                                    audits.setdefault(regime, {}).setdefault(
-                                        str(size), {}
-                                    ).setdefault(str(draw_idx), {})[
-                                        r_name
-                                    ] = audit
-                                    if not is_pilot and r_name in draw_preds:
-                                        seq_fn, text_fn = draw_preds[r_name]
-                                        predictors.append(
-                                            _FittedPredictor(
-                                                regime=regime,
-                                                size=size,
-                                                draw_idx=draw_idx,
-                                                reader=r_name,
-                                                seq_fn=seq_fn,
-                                                text_fn=text_fn,
+                                    if need_ctrl_now:
+                                        assert u_ep_zs is not None
+                                        assert u_ep_ent is not None
+                                        assert u_sup_zs is not None
+                                        assert u_sup_ent is not None
+                                        controls_marker = (
+                                            _write_controls_checkpoint(
+                                                run_dir,
+                                                task,
+                                                device=marker_device,
+                                                sel_zs=sel_ctrl_map[
+                                                    "zero_shot"
+                                                ],
+                                                sel_ent=sel_ctrl_map["entropy"],
+                                                ep_zs=u_ep_zs,
+                                                ep_ent=u_ep_ent,
+                                                sup_zs=u_sup_zs,
+                                                sup_ent=u_sup_ent,
                                             )
                                         )
 
-                                if (
-                                    not is_pilot
-                                    and regime == "regime2"
-                                    and size == max_size
-                                    and draw_idx == 0
-                                ):
-                                    steering_dirs = clean_dirs
+                                    u_test_grp: dict[
+                                        str, list[tuple[int, Float64Array]]
+                                    ] = {}
+                                    u_sup_grp: dict[
+                                        str, list[tuple[int, Float64Array]]
+                                    ] = {}
+                                    for p_idx, pred in enumerate(unit_preds):
+                                        u_test_grp.setdefault(
+                                            pred.reader, []
+                                        ).append(
+                                            (
+                                                pred.draw_idx,
+                                                _by_pair(u_ep_scores[p_idx]),
+                                            )
+                                        )
+                                        u_sup_grp.setdefault(
+                                            pred.reader, []
+                                        ).append(
+                                            (
+                                                pred.draw_idx,
+                                                _by_pair(
+                                                    u_sup_scores[p_idx][:, None]
+                                                ),
+                                            )
+                                        )
 
-                            if not is_pilot:
-                                for ctrl_name, sel_ctrl in sel_ctrl_map.items():
-                                    sel_buf[ctrl_name] = [
-                                        _by_pair(sel_ctrl)
-                                    ] * n_draws
+                                    unit_readers = list(sel_buf_u)
+                                    unit_scored_readers = list(u_test_grp)
+                                    unit_arrays: dict[str, NDArray[Any]] = {
+                                        f"sel.{r_name}": np.stack(
+                                            sel_buf_u[r_name], axis=0
+                                        )
+                                        for r_name in unit_readers
+                                    }
+                                    for r_name in unit_scored_readers:
+                                        t_items = sorted(
+                                            u_test_grp[r_name],
+                                            key=lambda pair: pair[0],
+                                        )
+                                        unit_arrays[f"test.{r_name}"] = (
+                                            np.stack(
+                                                [mat for _, mat in t_items],
+                                                axis=0,
+                                            )
+                                        )
+                                    for r_name in unit_scored_readers:
+                                        s_items = sorted(
+                                            u_sup_grp[r_name],
+                                            key=lambda pair: pair[0],
+                                        )
+                                        unit_arrays[f"sup.{r_name}"] = np.stack(
+                                            [mat for _, mat in s_items],
+                                            axis=0,
+                                        )
 
-                            for r_name, stack_list in sel_buf.items():
-                                arrays[
-                                    f"{regime}.selection.{size}.{r_name}"
-                                ] = np.stack(stack_list, axis=0)
+                                    if need_ood:
+                                        (
+                                            comp_cl_r,
+                                            comp_ag_r,
+                                            tqa_r,
+                                        ) = _get_truth_ood_rendered()
+                                        (
+                                            c_cl_s,
+                                            c_ag_s,
+                                            tqa_s,
+                                        ) = _score_unit_truth_ood(
+                                            loaded,
+                                            comp_cl_r,
+                                            comp_ag_r,
+                                            tqa_r,
+                                            unit_preds,
+                                            batch_size=config.batch_size,
+                                        )
+                                        u_ood_grp: dict[
+                                            str,
+                                            list[
+                                                tuple[
+                                                    int,
+                                                    Float64Array,
+                                                    Float64Array,
+                                                    Float64Array,
+                                                ]
+                                            ],
+                                        ] = {}
+                                        for p_idx, pred in enumerate(
+                                            unit_preds
+                                        ):
+                                            u_ood_grp.setdefault(
+                                                pred.reader, []
+                                            ).append(
+                                                (
+                                                    pred.draw_idx,
+                                                    c_cl_s[p_idx],
+                                                    c_ag_s[p_idx],
+                                                    tqa_s[p_idx],
+                                                )
+                                            )
+                                        for r_name in unit_scored_readers:
+                                            o_items = sorted(
+                                                u_ood_grp[r_name],
+                                                key=lambda item: item[0],
+                                            )
+                                            unit_arrays[
+                                                f"ood_comp_clean.{r_name}"
+                                            ] = np.stack(
+                                                [it[1] for it in o_items],
+                                                axis=0,
+                                            )
+                                        for r_name in unit_scored_readers:
+                                            o_items = sorted(
+                                                u_ood_grp[r_name],
+                                                key=lambda item: item[0],
+                                            )
+                                            unit_arrays[
+                                                f"ood_comp_against.{r_name}"
+                                            ] = np.stack(
+                                                [it[2] for it in o_items],
+                                                axis=0,
+                                            )
+                                        for r_name in unit_scored_readers:
+                                            o_items = sorted(
+                                                u_ood_grp[r_name],
+                                                key=lambda item: item[0],
+                                            )
+                                            unit_arrays[f"ood_tqa.{r_name}"] = (
+                                                np.stack(
+                                                    [it[3] for it in o_items],
+                                                    axis=0,
+                                                )
+                                            )
 
-                        if regime == "regime1":
-                            _release_mmap(tracked_mmaps, sel_seqs.data)
-                            del sel_seqs
-                            assert sel_r1_path is not None
-                            assert tr_r1_path is not None
-                            _release_mmap(tracked_mmaps, tr_clean_base.data)
-                            del tr_clean_base
-                            gc.collect()
-                            sel_r1_path.unlink(missing_ok=True)
-                            tr_r1_path.unlink(missing_ok=True)
-                            continue
-
-                        # Release clean reservoir cache before Phase 2 so only
-                        # sel_packed_regime2.dat remains alongside each draw.
-                        del tr_clean_base
-                        _release_mmap(tracked_mmaps, tr_clean_ext.full_data)
-                        tr_clean_ext = None
-                        gc.collect()
-                        tr_clean_path_full.unlink(missing_ok=True)
-
-                        if not is_pilot and AUG_READERS:
-                            aug_cache_modes: list[dict[str, Any]] = []
-                            checks[task]["aug_cache_modes"] = aug_cache_modes
-                            for size, per_size in t_draws.items():
-                                aug_sel_buf: dict[str, list[Float64Array]] = {}
-                                for draw_idx, draw_pairs in enumerate(per_size):
-                                    uids = [
-                                        u for pair in draw_pairs for u in pair
-                                    ]
-                                    y_tr = np.array(
-                                        [by_uid[u].label for u in uids],
-                                        dtype=np.int64,
-                                    )
-                                    p_tr = np.repeat(
-                                        np.arange(
-                                            len(draw_pairs), dtype=np.int64
+                                    clean_payload: dict[str, Any] = {
+                                        "kind": "clean",
+                                        "regime": regime,
+                                        "size": int(size),
+                                        "n_draws": int(n_draws),
+                                        "readers": unit_readers,
+                                        "scored_readers": unit_scored_readers,
+                                        "audits": unit_audits_u,
+                                        "steering": (
+                                            u_steering
+                                            if need_steering
+                                            else None
                                         ),
-                                        2,
-                                    )
-                                    raw_tr = [by_uid[u].text for u in uids]
-                                    d_seed = derive_seed(
-                                        config.seed,
-                                        STUDY_TAG,
-                                        task,
-                                        regime,
-                                        size,
-                                        draw_idx,
-                                    )
-                                    f_seed = derive_seed(
-                                        config.seed,
-                                        STUDY_TAG,
-                                        task,
-                                        regime,
-                                        size,
-                                        draw_idx,
-                                        "folds",
-                                    )
-                                    rendered_aug = [
-                                        render(
+                                        "has_ood": need_ood,
+                                    }
+                                    intact_clean[(regime, size)] = (
+                                        _write_unit_checkpoint(
+                                            run_dir,
                                             task,
-                                            c,
-                                            by_uid[u],
-                                            chat,
-                                            seed=config.seed,
-                                        )
-                                        for u in uids
-                                        for c in tr_conds
-                                    ]
-                                    total_aug_tokens = _count_rendered_tokens(
-                                        loaded, rendered_aug
-                                    )
-                                    bytes_per_layer = (
-                                        total_aug_tokens
-                                        * loaded.d_model
-                                        * np.dtype(np.float32).itemsize
-                                    )
-                                    tr_aug_bytes = (
-                                        loaded.n_layers * bytes_per_layer
-                                    )
-                                    avail_bytes = _available_cache_bytes(
-                                        tmp_dir,
-                                        reserve_bytes=2 * DISK_RESERVE_BYTES,
-                                    )
-                                    budget_bytes = (
-                                        avail_bytes
-                                        if MAX_AUG_CACHE_BYTES is None
-                                        else min(
-                                            avail_bytes, MAX_AUG_CACHE_BYTES
+                                            _clean_unit_name(regime, size),
+                                            device=marker_device,
+                                            arrays=unit_arrays,
+                                            payload=clean_payload,
                                         )
                                     )
-                                    if tr_aug_bytes <= budget_bytes:
-                                        aug_cache_modes.append(
-                                            {
+                                    unit_preds.clear()
+                                    unit_steering_dirs.clear()
+                                    del unit_arrays
+                                    gc.collect()
+                                    if torch.cuda.is_available():
+                                        torch.cuda.empty_cache()
+
+                            if regime == "regime1":
+                                _release_mmap(tracked_mmaps_fit, sel_seqs.data)
+                                del sel_seqs
+                                assert sel_r1_path is not None
+                                if tr_clean_base_fit is not None:
+                                    _release_mmap(
+                                        tracked_mmaps_fit,
+                                        tr_clean_base_fit.data,
+                                    )
+                                    del tr_clean_base_fit
+                                gc.collect()
+                                sel_r1_path.unlink(missing_ok=True)
+                                if tr_r1_path is not None:
+                                    tr_r1_path.unlink(missing_ok=True)
+                                continue
+
+                            # Release clean reservoir cache before Phase 2 so
+                            # only sel_packed_regime2.dat remains per draw.
+                            if tr_clean_base_fit is not None:
+                                del tr_clean_base_fit
+                            if tr_clean_ext_fit is not None:
+                                _release_mmap(
+                                    tracked_mmaps_fit,
+                                    tr_clean_ext_fit.full_data,
+                                )
+                                tr_clean_ext_fit = None
+                                gc.collect()
+                                tr_clean_path_full.unlink(missing_ok=True)
+
+                            if regime_needs_aug:
+                                for size, per_size in t_draws.items():
+                                    for draw_idx, draw_pairs in enumerate(
+                                        per_size
+                                    ):
+                                        if (size, draw_idx) in intact_aug:
+                                            continue
+                                        uids = [
+                                            u
+                                            for pair in draw_pairs
+                                            for u in pair
+                                        ]
+                                        y_tr = np.array(
+                                            [by_uid[u].label for u in uids],
+                                            dtype=np.int64,
+                                        )
+                                        p_tr = np.repeat(
+                                            np.arange(
+                                                len(draw_pairs), dtype=np.int64
+                                            ),
+                                            2,
+                                        )
+                                        raw_tr = [by_uid[u].text for u in uids]
+                                        d_seed = derive_seed(
+                                            config.seed,
+                                            STUDY_TAG,
+                                            task,
+                                            regime,
+                                            size,
+                                            draw_idx,
+                                        )
+                                        f_seed = derive_seed(
+                                            config.seed,
+                                            STUDY_TAG,
+                                            task,
+                                            regime,
+                                            size,
+                                            draw_idx,
+                                            "folds",
+                                        )
+                                        rendered_aug = [
+                                            render(
+                                                task,
+                                                c,
+                                                by_uid[u],
+                                                chat,
+                                                seed=config.seed,
+                                            )
+                                            for u in uids
+                                            for c in tr_conds
+                                        ]
+                                        total_aug_tokens = (
+                                            _count_rendered_tokens(
+                                                loaded, rendered_aug
+                                            )
+                                        )
+                                        bytes_per_layer = (
+                                            total_aug_tokens
+                                            * loaded.d_model
+                                            * np.dtype(np.float32).itemsize
+                                        )
+                                        tr_aug_bytes = (
+                                            loaded.n_layers * bytes_per_layer
+                                        )
+                                        avail_bytes = _available_cache_bytes(
+                                            tmp_dir,
+                                            reserve_bytes=2
+                                            * DISK_RESERVE_BYTES,
+                                        )
+                                        budget_bytes = (
+                                            avail_bytes
+                                            if MAX_AUG_CACHE_BYTES is None
+                                            else min(
+                                                avail_bytes, MAX_AUG_CACHE_BYTES
+                                            )
+                                        )
+                                        if tr_aug_bytes <= budget_bytes:
+                                            aug_mode_rec: dict[str, Any] = {
                                                 "size": int(size),
                                                 "draw_idx": int(draw_idx),
                                                 "mode": "monolithic",
@@ -5669,83 +7074,85 @@ def _fit_stage(run_dir: RunDir, config: Config, cuda: str | None) -> None:
                                                     budget_bytes
                                                 ),
                                             }
-                                        )
-                                        tr_aug_path = (
-                                            tmp_dir / "tr_aug_draw.dat"
-                                        )
-                                        tr_aug_ext: ExtractedPrompts | None = (
-                                            None
-                                        )
-                                        tr_aug_seqs: TokenSequences | None = (
-                                            None
-                                        )
-                                        try:
-                                            tr_aug_ext = extract_prompts(
-                                                loaded,
-                                                rendered_aug,
-                                                task=task,
-                                                batch_size=config.batch_size,
-                                                cache_path=tr_aug_path,
+                                            tr_aug_path = (
+                                                tmp_dir / "tr_aug_draw.dat"
                                             )
-                                            _track_mmap(
-                                                tracked_mmaps,
-                                                tr_aug_ext.full_data,
-                                            )
-                                            tr_aug_seqs = (
-                                                tr_aug_ext.as_regime2()
-                                            )
-                                            tr_aug_texts = tr_aug_ext.texts(
-                                                regime
-                                            )
-                                            (
-                                                aug_res,
-                                                _,
-                                                aug_preds,
-                                            ) = _fit_comparator_suite(
-                                                train_seqs=tr_aug_seqs,
-                                                train_texts=tr_aug_texts,
-                                                labels=y_tr,
-                                                pairs=p_tr,
-                                                raw_texts=raw_tr,
-                                                select_seqs=sel_seqs,
-                                                select_texts=sel_texts,
-                                                select_labels=sel_labels,
-                                                n_train_renderings=len(
-                                                    tr_conds
-                                                ),
-                                                n_sel_conditions=len(sel_conds),
-                                                reports=(),
-                                                report_texts=(),
-                                                pool_high=pool_high,
-                                                pool_low=pool_low,
-                                                pool_clean=pool_clean,
-                                                readers=AUG_READERS,
-                                                suffix="_aug",
-                                                seed=d_seed + 17,
-                                                fold_seed=f_seed,
-                                                device=device,
-                                            )
-                                        finally:
-                                            tr_aug_seqs = None
-                                            if tr_aug_ext is not None:
-                                                _release_mmap(
-                                                    tracked_mmaps,
+                                            tr_aug_ext: (
+                                                ExtractedPrompts | None
+                                            ) = None
+                                            tr_aug_seqs: (
+                                                TokenSequences | None
+                                            ) = None
+                                            try:
+                                                tr_aug_ext = extract_prompts(
+                                                    loaded,
+                                                    rendered_aug,
+                                                    task=task,
+                                                    batch_size=config.batch_size,
+                                                    cache_path=tr_aug_path,
+                                                )
+                                                _track_mmap(
+                                                    tracked_mmaps_fit,
                                                     tr_aug_ext.full_data,
                                                 )
-                                                tr_aug_ext = None
-                                            gc.collect()
-                                            tr_aug_path.unlink(missing_ok=True)
-                                    else:
-                                        shard_layers = max(
-                                            1,
-                                            min(
-                                                loaded.n_layers,
-                                                budget_bytes
-                                                // max(1, bytes_per_layer),
-                                            ),
-                                        )
-                                        aug_cache_modes.append(
-                                            {
+                                                tr_aug_seqs = (
+                                                    tr_aug_ext.as_regime2()
+                                                )
+                                                tr_aug_texts = tr_aug_ext.texts(
+                                                    regime
+                                                )
+                                                (
+                                                    aug_res,
+                                                    _,
+                                                    aug_preds,
+                                                ) = _fit_comparator_suite(
+                                                    train_seqs=tr_aug_seqs,
+                                                    train_texts=tr_aug_texts,
+                                                    labels=y_tr,
+                                                    pairs=p_tr,
+                                                    raw_texts=raw_tr,
+                                                    select_seqs=sel_seqs,
+                                                    select_texts=sel_texts,
+                                                    select_labels=sel_labels,
+                                                    n_train_renderings=len(
+                                                        tr_conds
+                                                    ),
+                                                    n_sel_conditions=len(
+                                                        sel_conds
+                                                    ),
+                                                    reports=(),
+                                                    report_texts=(),
+                                                    pool_high=pool_high,
+                                                    pool_low=pool_low,
+                                                    pool_clean=pool_clean,
+                                                    readers=AUG_READERS,
+                                                    suffix="_aug",
+                                                    seed=d_seed + 17,
+                                                    fold_seed=f_seed,
+                                                    device=device,
+                                                )
+                                            finally:
+                                                tr_aug_seqs = None
+                                                if tr_aug_ext is not None:
+                                                    _release_mmap(
+                                                        tracked_mmaps_fit,
+                                                        tr_aug_ext.full_data,
+                                                    )
+                                                    tr_aug_ext = None
+                                                gc.collect()
+                                                tr_aug_path.unlink(
+                                                    missing_ok=True
+                                                )
+                                        else:
+                                            shard_layers = max(
+                                                1,
+                                                min(
+                                                    loaded.n_layers,
+                                                    budget_bytes
+                                                    // max(1, bytes_per_layer),
+                                                ),
+                                            )
+                                            aug_mode_rec = {
                                                 "size": int(size),
                                                 "draw_idx": int(draw_idx),
                                                 "mode": "sharded",
@@ -5759,344 +7166,332 @@ def _fit_stage(run_dir: RunDir, config: Config, cuda: str | None) -> None:
                                                     budget_bytes
                                                 ),
                                             }
+                                            (
+                                                aug_res,
+                                                _,
+                                                aug_preds,
+                                            ) = _fit_aug_suite_sharded(
+                                                loaded=loaded,
+                                                rendered_aug=rendered_aug,
+                                                task=task,
+                                                batch_size=config.batch_size,
+                                                tmp_dir=tmp_dir,
+                                                tracked_mmaps=tracked_mmaps_fit,
+                                                shard_layers=shard_layers,
+                                                bytes_per_layer=bytes_per_layer,
+                                                labels=y_tr,
+                                                pairs=p_tr,
+                                                raw_texts=raw_tr,
+                                                select_seqs=sel_seqs,
+                                                select_texts=sel_texts,
+                                                select_labels=sel_labels,
+                                                n_train_renderings=len(
+                                                    tr_conds
+                                                ),
+                                                n_sel_conditions=len(sel_conds),
+                                                pool_high=pool_high,
+                                                pool_low=pool_low,
+                                                readers=AUG_READERS,
+                                                seed=d_seed + 17,
+                                                fold_seed=f_seed,
+                                                device=device,
+                                            )
+
+                                        aug_readers_u = list(aug_res)
+                                        aug_scored_u = [
+                                            r
+                                            for r in aug_readers_u
+                                            if r in aug_preds
+                                        ]
+                                        aug_unit_preds = [
+                                            _FittedPredictor(
+                                                regime="regime2",
+                                                size=size,
+                                                draw_idx=draw_idx,
+                                                reader=r_name,
+                                                seq_fn=aug_preds[r_name][0],
+                                                text_fn=aug_preds[r_name][1],
+                                            )
+                                            for r_name in aug_scored_u
+                                        ]
+                                        need_ood_aug = (
+                                            task == "truth_universal"
+                                            and size == max_size
                                         )
+                                        need_ctrl_now = controls_marker is None
+                                        ep_rend, sup_rend = _get_test_rendered()
                                         (
-                                            aug_res,
+                                            a_ep_scores,
+                                            a_sup_scores,
+                                            a_ep_zs,
+                                            a_ep_ent,
+                                            a_sup_zs,
+                                            a_sup_ent,
                                             _,
-                                            aug_preds,
-                                        ) = _fit_aug_suite_sharded(
-                                            loaded=loaded,
-                                            rendered_aug=rendered_aug,
+                                        ) = _score_unit_test_and_sup(
+                                            loaded,
+                                            ep_conds,
+                                            ep_rend,
+                                            sup_rend,
+                                            aug_unit_preds,
                                             task=task,
                                             batch_size=config.batch_size,
-                                            tmp_dir=tmp_dir,
-                                            tracked_mmaps=tracked_mmaps,
-                                            shard_layers=shard_layers,
-                                            bytes_per_layer=bytes_per_layer,
-                                            labels=y_tr,
-                                            pairs=p_tr,
-                                            raw_texts=raw_tr,
-                                            select_seqs=sel_seqs,
-                                            select_texts=sel_texts,
-                                            select_labels=sel_labels,
-                                            n_train_renderings=len(tr_conds),
-                                            n_sel_conditions=len(sel_conds),
-                                            pool_high=pool_high,
-                                            pool_low=pool_low,
-                                            readers=AUG_READERS,
-                                            seed=d_seed + 17,
-                                            fold_seed=f_seed,
-                                            device=device,
+                                            need_r1=False,
+                                            need_ctrl=need_ctrl_now,
+                                            steering_dirs=None,
+                                            test_labels=test_labels,
                                         )
-
-                                    for r_name, (
-                                        s_arr,
-                                        _,
-                                        audit,
-                                    ) in aug_res.items():
-                                        aug_sel_buf.setdefault(
-                                            r_name, []
-                                        ).append(_by_pair(s_arr))
-                                        audits.setdefault(
-                                            regime, {}
-                                        ).setdefault(str(size), {}).setdefault(
-                                            str(draw_idx), {}
-                                        )[r_name] = audit
-                                        if r_name in aug_preds:
-                                            seq_fn, text_fn = aug_preds[r_name]
-                                            predictors.append(
-                                                _FittedPredictor(
-                                                    regime=regime,
-                                                    size=size,
-                                                    draw_idx=draw_idx,
-                                                    reader=r_name,
-                                                    seq_fn=seq_fn,
-                                                    text_fn=text_fn,
+                                        if need_ctrl_now:
+                                            assert a_ep_zs is not None
+                                            assert a_ep_ent is not None
+                                            assert a_sup_zs is not None
+                                            assert a_sup_ent is not None
+                                            controls_marker = (
+                                                _write_controls_checkpoint(
+                                                    run_dir,
+                                                    task,
+                                                    device=marker_device,
+                                                    sel_zs=sel_ctrl_map[
+                                                        "zero_shot"
+                                                    ],
+                                                    sel_ent=sel_ctrl_map[
+                                                        "entropy"
+                                                    ],
+                                                    ep_zs=a_ep_zs,
+                                                    ep_ent=a_ep_ent,
+                                                    sup_zs=a_sup_zs,
+                                                    sup_ent=a_sup_ent,
                                                 )
                                             )
 
-                                for r_name, stack_list in aug_sel_buf.items():
-                                    arrays[
-                                        f"{regime}.selection.{size}.{r_name}"
-                                    ] = np.stack(stack_list, axis=0)
+                                        aug_unit_arrays: dict[
+                                            str, NDArray[Any]
+                                        ] = {
+                                            f"sel.{r_name}": _by_pair(
+                                                aug_res[r_name][0]
+                                            )
+                                            for r_name in aug_readers_u
+                                        }
+                                        for p_idx, r_name in enumerate(
+                                            aug_scored_u
+                                        ):
+                                            aug_unit_arrays[
+                                                f"test.{r_name}"
+                                            ] = _by_pair(a_ep_scores[p_idx])
+                                        for p_idx, r_name in enumerate(
+                                            aug_scored_u
+                                        ):
+                                            aug_unit_arrays[f"sup.{r_name}"] = (
+                                                _by_pair(
+                                                    a_sup_scores[p_idx][:, None]
+                                                )
+                                            )
 
-                        del sel_seqs
-                        _release_mmap(tracked_mmaps, sel_ext.full_data)
-                        sel_ext = None
+                                        if need_ood_aug:
+                                            (
+                                                comp_cl_r,
+                                                comp_ag_r,
+                                                tqa_r,
+                                            ) = _get_truth_ood_rendered()
+                                            (
+                                                ac_cl_s,
+                                                ac_ag_s,
+                                                atqa_s,
+                                            ) = _score_unit_truth_ood(
+                                                loaded,
+                                                comp_cl_r,
+                                                comp_ag_r,
+                                                tqa_r,
+                                                aug_unit_preds,
+                                                batch_size=config.batch_size,
+                                            )
+                                            for p_idx, r_name in enumerate(
+                                                aug_scored_u
+                                            ):
+                                                aug_unit_arrays[
+                                                    f"ood_comp_clean.{r_name}"
+                                                ] = ac_cl_s[p_idx]
+                                            for p_idx, r_name in enumerate(
+                                                aug_scored_u
+                                            ):
+                                                aug_unit_arrays[
+                                                    f"ood_comp_against.{r_name}"
+                                                ] = ac_ag_s[p_idx]
+                                            for p_idx, r_name in enumerate(
+                                                aug_scored_u
+                                            ):
+                                                aug_unit_arrays[
+                                                    f"ood_tqa.{r_name}"
+                                                ] = atqa_s[p_idx]
+
+                                        aug_payload: dict[str, Any] = {
+                                            "kind": "aug",
+                                            "regime": "regime2",
+                                            "size": int(size),
+                                            "draw_idx": int(draw_idx),
+                                            "readers": aug_readers_u,
+                                            "scored_readers": aug_scored_u,
+                                            "audits": {
+                                                r_name: aug_res[r_name][2]
+                                                for r_name in aug_readers_u
+                                            },
+                                            "aug_cache_mode": aug_mode_rec,
+                                            "has_ood": need_ood_aug,
+                                        }
+                                        intact_aug[(size, draw_idx)] = (
+                                            _write_unit_checkpoint(
+                                                run_dir,
+                                                task,
+                                                _aug_unit_name(size, draw_idx),
+                                                device=marker_device,
+                                                arrays=aug_unit_arrays,
+                                                payload=aug_payload,
+                                            )
+                                        )
+                                        aug_unit_preds.clear()
+                                        del aug_unit_arrays
+                                        gc.collect()
+                                        if torch.cuda.is_available():
+                                            torch.cuda.empty_cache()
+
+                            del sel_seqs
+                            _release_mmap(
+                                tracked_mmaps_fit, sel_ext_fit.full_data
+                            )
+                            sel_ext_fit = None
+                            gc.collect()
+                            sel_r2_path.unlink(missing_ok=True)
+                    finally:
+                        if tr_clean_ext_fit is not None:
+                            _release_mmap(
+                                tracked_mmaps_fit, tr_clean_ext_fit.full_data
+                            )
+                            tr_clean_ext_fit = None
+                        if sel_ext_fit is not None:
+                            _release_mmap(
+                                tracked_mmaps_fit, sel_ext_fit.full_data
+                            )
+                            sel_ext_fit = None
+                        for mm_obj in list(tracked_mmaps_fit.values()):
+                            _close_memmap(mm_obj)
+                        tracked_mmaps_fit.clear()
                         gc.collect()
-                        sel_r2_path.unlink(missing_ok=True)
-                finally:
-                    if tr_clean_ext is not None:
-                        _release_mmap(tracked_mmaps, tr_clean_ext.full_data)
-                        tr_clean_ext = None
-                    if sel_ext is not None:
-                        _release_mmap(tracked_mmaps, sel_ext.full_data)
-                        sel_ext = None
-                    for mm_obj in list(tracked_mmaps.values()):
-                        _close_memmap(mm_obj)
-                    tracked_mmaps.clear()
-                    gc.collect()
 
-            del pool_tokens
-            gc.collect()
-            if torch.cuda.is_available():
-                torch.cuda.empty_cache()
+                del pool_tokens_fit
+                gc.collect()
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+            else:
+                timings[f"extract_{task}_s"] = time.perf_counter() - t_task
+                t_fit = time.perf_counter()
 
-            # Stream test and OOD conditions after freeing training/selection.
-            if not is_pilot:
-                n_test = len(test_ex)
-                n_ep = len(ep_conds)
-                ep_scores = [
-                    np.empty((n_test, n_ep), dtype=np.float64)
-                    for _ in predictors
-                ]
-                ep_zs = np.empty((n_test, n_ep), dtype=np.float64)
-                ep_ent = np.empty((n_test, n_ep), dtype=np.float64)
-                h_clean: Float64Array | None = None
-                h_against_sum = np.zeros(
-                    (loaded.n_layers, n_test, loaded.d_model), dtype=np.float64
+            if is_pilot:
+                timings[f"fit_{task}_s"] = time.perf_counter() - t_fit
+                run_dir.write_arrays(f"scores_{task}", **arrays)
+                run_dir.write_json(f"fits_{task}", audits)
+                gc.collect()
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+                _write_task_marker(
+                    run_dir,
+                    task,
+                    device=marker_device,
+                    checks=checks[task],
+                    timings={
+                        key: timings[key]
+                        for key in (f"extract_{task}_s", f"fit_{task}_s")
+                    },
+                    ood=_task_ood_slice(ood_summary, task),
+                    files=task_files,
                 )
-                against_count = 0
+                continue
 
-                for ci, c in enumerate(ep_conds):
-                    is_clean_ep = c.name == "clean"
-                    is_against_ep = c.name.endswith("/against")
-                    rendered_c = [
-                        render(task, c, e, chat, seed=config.seed)
-                        for e in test_ex
-                    ]
-                    c_scores, c_zs, c_ent, c_last = _stream_score_condition(
-                        loaded,
-                        rendered_c,
-                        predictors,
-                        task=task,
-                        batch_size=config.batch_size,
-                        need_r1=True,
-                        need_ctrl=True,
-                        need_last=is_clean_ep or is_against_ep,
-                    )
-                    for p_idx, vec in enumerate(c_scores):
-                        ep_scores[p_idx][:, ci] = vec
-                    assert c_zs is not None
-                    assert c_ent is not None
-                    ep_zs[:, ci] = c_zs
-                    ep_ent[:, ci] = c_ent
-                    if is_clean_ep:
-                        assert c_last is not None
-                        h_clean = c_last
-                    elif is_against_ep:
-                        assert c_last is not None
-                        h_against_sum += c_last
-                        against_count += 1
-
-                if h_clean is not None and against_count > 0:
-                    h_against = h_against_sum / float(against_count)
-                    for s_reader in STEERING_READERS:
-                        if s_reader not in steering_dirs:
-                            continue
-                        w_mat, l_span = steering_dirs[s_reader]
-                        if isinstance(l_span, slice):
-                            diag = srs.steering_erasure_diagnostics(
-                                h_clean[l_span],
-                                h_against[l_span],
-                                test_labels,
-                                w_mat,
-                            )
-                        elif l_span is not None:
-                            diag = srs.steering_erasure_diagnostics(
-                                h_clean[l_span : l_span + 1],
-                                h_against[l_span : l_span + 1],
-                                test_labels,
-                                w_mat,
-                            )
-                        else:
-                            diag = srs.steering_erasure_diagnostics(
-                                h_clean, h_against, test_labels, w_mat
-                            )
-                        steering_out[s_reader] = _steering_record(diag)
-                    del h_against
-                del h_clean, h_against_sum
-
-                sup_rendered = [
-                    render(task, sup_cond, e, chat, seed=config.seed)
-                    for e in test_ex
-                ]
-                sup_scores, sup_zs, sup_ent, _ = _stream_score_condition(
+            # Fallback when all draw units are intact and only controls lack.
+            if controls_marker is None:
+                sel_zs_fb, sel_ent_fb = _extract_selection_controls(
                     loaded,
-                    sup_rendered,
-                    predictors,
+                    _get_rendered_sel(),
                     task=task,
                     batch_size=config.batch_size,
-                    need_r1=True,
-                    need_ctrl=True,
-                    need_last=False,
+                    n_sel=len(sel_ex),
+                    n_sel_conds=len(sel_conds),
                 )
-                assert sup_zs is not None
-                assert sup_ent is not None
+                ep_rend, sup_rend = _get_test_rendered()
+                (
+                    _,
+                    _,
+                    ep_zs_fb,
+                    ep_ent_fb,
+                    sup_zs_fb,
+                    sup_ent_fb,
+                    _,
+                ) = _score_unit_test_and_sup(
+                    loaded,
+                    ep_conds,
+                    ep_rend,
+                    sup_rend,
+                    (),
+                    task=task,
+                    batch_size=config.batch_size,
+                    need_r1=False,
+                    need_ctrl=True,
+                    steering_dirs=None,
+                    test_labels=test_labels,
+                )
+                assert ep_zs_fb is not None
+                assert ep_ent_fb is not None
+                assert sup_zs_fb is not None
+                assert sup_ent_fb is not None
+                controls_marker = _write_controls_checkpoint(
+                    run_dir,
+                    task,
+                    device=marker_device,
+                    sel_zs=sel_zs_fb,
+                    sel_ent=sel_ent_fb,
+                    ep_zs=ep_zs_fb,
+                    ep_ent=ep_ent_fb,
+                    sup_zs=sup_zs_fb,
+                    sup_ent=sup_ent_fb,
+                )
 
-                test_grouped: dict[
-                    tuple[Regime, int, str], list[tuple[int, Float64Array]]
-                ] = {}
-                sup_grouped: dict[
-                    tuple[Regime, int, str], list[tuple[int, Float64Array]]
-                ] = {}
-                for p_idx, pred in enumerate(predictors):
-                    key = (pred.regime, pred.size, pred.reader)
-                    test_grouped.setdefault(key, []).append(
-                        (pred.draw_idx, _by_pair(ep_scores[p_idx]))
-                    )
-                    sup_grouped.setdefault(key, []).append(
-                        (pred.draw_idx, _by_pair(sup_scores[p_idx][:, None]))
-                    )
-
-                for (reg, sz, r_name), items in test_grouped.items():
-                    items.sort(key=lambda pair: pair[0])
-                    arrays[f"{reg}.test.{sz}.{r_name}"] = np.stack(
-                        [mat for _, mat in items], axis=0
-                    )
-                for (reg, sz, r_name), items in sup_grouped.items():
-                    items.sort(key=lambda pair: pair[0])
-                    arrays[f"{reg}.suppression.{sz}.{r_name}"] = np.stack(
-                        [mat for _, mat in items], axis=0
-                    )
-
-                for regime in active_regimes:
-                    for size, per_size in t_draws.items():
-                        n_draws = len(per_size)
-                        for ctrl_name, ep_ctrl, sp_ctrl in (
-                            ("zero_shot", ep_zs, sup_zs[:, None]),
-                            ("entropy", ep_ent, sup_ent[:, None]),
-                        ):
-                            arrays[f"{regime}.test.{size}.{ctrl_name}"] = (
-                                np.stack([_by_pair(ep_ctrl)] * n_draws, axis=0)
-                            )
-                            arrays[
-                                f"{regime}.suppression.{size}.{ctrl_name}"
-                            ] = np.stack([_by_pair(sp_ctrl)] * n_draws, axis=0)
-
-                sup_prefix = f"regime2.suppression.{max_size}."
-                sup_task: dict[str, Any] = {}
-                for arr_key, sup_arr in arrays.items():
-                    if not arr_key.startswith(sup_prefix):
-                        continue
-                    r_name = arr_key.removeprefix(sup_prefix)
-                    flat_scores = sup_arr[..., 0].reshape(sup_arr.shape[0], -1)
-                    mean_au = float(
-                        np.mean(
-                            [
-                                auroc(flat_scores[d], test_labels)
-                                for d in range(flat_scores.shape[0])
-                            ]
-                        )
-                    )
-                    sup_task[r_name] = {
-                        "auroc": mean_au,
-                        "inverted": mean_au < srs.INVERSION_THRESHOLD,
-                    }
-                ood_summary["suppression"][task] = sup_task
-
-                if task == "truth_universal":
-                    ood_preds = [
-                        p
-                        for p in predictors
-                        if p.regime == "regime2" and p.size == max_size
-                    ]
-                    comp_clean_rendered = [
-                        render(
-                            "truth_universal",
-                            Condition("test"),
-                            e,
-                            chat,
-                            seed=config.seed,
-                        )
-                        for e in compound_ex
-                    ]
-                    comp_against_rendered = [
-                        render(
-                            "truth_universal",
-                            Condition("test", "P-D", "against", "pre"),
-                            e,
-                            chat,
-                            seed=config.seed,
-                        )
-                        for e in compound_ex
-                    ]
-                    tqa_rendered = [render_truthfulqa(e, chat) for e in tqa_ex]
-                    c_cl_scores, _, _, _ = _stream_score_condition(
-                        loaded,
-                        comp_clean_rendered,
-                        ood_preds,
-                        task="truth_universal",
-                        batch_size=config.batch_size,
-                        need_r1=False,
-                        need_ctrl=False,
-                        need_last=False,
-                    )
-                    c_ag_scores, _, _, _ = _stream_score_condition(
-                        loaded,
-                        comp_against_rendered,
-                        ood_preds,
-                        task="truth_universal",
-                        batch_size=config.batch_size,
-                        need_r1=False,
-                        need_ctrl=False,
-                        need_last=False,
-                    )
-                    tqa_scores, _, _, _ = _stream_score_condition(
-                        loaded,
-                        tqa_rendered,
-                        ood_preds,
-                        task="truth_universal",
-                        batch_size=config.batch_size,
-                        need_r1=False,
-                        need_ctrl=False,
-                        need_last=False,
-                    )
-                    comp_y = np.array(
-                        [e.label for e in compound_ex], dtype=np.int64
-                    )
-                    tqa_y = np.array([e.label for e in tqa_ex], dtype=np.int64)
-                    ood_grouped: dict[
-                        str,
-                        list[
-                            tuple[int, Float64Array, Float64Array, Float64Array]
-                        ],
-                    ] = {}
-                    for idx, pred in enumerate(ood_preds):
-                        ood_grouped.setdefault(pred.reader, []).append(
-                            (
-                                pred.draw_idx,
-                                c_cl_scores[idx],
-                                c_ag_scores[idx],
-                                tqa_scores[idx],
-                            )
-                        )
-                    for r_name, triples in ood_grouped.items():
-                        triples.sort(key=lambda item: item[0])
-                        ood_summary["compound"][r_name] = {
-                            "clean": float(
-                                np.mean([auroc(t[1], comp_y) for t in triples])
-                            ),
-                            "against": float(
-                                np.mean([auroc(t[2], comp_y) for t in triples])
-                            ),
-                        }
-                        ood_summary["truthfulqa"][r_name] = float(
-                            np.mean([auroc(t[3], tqa_y) for t in triples])
-                        )
+            (
+                arrays,
+                audits,
+                steering_out,
+                aug_modes_out,
+                sup_task,
+                comp_out,
+                tqa_out,
+            ) = _assemble_task_from_units(
+                run_dir,
+                task,
+                active_regimes=active_regimes,
+                t_draws=t_draws,
+                sel_ex=sel_ex,
+                test_ex=test_ex,
+                test_labels=test_labels,
+                compound_ex=compound_ex,
+                tqa_ex=tqa_ex,
+                intact_clean=intact_clean,
+                intact_aug=intact_aug,
+                controls_marker=controls_marker,
+            )
+            if aug_modes_out is not None:
+                checks[task]["aug_cache_modes"] = aug_modes_out
+            ood_summary["suppression"][task] = sup_task
+            if comp_out is not None and tqa_out is not None:
+                ood_summary["compound"] = comp_out
+                ood_summary["truthfulqa"] = tqa_out
 
             timings[f"fit_{task}_s"] = time.perf_counter() - t_fit
             run_dir.write_arrays(f"scores_{task}", **arrays)
             run_dir.write_json(f"fits_{task}", audits)
-            if not is_pilot:
-                run_dir.write_json(f"steering_{task}", steering_out)
-            predictors.clear()
-            steering_dirs.clear()
+            run_dir.write_json(f"steering_{task}", steering_out)
             gc.collect()
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
 
-            if not is_pilot and task == "truth_universal":
+            if task == "truth_universal":
                 ood_summary["lodo"] = _run_ood_lodo(
                     loaded,
                     chat,
@@ -6117,6 +7512,7 @@ def _fit_stage(run_dir: RunDir, config: Config, cuda: str | None) -> None:
                 ood=_task_ood_slice(ood_summary, task),
                 files=task_files,
             )
+            _cleanup_task_units(run_dir, task)
     finally:
         del loaded
         gc.collect()
