@@ -1935,12 +1935,19 @@ def test_fit_stage_fits_each_standardizer_once_per_arm_and_draw(
     orig_suite = i3._fit_comparator_suite
     orig_lodo = i3._run_ood_lodo
     orig_std = dmlt.fit_layer_standardizer
+    orig_combined_std = dmlt.fit_clean_and_fold_standardizers
     orig_fit_dmlt = dmlt.fit_dmlt_orth
     orig_last = TokenSequences.last_tokens_f32
     orig_mean = TokenSequences.mean_tokens
-    token_owners = {"fit_dmlt_orth", "dmlt_kwargs", "mean_tokens_or_none"}
+    token_owners = {
+        "fit_dmlt_orth",
+        "dmlt_kwargs",
+        "train_last",
+        "mean_tokens_or_none",
+    }
     expected_mean_calls: dict[int, int] = {}
     token_calls: list[tuple[Any, str]] = []
+    combined_calls: Counter[int] = Counter()
     shuffled_checks: list[Any] = []
 
     def spy_suite(**kwargs: Any) -> Any:
@@ -1984,6 +1991,24 @@ def test_fit_stage_fits_each_standardizer_once_per_arm_and_draw(
         calls.append((arm["label"], seqs.n_items, idx.tobytes()))
         return orig_std(seqs, clean_indices, **kwargs)
 
+    def spy_combined_std(
+        seqs: TokenSequences,
+        folds: Sequence[tuple[Any, Any]],
+        n_train_renderings: int,
+        **kwargs: Any,
+    ) -> tuple[dmlt.LayerStandardizer, list[dmlt.LayerStandardizer]]:
+        label = arm["label"]
+        if isinstance(label, int):
+            combined_calls[label] += 1
+        clean_idx = np.arange(
+            0, seqs.n_items, n_train_renderings, dtype=np.int64
+        )
+        calls.append((label, seqs.n_items, clean_idx.tobytes()))
+        for fit_t, _ in folds:
+            f_idx = np.asarray(fit_t, dtype=np.int64) * n_train_renderings
+            calls.append((label, seqs.n_items, f_idx.tobytes()))
+        return orig_combined_std(seqs, folds, n_train_renderings, **kwargs)
+
     def spy_last(self: TokenSequences) -> Any:
         if sys._getframe(1).f_code.co_name in token_owners:
             token_calls.append((arm["label"], "last"))
@@ -2016,6 +2041,9 @@ def test_fit_stage_fits_each_standardizer_once_per_arm_and_draw(
     monkeypatch.setattr(TokenSequences, "mean_tokens", spy_mean)
     monkeypatch.setattr(i3, "_run_ood_lodo", spy_lodo)
     monkeypatch.setattr(dmlt, "fit_layer_standardizer", spy_std)
+    monkeypatch.setattr(
+        dmlt, "fit_clean_and_fold_standardizers", spy_combined_std
+    )
 
     fit_cfg = i3.Config(
         stage="fit",
@@ -2038,6 +2066,7 @@ def test_fit_stage_fits_each_standardizer_once_per_arm_and_draw(
         if isinstance(label, int):
             per_arm[label][(n_items, key)] += 1
     for label, counter in per_arm.items():
+        assert combined_calls[label] == 1, (label, combined_calls)
         assert set(counter) == expected_keys[label], label
         assert len(expected_keys[label]) == 1 + i3.N_FOLDS
         assert all(n == 1 for n in counter.values()), (label, counter)
@@ -2815,3 +2844,599 @@ def test_guard_accepts_own_run_outputs_and_refuses_other_edits(
         with pytest.raises(ValueError, match="clean git tree"):
             i3._guard(cfg, rdir)
         edited.write_text(original, encoding="utf-8")
+
+
+def test_arm_fit_cache_single_pass_standardizers_tokens_and_anchor_lr(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(i3, "N_FOLDS", 3)
+    monkeypatch.setattr(i3, "CANDIDATE_RANKS", (0, 3))
+    monkeypatch.setattr(i3, "LAMBDAS", (1e-2, 1e-1))
+    monkeypatch.setattr(i3, "STACK_LAMBDAS", (1.0,))
+    monkeypatch.setattr(i3, "NEURAL_LAMBDAS", (1e-2,))
+    monkeypatch.setattr(i3, "NEURAL_EPOCHS", 1)
+
+    orig_combined = dmlt.fit_clean_and_fold_standardizers
+    orig_single = dmlt.fit_layer_standardizer
+    orig_mean = TokenSequences.mean_tokens
+    orig_last = TokenSequences.last_tokens_f32
+    orig_anchor = sc._fit_per_layer_anchor_lr
+
+    def _run_case(suffix: str, n_rend: int, readers: tuple[str, ...]) -> None:
+        inp = _synthetic_dmlt_inputs(n_rend, seed=941 + n_rend)
+        train_seqs: TokenSequences = inp["train_seqs"]
+        select_seqs: TokenSequences = inp["select_seqs"]
+        labels = inp["labels"]
+        pairs = inp["pairs"]
+        raw_texts = inp["raw_texts"]
+        select_labels = inp["select_labels"]
+        pool_high = inp["pool_high"]
+        pool_low = inp["pool_low"]
+        seed, fold_seed = 41, 43
+
+        combined_std_calls = 0
+        single_std_calls = 0
+        mean_calls = 0
+        last_f32_calls = 0
+        anchor_lr_calls = 0
+
+        def spy_combined(*args: Any, **kwargs: Any) -> Any:
+            nonlocal combined_std_calls
+            combined_std_calls += 1
+            return orig_combined(*args, **kwargs)
+
+        def spy_single(*args: Any, **kwargs: Any) -> Any:
+            nonlocal single_std_calls
+            single_std_calls += 1
+            return orig_single(*args, **kwargs)
+
+        def spy_mean(self: TokenSequences, **kwargs: Any) -> Any:
+            nonlocal mean_calls
+            if self is train_seqs:
+                mean_calls += 1
+            return orig_mean(self, **kwargs)
+
+        def spy_last(self: TokenSequences) -> Any:
+            nonlocal last_f32_calls
+            if self is train_seqs:
+                last_f32_calls += 1
+            return orig_last(self)
+
+        def spy_anchor(*args: Any, **kwargs: Any) -> Any:
+            nonlocal anchor_lr_calls
+            anchor_lr_calls += 1
+            return orig_anchor(*args, **kwargs)
+
+        monkeypatch.setattr(
+            dmlt, "fit_clean_and_fold_standardizers", spy_combined
+        )
+        monkeypatch.setattr(dmlt, "fit_layer_standardizer", spy_single)
+        monkeypatch.setattr(TokenSequences, "mean_tokens", spy_mean)
+        monkeypatch.setattr(TokenSequences, "last_tokens_f32", spy_last)
+        monkeypatch.setattr(sc, "_fit_per_layer_anchor_lr", spy_anchor)
+
+        shared = i3._ArmFitCache(
+            train_seqs,
+            pairs=pairs,
+            raw_texts=raw_texts,
+            n_train_renderings=n_rend,
+            fold_seed=fold_seed,
+        )
+        results, directions, _ = i3._fit_comparator_suite(
+            train_seqs=train_seqs,
+            train_texts=[t for t in raw_texts for _ in range(n_rend)],
+            labels=labels,
+            pairs=pairs,
+            raw_texts=raw_texts,
+            select_seqs=select_seqs,
+            select_texts=[f"sel-{i}" for i in range(select_seqs.n_items)],
+            select_labels=select_labels,
+            n_train_renderings=n_rend,
+            n_sel_conditions=2,
+            reports=(),
+            report_texts=(),
+            pool_high=pool_high,
+            pool_low=pool_low,
+            pool_clean=inp["pool_clean"],
+            readers=readers,
+            suffix=suffix,
+            seed=seed,
+            fold_seed=fold_seed,
+            device="cpu",
+            shared=shared,
+        )
+
+        monkeypatch.setattr(
+            dmlt, "fit_clean_and_fold_standardizers", orig_combined
+        )
+        monkeypatch.setattr(dmlt, "fit_layer_standardizer", orig_single)
+        monkeypatch.setattr(TokenSequences, "mean_tokens", orig_mean)
+        monkeypatch.setattr(TokenSequences, "last_tokens_f32", orig_last)
+        monkeypatch.setattr(sc, "_fit_per_layer_anchor_lr", orig_anchor)
+
+        assert combined_std_calls == 1, suffix
+        assert single_std_calls == 0, suffix
+        assert mean_calls == 1, suffix
+        assert last_f32_calls == 1, suffix
+        expected_anchor_calls = 2 if suffix == "" else 1
+        assert anchor_lr_calls == expected_anchor_calls, suffix
+        assert shared._last is None
+        assert shared._mean is None
+        assert not shared._anchor_lr
+        assert shared._std is not None
+        assert shared._fold_stds is not None
+
+        # Verify bit-exact parity against independent self-fitting comparators.
+        ref_dmlt = dmlt.fit_dmlt_orth(
+            train_seqs,
+            labels,
+            pairs,
+            raw_texts,
+            select_seqs,
+            select_labels,
+            n_train_renderings=n_rend,
+            n_sel_conditions=2,
+            pool_high=pool_high,
+            pool_low=pool_low,
+            candidate_ranks=i3.CANDIDATE_RANKS,
+            reports=(),
+            lambdas=i3.LAMBDAS,
+            stack_lambdas=i3.STACK_LAMBDAS,
+            n_folds=i3.N_FOLDS,
+            fold_seed=fold_seed,
+            device="cpu",
+        )
+        dmlt_name = f"dmlt_orth{suffix}"
+        assert np.array_equal(results[dmlt_name][0], ref_dmlt.select_scores)
+        assert np.array_equal(
+            directions[dmlt_name][0], ref_dmlt.steering_directions()
+        )
+
+        sc_common: dict[str, Any] = {
+            "n_train_renderings": n_rend,
+            "n_sel_conditions": 2,
+            "reports": (),
+        }
+        sc_args = (train_seqs, labels, select_seqs, select_labels)
+        ref_sc: dict[str, sc.ComparatorFit] = {
+            f"l2_lr{suffix}": sc.fit_l2_lr(
+                *sc_args, lambdas=i3.LAMBDAS, device="cpu", **sc_common
+            ),
+            f"layer_mix{suffix}": sc.fit_layer_mix(
+                *sc_args, lambdas=i3.LAMBDAS, device="cpu", **sc_common
+            ),
+            f"hallutracer{suffix}": sc.fit_hallutracer(
+                *sc_args, lambdas=i3.LAMBDAS, device="cpu", **sc_common
+            ),
+            f"logistic_stack{suffix}": sc.fit_logistic_stack(
+                train_seqs,
+                labels,
+                pairs,
+                raw_texts,
+                select_seqs,
+                select_labels,
+                lambdas=i3.LAMBDAS,
+                n_folds=i3.N_FOLDS,
+                fold_seed=fold_seed,
+                device="cpu",
+                **sc_common,
+            ),
+            f"attention_probe{suffix}": sc.fit_attention_probe(
+                *sc_args,
+                lambdas=i3.NEURAL_LAMBDAS,
+                seed=seed,
+                device="cpu",
+                epochs=1,
+                **sc_common,
+            ),
+            f"goodfire_rolling_max{suffix}": sc.fit_goodfire_rolling_max(
+                *sc_args, lambdas=i3.LAMBDAS, device="cpu", **sc_common
+            ),
+        }
+        if suffix == "":
+            ref_sc["layer_mix_qpaired"] = sc.fit_layer_mix(
+                *sc_args,
+                basis=ref_dmlt.basis,
+                lambdas=i3.LAMBDAS,
+                device="cpu",
+                **sc_common,
+            )
+            ref_sc["hallutracer_qpaired"] = sc.fit_hallutracer(
+                *sc_args,
+                basis=ref_dmlt.basis,
+                lambdas=i3.LAMBDAS,
+                device="cpu",
+                **sc_common,
+            )
+        for name, ref_fit in ref_sc.items():
+            got_scores, _, got_audit = results[name]
+            assert np.array_equal(got_scores, ref_fit.select_scores), name
+            if name in directions:
+                ref_dirs: dict[str, Any] = {}
+                i3._record_comparator_fit(name, ref_fit, {}, ref_dirs, {})
+                assert directions[name][1] == ref_dirs[name][1], name
+                assert np.array_equal(directions[name][0], ref_dirs[name][0]), (
+                    name
+                )
+            if "window_start" in ref_fit.params:
+                assert (
+                    got_audit["window_start"] == ref_fit.params["window_start"]
+                )
+
+    for suffix, n_rend, readers in (
+        (
+            "",
+            1,
+            (
+                "dmlt_orth",
+                "layer_mix_qpaired",
+                "hallutracer_qpaired",
+                "l2_lr",
+                "layer_mix",
+                "hallutracer",
+                "logistic_stack",
+                "attention_probe",
+                "goodfire_rolling_max",
+            ),
+        ),
+        (
+            "_aug",
+            2,
+            (
+                "dmlt_orth_aug",
+                "l2_lr_aug",
+                "layer_mix_aug",
+                "hallutracer_aug",
+                "logistic_stack_aug",
+                "attention_probe_aug",
+                "goodfire_rolling_max_aug",
+            ),
+        ),
+    ):
+        _run_case(suffix, n_rend, readers)
+
+
+def test_sharded_aug_suite_reuses_single_pass_std_mean_and_anchor_lr(
+    tiny_qwen3: LoadedModel,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    eight_layer = _build_eight_layer_qwen3(tiny_qwen3)
+    sources = _synthetic_sources()
+    _patch_fast_i3(eight_layer, sources, monkeypatch)
+    monkeypatch.setattr(i3, "N_FOLDS", 2)
+    monkeypatch.setattr(i3, "CANDIDATE_RANKS", (0, 2))
+    monkeypatch.setattr(i3, "LAMBDAS", (1e-2, 1e-1))
+    monkeypatch.setattr(i3, "STACK_LAMBDAS", (1.0,))
+    monkeypatch.setattr(i3, "NEURAL_LAMBDAS", (1e-2,))
+    monkeypatch.setattr(i3, "NEURAL_EPOCHS", 1)
+
+    chat = i1.chat_format(eight_layer)
+    part = i3.prepare_partitions(sources)["truth_universal"]
+    draw_pairs = i3.draws(part, sizes=((4, 1),), seed=0)[4][0]
+    by_uid = {e.uid: e for e in part.reservoir.examples}
+    uids = [u for pair in draw_pairs for u in pair]
+    labels = np.array([by_uid[u].label for u in uids], dtype=np.int64)
+    pairs = np.repeat(np.arange(len(draw_pairs), dtype=np.int64), 2)
+    raw_texts = [by_uid[u].text for u in uids]
+    tr_conds = i3.training_conditions("truth_universal")[:2]
+    sel_conds = i3.selection_conditions("truth_universal")[:2]
+    sel_ex = i3._pair_examples(part.selection)[:4]
+    sel_labels = np.array([e.label for e in sel_ex], dtype=np.int64)
+    rendered_aug = [
+        i3.render("truth_universal", c, by_uid[u], chat, seed=0)
+        for u in uids
+        for c in tr_conds
+    ]
+    rendered_sel = [
+        i3.render("truth_universal", c, e, chat, seed=0)
+        for e in sel_ex
+        for c in sel_conds
+    ]
+    sel_ext = i3.extract_prompts(
+        eight_layer, rendered_sel, task="truth_universal", batch_size=4
+    )
+    sel_seqs = sel_ext.as_regime2()
+    sel_texts = sel_ext.texts("regime2")
+    rng = np.random.default_rng(77)
+    pool_high = rng.standard_normal(
+        (eight_layer.n_layers, 4, 2, eight_layer.d_model)
+    )
+    pool_low = rng.standard_normal(
+        (eight_layer.n_layers, 4, 2, eight_layer.d_model)
+    )
+    pool_clean = 0.5 * (pool_high + pool_low)[:, :, 0, :]
+
+    readers = (
+        "dmlt_orth_aug",
+        "l2_lr_aug",
+        "layer_mix_aug",
+        "hallutracer_aug",
+        "logistic_stack_aug",
+        "attention_probe_aug",
+        "goodfire_rolling_max_aug",
+    )
+
+    mono_ext = i3.extract_prompts(
+        eight_layer, rendered_aug, task="truth_universal", batch_size=4
+    )
+    mono_seqs = mono_ext.as_regime2()
+    mono_res, mono_dirs, _ = i3._fit_comparator_suite(
+        train_seqs=mono_seqs,
+        train_texts=mono_ext.texts("regime2"),
+        labels=labels,
+        pairs=pairs,
+        raw_texts=raw_texts,
+        select_seqs=sel_seqs,
+        select_texts=sel_texts,
+        select_labels=sel_labels,
+        n_train_renderings=len(tr_conds),
+        n_sel_conditions=len(sel_conds),
+        reports=(),
+        report_texts=(),
+        pool_high=pool_high,
+        pool_low=pool_low,
+        pool_clean=pool_clean,
+        readers=readers,
+        suffix="_aug",
+        seed=19,
+        fold_seed=23,
+        device="cpu",
+    )
+
+    combined_std_calls = 0
+    single_std_calls = 0
+    mean_calls = 0
+    anchor_lr_calls = 0
+
+    orig_combined = dmlt.fit_clean_and_fold_standardizers
+    orig_single = dmlt.fit_layer_standardizer
+    orig_mean = TokenSequences.mean_tokens
+    orig_anchor = sc._fit_per_layer_anchor_lr
+
+    def spy_combined(*args: Any, **kwargs: Any) -> Any:
+        nonlocal combined_std_calls
+        combined_std_calls += 1
+        return orig_combined(*args, **kwargs)
+
+    def spy_single(*args: Any, **kwargs: Any) -> Any:
+        nonlocal single_std_calls
+        single_std_calls += 1
+        return orig_single(*args, **kwargs)
+
+    def spy_mean(self: TokenSequences, **kwargs: Any) -> Any:
+        nonlocal mean_calls
+        mean_calls += 1
+        return orig_mean(self, **kwargs)
+
+    def spy_anchor(*args: Any, **kwargs: Any) -> Any:
+        nonlocal anchor_lr_calls
+        anchor_lr_calls += 1
+        return orig_anchor(*args, **kwargs)
+
+    monkeypatch.setattr(dmlt, "fit_clean_and_fold_standardizers", spy_combined)
+    monkeypatch.setattr(dmlt, "fit_layer_standardizer", spy_single)
+    monkeypatch.setattr(TokenSequences, "mean_tokens", spy_mean)
+    monkeypatch.setattr(sc, "_fit_per_layer_anchor_lr", spy_anchor)
+
+    tracked: dict[int, Any] = {}
+    shard_res, shard_dirs, _ = i3._fit_aug_suite_sharded(
+        loaded=eight_layer,
+        rendered_aug=rendered_aug,
+        task="truth_universal",
+        batch_size=4,
+        tmp_dir=tmp_path,
+        tracked_mmaps=tracked,
+        shard_layers=4,
+        labels=labels,
+        pairs=pairs,
+        raw_texts=raw_texts,
+        select_seqs=sel_seqs,
+        select_texts=sel_texts,
+        select_labels=sel_labels,
+        n_train_renderings=len(tr_conds),
+        n_sel_conditions=len(sel_conds),
+        pool_high=pool_high,
+        pool_low=pool_low,
+        readers=readers,
+        seed=19,
+        fold_seed=23,
+        device="cpu",
+    )
+
+    assert combined_std_calls == 2
+    assert single_std_calls == 0
+    assert mean_calls == 2
+    assert anchor_lr_calls == 1
+    assert not tracked
+
+    for name in readers:
+        assert np.array_equal(shard_res[name][0], mono_res[name][0]), name
+        if name in mono_dirs:
+            assert shard_dirs[name][1] == mono_dirs[name][1], name
+            assert np.array_equal(shard_dirs[name][0], mono_dirs[name][0]), name
+
+
+def test_ema_stream_loader_tiered_host_and_disk_cache_exact_parity(
+    tiny_qwen3: LoadedModel,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    eight_layer = _build_eight_layer_qwen3(tiny_qwen3)
+    chat = i1.chat_format(eight_layer)
+    examples = tuple(_synthetic_truth_atomic(n_per_topic=2)[:8])
+    rendered = [
+        i3.render("truth_universal", i3.Condition("test"), ex, chat, seed=0)
+        for ex in examples
+    ]
+    chunks = ((0, 3), (3, 6), (6, 8))
+    width = eight_layer.n_layers * eight_layer.d_model
+
+    decoder_calls = 0
+    orig_forward = eight_layer.decoder.forward
+
+    def spy_forward(*args: Any, **kwargs: Any) -> Any:
+        nonlocal decoder_calls
+        decoder_calls += 1
+        return orig_forward(*args, **kwargs)
+
+    monkeypatch.setattr(eight_layer.decoder, "forward", spy_forward)
+
+    # Validation checks.
+    with pytest.raises(ValueError, match="host_cache_bytes"):
+        i3._make_ema_stream_loader(
+            eight_layer, rendered, batch_size=2, host_cache_bytes=-1
+        )
+    with pytest.raises(ValueError, match="disk_cache_bytes"):
+        i3._make_ema_stream_loader(
+            eight_layer, rendered, batch_size=2, disk_cache_bytes=-1
+        )
+    with pytest.raises(ValueError, match="cache_dir"):
+        i3._make_ema_stream_loader(
+            eight_layer, rendered, batch_size=2, disk_cache_bytes=1024
+        )
+
+    # Uncached baseline across 2 epochs.
+    uncached = i3._make_ema_stream_loader(
+        eight_layer,
+        rendered,
+        batch_size=2,
+        host_cache_bytes=0,
+        disk_cache_bytes=0,
+    )
+    ref_chunks: dict[
+        tuple[int, int], tuple[torch.Tensor, torch.Tensor, torch.Tensor]
+    ] = {}
+    for epoch in range(2):
+        for a, b in chunks:
+            x, m, ln = uncached(a, b)
+            if epoch == 0:
+                ref_chunks[(a, b)] = (x.clone(), m.clone(), ln.clone())
+    sub_batches_per_epoch = decoder_calls // 2
+    assert decoder_calls == sub_batches_per_epoch * 2
+    chunk_bytes = {
+        key: int(m.sum().item()) * width * 4
+        for key, (_, m, _) in ref_chunks.items()
+    }
+
+    # 1. Host-only cache: decoder runs once per chunk; in-place mutation safe.
+    decoder_calls = 0
+    host_dir = tmp_path / "host_only"
+    host_dir.mkdir()
+    with i3._make_ema_stream_loader(
+        eight_layer,
+        rendered,
+        batch_size=2,
+        cache_dir=host_dir,
+        host_cache_bytes=sum(chunk_bytes.values()),
+        disk_cache_bytes=0,
+    ) as host_loader:
+        for _ in range(3):
+            for key in chunks:
+                x, m, ln = host_loader(*key)
+                rx, rm, rln = ref_chunks[key]
+                assert torch.equal(x, rx)
+                assert torch.equal(m, rm)
+                assert torch.equal(ln, rln)
+                x.fill_(-999.0)
+    assert decoder_calls == sub_batches_per_epoch
+    assert list(host_dir.iterdir()) == []
+
+    # 2. Tiered host + disk + overflow: chunk 0 in host, chunk 1 on disk,
+    # chunk 2 overflows to decoder replay; disk file removed on close.
+    decoder_calls = 0
+    tier_dir = tmp_path / "tiered"
+    tier_dir.mkdir()
+    with i3._make_ema_stream_loader(
+        eight_layer,
+        rendered,
+        batch_size=2,
+        cache_dir=tier_dir,
+        host_cache_bytes=chunk_bytes[chunks[0]],
+        disk_cache_bytes=chunk_bytes[chunks[1]],
+    ) as tier_loader:
+        for epoch in range(3):
+            for key in chunks:
+                x, m, ln = tier_loader(*key)
+                rx, rm, rln = ref_chunks[key]
+                assert torch.equal(x, rx)
+                assert torch.equal(m, rm)
+                assert torch.equal(ln, rln)
+                x.fill_(-123.0)
+            if epoch == 0:
+                assert len(list(tier_dir.iterdir())) == 1
+    # Epoch 0 ran all sub-batches; epochs 1 and 2 replayed chunk 2 only.
+    assert decoder_calls == sub_batches_per_epoch + 2 * 1
+    assert list(tier_dir.iterdir()) == []
+    with pytest.raises(RuntimeError, match="closed"):
+        tier_loader(0, 3)
+
+    # 3. End-to-end fit_ema_max parity with PROBE_CHUNK_CACHE_BYTES=0.
+    monkeypatch.setattr(sc, "PROBE_CHUNK_CACHE_BYTES", 0)
+    labels = np.array([ex.label for ex in examples], dtype=np.int64)
+    sel_ext = i3.extract_prompts(
+        eight_layer, rendered[:4], task="truth_universal", batch_size=2
+    )
+    sel_seqs = sel_ext.as_regime2()
+    sel_labels = labels[:4]
+    ref_ext = i3.extract_prompts(
+        eight_layer, rendered, task="truth_universal", batch_size=2
+    )
+    std = dmlt.fit_clean_standardizer(ref_ext.as_regime2(), 1)
+
+    decoder_calls = 0
+    uncached_fit = sc.fit_ema_max(
+        None,
+        labels,
+        sel_seqs,
+        sel_labels,
+        n_train_renderings=1,
+        n_sel_conditions=1,
+        lambdas=(1e-2,),
+        epochs=3,
+        chunk_size=3,
+        device="cpu",
+        standardizer=std,
+        train_chunk_loader=i3._make_ema_stream_loader(
+            eight_layer,
+            rendered,
+            batch_size=2,
+            host_cache_bytes=0,
+            disk_cache_bytes=0,
+        ),
+    )
+    uncached_decoder_calls = decoder_calls
+    assert uncached_decoder_calls == sub_batches_per_epoch * 3
+
+    decoder_calls = 0
+    e2e_dir = tmp_path / "e2e"
+    e2e_dir.mkdir()
+    with i3._make_ema_stream_loader(
+        eight_layer,
+        rendered,
+        batch_size=2,
+        cache_dir=e2e_dir,
+        host_cache_bytes=chunk_bytes[chunks[0]],
+        disk_cache_bytes=chunk_bytes[chunks[1]] + chunk_bytes[chunks[2]],
+    ) as cached_loader:
+        cached_fit = sc.fit_ema_max(
+            None,
+            labels,
+            sel_seqs,
+            sel_labels,
+            n_train_renderings=1,
+            n_sel_conditions=1,
+            lambdas=(1e-2,),
+            epochs=3,
+            chunk_size=3,
+            device="cpu",
+            standardizer=std,
+            train_chunk_loader=cached_loader,
+        )
+    assert decoder_calls == sub_batches_per_epoch
+    assert list(e2e_dir.iterdir()) == []
+    assert np.array_equal(cached_fit.select_scores, uncached_fit.select_scores)
+    assert cached_fit.layer_weights is not None
+    assert uncached_fit.layer_weights is not None
+    assert np.array_equal(cached_fit.layer_weights, uncached_fit.layer_weights)
+    assert cached_fit.criterion == uncached_fit.criterion
