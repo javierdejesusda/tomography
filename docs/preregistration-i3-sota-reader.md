@@ -907,6 +907,53 @@ Deviations: none at the time of writing.
   runtime per checkpoint with at least 200 GiB free disk, so every session
   keeps the monolithic augmentation cache mode recorded in `checks.json`.
 
+### 2026-12-17 - Phase 2 augmentation-arm profiling and bit-exact speedups
+
+- **Profile (Colab L4, `eb43f11e`, `sentiment`, `regime2`, `N = 256` draw 0,
+  4,096 items, 26.45 GB):** the isolated draw took 3,560 s (99 s extraction,
+  47 s shared standardizers, 3,414 s readers: `dmlt_orth_aug` 961 s with
+  393,697 major page faults from repeated rank and fold passes over the memmap,
+  `ema_max_aug` 796 s with 749 s chunk reload, `attention_probe_aug` 474 s,
+  `goodfire_cov_span_aug` 247 s, `far_efc_aug` 236 s with 133 s reload,
+  `rolling_mean_attention_aug` 220 s, `multimax_aug` 164 s,
+  `goodfire_rolling_max_aug` 96 s with 75 s repeated `mean_tokens`, `care`
+  87 s, `logistic_stack_aug` 69 s, `l2_lr_aug`/`layer_mix_aug`/`hallutracer_aug`
+  17 s each, `tfidf_aug` 12 s).
+- **Change (performance only, no deviation from the analysis plan):**
+  1. `dmlt_orth`: compute full and per-fold clean standardizers in one
+     layer-outer pass (`fit_clean_and_fold_standardizers`), hoist multi-rank
+     and per-fold Part A passes into one layer-outer sweep over `select_seqs`
+     and one over `train_seqs` (`_fit_part_a_layers_multi`), and raise the CUDA
+     logistic-solve layer chunk budget to 1 GiB (`CUDA_LOGISTIC_CHUNK_BYTES`).
+  2. `sota_comparators`: raise `PROBE_CHUNK_CACHE_BYTES` from 6 GiB to 12 GiB,
+     cache per-layer selection chunks across lambdas using remaining budget
+     (`_make_sel_chunk_loader`), cache float64 chunks once per layer in
+     `fit_attention_probe`, upload unpadded tokens via a reusable pinned host
+     buffer and scatter on GPU (`_PinnedStagingBuffer`), and accept precomputed
+     `train_mean`, `train_last`, and `anchor_lr` (`precompute_anchor_lr`).
+  3. `i3_sota_reader`: wire single-pass clean+fold standardizers, shared
+     `train_last`/`train_mean` lifetimes, and cached `precompute_anchor_lr`
+     into `_ArmFitCache`, `_fit_comparator_suite`, and `_fit_aug_suite_sharded`,
+     and add a tiered host+disk replay cache (up to `EMA_HOST_CACHE_BYTES =
+     20 GiB` in host RAM, then an ephemeral file in `tmp_dir` bounded by free
+     disk minus `2 * DISK_RESERVE_BYTES`, cleaned up on exit) to
+     `_make_ema_stream_loader`. No config field, dtype, reduction order,
+     optimizer step, or locked PyTorch build changed.
+- **Equivalence evidence:** 104 passed tests across
+  `tests/test_reading_dmlt_orth.py`, `tests/test_reading_sota_comparators.py`,
+  and `tests/test_experiments_i3_sota_reader.py` (exact-equality parity tests
+  and call-count checks), plus CPU differential `stage=fit` runs against
+  `eb43f11e` across all three tasks and both regimes in both monolithic and
+  forced-sharded augmentation modes (multi-chunk training forced with chunk
+  size 3): 17 output files and 573 score arrays in each mode, zero differences
+  (`max_abs_diff = 0.0`) apart from `started_at`, `finished_at`, `timings`, and
+  `budget_bytes`.
+- **Next:** a short Colab L4 timing and CUDA bit-exact differential run
+  (gated on explicit user approval) at `N = 64` and `N = 256` draw 0 plus a
+  tiered EMA stream cache check; follow with intra-task resume checkpointing in
+  a separate PR if `sentiment` or `utility` still exceeds the 23 h 45 min
+  single-session cap.
+
 ## 10. Compute plan and GPU approval gate
 
 - All GPU runs execute on Colab using the Google AI Ultra account compute
