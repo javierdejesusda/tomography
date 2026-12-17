@@ -1053,6 +1053,43 @@ Deviations: none at the time of writing.
   separate follow-up PR with zero preregistration deviation) is required before
   requesting explicit user approval for Stage A relaunch.
 
+### 2026-12-17 - Intra-task unit/draw resume checkpointing (Option A) and EMA disk flush hardening
+
+- **Status:** operational robustness improvement only; **zero** deviation from
+  preregistered models, prompts, splits, draws, hyperparameters, dtypes,
+  selectors, metrics, or `i3` config schema (no new `Config` field).
+- **Results seen at time of entry:** zero Stage A-D test-block, OOD anchor, or
+  hypothesis-test results.
+- **Change summary (`src/tomography/experiments/i3_sota_reader.py`):**
+  - Added intra-task unit checkpointing under `resume/units/<task>/` during
+    `stage="fit"`: each clean `(regime, size)` unit (`clean_<regime>_n<size>`),
+    each augmented `(size, draw_idx)` unit (`aug_regime2_n<size>_d<draw_idx>`),
+    and the logit controls unit (`controls`, piggybacked on the first scored
+    unit with `0` extra forwards on uninterrupted runs, plus a minimal
+    `predictors=()` fallback if only `controls` is missing or corrupted) is
+    scored on test endpoints, suppression, steering (`regime2` `max_size`
+    clean), and `truth_universal` OOD anchors immediately after fitting,
+    persisted atomically via `np.savez(..., allow_pickle=False)` and atomic
+    JSON with sha256 file digests (zero pickle, zero changes to `dmlt_orth.py`
+    or `sota_comparators.py`), and freed immediately.
+  - Added fail-fast pre-load identity verification (`_load_unit_markers`
+    alongside `_load_task_markers` before `load_reader_model`) refusing any
+    unit marker from another `git_sha`, `config`, or `device`, plus smart
+    extraction skipping on resume (`tr_clean`, `regime1` packing, `sel`/`pool`)
+    and automatic cleanup of `resume/units/<task>/` (and empty `resume/units/`)
+    once `resume/task_<task>.json` is committed.
+  - Added `self._disk_file.flush()` inside `_EmaStreamLoader._store_chunk`'s
+    `try:` block so delayed `ENOSPC` errors during buffered flush trigger
+    clean truncation and overflow replay fallback.
+- **Equivalence verification:** CPU differential tests on `sentiment` and
+  `truth_universal` (`2` sizes x `2` draws, all clean and augmented readers:
+  `14` output files and `748` `.npz` arrays) confirm `100%` byte-identical
+  `.npz` arrays, identical `.npz` key ordering, and identical non-volatile JSON
+  outputs and key ordering between an uninterrupted baseline (`22fc2891`), an
+  uninterrupted Option A run, and multi-interrupted Option A runs across clean
+  draws, augmented draws, LODO crash recovery, corrupted/missing unit
+  recovery, and missing controls recovery.
+
 ## 10. Compute plan and GPU approval gate
 
 - All GPU runs execute on Colab using the Google AI Ultra account compute

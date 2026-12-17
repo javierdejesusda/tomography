@@ -2,6 +2,7 @@
 
 from collections import Counter
 from collections.abc import Callable
+from collections.abc import Mapping
 from collections.abc import Sequence
 import copy
 import errno
@@ -2509,7 +2510,9 @@ def test_fit_resumes_per_task_and_matches_an_uninterrupted_run(
     assert "sentiment" not in seen
     assert "truth_universal" in seen
     assert (run_path / "scores_truth_universal.npz").is_file()
-    assert [p.name for p in resume_dir.iterdir()] == ["task_sentiment.json"]
+    assert [p.name for p in resume_dir.glob("task_*.json")] == [
+        "task_sentiment.json"
+    ]
 
     # 3. The last session skips task 1 again, reruns truth_universal and ends
     # with the files of an uninterrupted run.
@@ -3510,3 +3513,515 @@ def test_ema_stream_loader_disk_enospc_fallback_and_exception_cleanup(
     with pytest.raises(RuntimeError, match="boom"):
         _fail_inside_context()
     assert list(exc_dir.iterdir()) == []
+
+
+def test_ema_stream_loader_flush_oserror_falls_back_cleanly(
+    tiny_qwen3: LoadedModel,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    eight_layer = _build_eight_layer_qwen3(tiny_qwen3)
+    chat = i1.chat_format(eight_layer)
+    examples = tuple(_synthetic_truth_atomic(n_per_topic=2)[:6])
+    rendered = [
+        i3.render("truth_universal", i3.Condition("test"), ex, chat, seed=0)
+        for ex in examples
+    ]
+    chunks = ((0, 3), (3, 6))
+
+    uncached = i3._make_ema_stream_loader(
+        eight_layer, rendered, batch_size=2, host_cache_bytes=0
+    )
+    refs = {key: uncached(*key)[0].clone() for key in chunks}
+
+    orig_ntf = tempfile.NamedTemporaryFile
+    flush_calls = 0
+    truncates: list[int] = []
+
+    class _FlushFailFile:
+        def __init__(self, inner: Any) -> None:
+            self._inner = inner
+
+        def flush(self) -> None:
+            nonlocal flush_calls
+            flush_calls += 1
+            if flush_calls == 2:
+                raise OSError(errno.ENOSPC, "no space left on device")
+            self._inner.flush()
+
+        def truncate(self, size: int | None = None) -> int:
+            if size is not None:
+                truncates.append(size)
+            return int(self._inner.truncate(size))
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(self._inner, name)
+
+    class _WrappedTmp:
+        def __init__(self, inner: Any) -> None:
+            self._inner = inner
+            self.name = inner.name
+            self.file = _FlushFailFile(inner.file)
+
+        def __enter__(self) -> Any:
+            self._inner.__enter__()
+            return self
+
+        def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> Any:
+            return self._inner.__exit__(exc_type, exc, tb)
+
+        def close(self) -> None:
+            self._inner.close()
+
+    def wrapped_ntf(*args: Any, **kwargs: Any) -> Any:
+        return _WrappedTmp(orig_ntf(*args, **kwargs))
+
+    monkeypatch.setattr(tempfile, "NamedTemporaryFile", wrapped_ntf)
+    flush_dir = tmp_path / "flush_enospc"
+    flush_dir.mkdir()
+    with i3._make_ema_stream_loader(
+        eight_layer,
+        rendered,
+        batch_size=2,
+        cache_dir=flush_dir,
+        host_cache_bytes=0,
+        disk_cache_bytes=1024**3,
+    ) as loader:
+        for _ in range(2):
+            for key in chunks:
+                x, _, _ = loader(*key)
+                assert torch.equal(x, refs[key])
+        assert flush_calls >= 2
+        assert set(loader._disk_index) == {chunks[0]}
+        assert truncates == [loader._disk_used]
+        assert loader._disk_path is not None
+        assert loader._disk_path.stat().st_size == loader._disk_used
+    assert list(flush_dir.iterdir()) == []
+
+
+def _patch_fast_unit_resume(
+    tiny: LoadedModel,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    tasks: tuple[i3.TaskName, ...],
+    draw_sizes: Mapping[str, tuple[tuple[int, int], ...]],
+) -> None:
+    _patch_fast_i3(tiny, _synthetic_sources(), monkeypatch)
+    monkeypatch.setattr(i3, "TASKS", tasks)
+    monkeypatch.setattr(i3, "DRAW_SIZES", {**SMOKE_DRAWS, **draw_sizes})
+    monkeypatch.setattr(
+        i3,
+        "CLEAN_READERS",
+        ("dmlt_orth", "l2_lr", "tfidf", "zero_shot", "entropy", "shuffled"),
+    )
+    monkeypatch.setattr(
+        i3,
+        "AUG_READERS",
+        ("dmlt_orth_aug", "l2_lr_aug", "care", "tfidf_aug"),
+    )
+
+
+def test_fit_resumes_intra_task_across_clean_and_aug_draws_bit_identically(
+    tiny_qwen3_long: LoadedModel,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _patch_fast_unit_resume(
+        tiny_qwen3_long,
+        monkeypatch,
+        tasks=("sentiment", "truth_universal"),
+        draw_sizes={
+            "sentiment": ((4, 2), (8, 2)),
+            "truth_universal": ((4, 2), (8, 2)),
+        },
+    )
+    cfg = _resume_cfg("resume-intra-units")
+    baseline = _resume_run(cfg, tmp_path / "baseline")
+    assert not (baseline.path / "resume" / "units").exists()
+
+    out = tmp_path / "resumed"
+    run_path = RunDir.path_for(cfg, out_root=out)
+    orig_fit_suite = i3._fit_comparator_suite
+    orig_extract = i3.extract_prompts
+
+    # Session 1: interrupt on sentiment regime2 clean size=8 draw 0.
+    # Clean units (r1 n4, r1 n8, r2 n4) and controls should be saved.
+    clean_calls_s1 = 0
+    with monkeypatch.context() as patch:
+
+        def cut_s1(**kwargs: Any) -> Any:
+            nonlocal clean_calls_s1
+            if kwargs.get("suffix") == "":
+                clean_calls_s1 += 1
+                # r1 n4 (2 draws) + r1 n8 (2 draws) + r2 n4 (2 draws) = 6;
+                # 7th clean call is r2 n8 draw 0.
+                if clean_calls_s1 == 7:
+                    raise _InterruptedError("s1-r2-clean-n8")
+            return orig_fit_suite(**kwargs)
+
+        patch.setattr(i3, "_fit_comparator_suite", cut_s1)
+        with pytest.raises(_InterruptedError, match="s1-r2-clean-n8"):
+            _resume_run(cfg, out)
+
+    sent_units = run_path / "resume" / "units" / "sentiment"
+    assert sorted(p.name for p in sent_units.glob("*.json")) == [
+        "clean_regime1_n4.json",
+        "clean_regime1_n8.json",
+        "clean_regime2_n4.json",
+        "controls.json",
+    ]
+    assert not (run_path / "resume" / "task_sentiment.json").exists()
+
+    # Session 2: resumes sentiment without refitting regime1 clean or r2 n4;
+    # interrupts on sentiment regime2 aug size=8 draw 1.
+    s2_clean_fits = 0
+    s2_aug_fits = 0
+    s2_cache_names: list[str] = []
+    with monkeypatch.context() as patch:
+
+        def spy_extract_s2(*args: Any, **kwargs: Any) -> Any:
+            cp = kwargs.get("cache_path")
+            if cp is not None:
+                s2_cache_names.append(cp.name)
+            return orig_extract(*args, **kwargs)
+
+        def cut_s2(**kwargs: Any) -> Any:
+            nonlocal s2_clean_fits, s2_aug_fits
+            if kwargs.get("suffix") == "":
+                s2_clean_fits += 1
+            elif kwargs.get("suffix") == "_aug":
+                s2_aug_fits += 1
+                # aug n4 d0, n4 d1, n8 d0 = 3; 4th aug call is n8 d1.
+                if s2_aug_fits == 4:
+                    raise _InterruptedError("s2-sent-aug-n8-d1")
+            return orig_fit_suite(**kwargs)
+
+        patch.setattr(i3, "extract_prompts", spy_extract_s2)
+        patch.setattr(i3, "_fit_comparator_suite", cut_s2)
+        with pytest.raises(_InterruptedError, match="s2-sent-aug-n8-d1"):
+            _resume_run(cfg, out)
+
+    # Only sentiment r2 n8 (2 clean draws) ran; regime1 caches were skipped.
+    assert s2_clean_fits == 2
+    assert "tr_clean_r1.dat" not in s2_cache_names
+    assert "sel_packed_regime1.dat" not in s2_cache_names
+    assert (sent_units / "clean_regime2_n8.json").is_file()
+    assert (sent_units / "aug_regime2_n8_d0.json").is_file()
+    assert not (sent_units / "aug_regime2_n8_d1.json").exists()
+
+    # Session 3: finishes sentiment without re-extracting tr_clean, then
+    # interrupts during truth_universal regime2 aug size=8 draw 1.
+    s3_cache_by_task: dict[str, list[str]] = {}
+    s3_fits_by_task: dict[str, list[str]] = {}
+    current_task: list[str] = []
+    with monkeypatch.context() as patch:
+
+        def spy_extract_s3(
+            loaded: LoadedModel,
+            rendered: Sequence[i1.RenderedText],
+            *,
+            task: str,
+            **kwargs: Any,
+        ) -> Any:
+            current_task[:] = [task]
+            cp = kwargs.get("cache_path")
+            if cp is not None:
+                s3_cache_by_task.setdefault(task, []).append(cp.name)
+            return orig_extract(loaded, rendered, task=task, **kwargs)
+
+        def cut_s3(**kwargs: Any) -> Any:
+            task = current_task[0]
+            suffix = str(kwargs.get("suffix", ""))
+            s3_fits_by_task.setdefault(task, []).append(suffix)
+            if (
+                task == "truth_universal"
+                and suffix == "_aug"
+                and s3_fits_by_task[task].count("_aug") == 4
+            ):
+                raise _InterruptedError("s3-truth-aug-n8-d1")
+            return orig_fit_suite(**kwargs)
+
+        patch.setattr(i3, "extract_prompts", spy_extract_s3)
+        patch.setattr(i3, "_fit_comparator_suite", cut_s3)
+        with pytest.raises(_InterruptedError, match="s3-truth-aug-n8-d1"):
+            _resume_run(cfg, out)
+
+    assert "tr_clean.dat" not in s3_cache_by_task.get("sentiment", [])
+    assert s3_fits_by_task["sentiment"] == ["_aug"]
+    assert (run_path / "resume" / "task_sentiment.json").is_file()
+    assert not sent_units.exists()
+    truth_units = run_path / "resume" / "units" / "truth_universal"
+    assert (truth_units / "aug_regime2_n8_d0.json").is_file()
+    assert not (truth_units / "aug_regime2_n8_d1.json").exists()
+
+    # Session 4: completes truth_universal without re-extracting tr_clean or
+    # touching sentiment; matches baseline byte-for-byte.
+    s4_cache_names: list[str] = []
+    s4_fit_suffixes: list[str] = []
+    s4_seen_tasks: list[str] = []
+    with monkeypatch.context() as patch:
+
+        def spy_extract_s4(
+            loaded: LoadedModel,
+            rendered: Sequence[i1.RenderedText],
+            *,
+            task: str,
+            **kwargs: Any,
+        ) -> Any:
+            s4_seen_tasks.append(task)
+            cp = kwargs.get("cache_path")
+            if cp is not None:
+                s4_cache_names.append(cp.name)
+            return orig_extract(loaded, rendered, task=task, **kwargs)
+
+        def spy_fit_s4(**kwargs: Any) -> Any:
+            s4_fit_suffixes.append(str(kwargs.get("suffix", "")))
+            return orig_fit_suite(**kwargs)
+
+        patch.setattr(i3, "extract_prompts", spy_extract_s4)
+        patch.setattr(i3, "_fit_comparator_suite", spy_fit_s4)
+        resumed = _resume_run(cfg, out)
+
+    assert "sentiment" not in s4_seen_tasks
+    assert "tr_clean.dat" not in s4_cache_names
+    assert s4_fit_suffixes == ["_aug"]
+    assert not (run_path / "resume" / "units").exists()
+    assert sorted(p.name for p in (run_path / "resume").iterdir()) == [
+        "task_sentiment.json",
+        "task_truth_universal.json",
+    ]
+    n_files, n_arrays = _assert_same_outputs(baseline.path, resumed.path)
+    assert n_files >= 10
+    assert n_arrays > 0
+    _assert_same_key_order(baseline.path, resumed.path)
+
+
+def test_fit_resumes_intra_task_after_lodo_crash_without_refitting_draws(
+    tiny_qwen3_long: LoadedModel,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _patch_fast_unit_resume(
+        tiny_qwen3_long,
+        monkeypatch,
+        tasks=("truth_universal",),
+        draw_sizes={"truth_universal": ((4, 2), (8, 2))},
+    )
+    cfg = _resume_cfg("resume-after-lodo")
+    baseline = _resume_run(cfg, tmp_path / "baseline")
+
+    out = tmp_path / "resumed"
+    with monkeypatch.context() as patch:
+
+        def lodo_cut(*args: Any, **kwargs: Any) -> dict[str, Any]:
+            raise _InterruptedError("lodo-crash")
+
+        patch.setattr(i3, "_run_ood_lodo", lodo_cut)
+        with pytest.raises(_InterruptedError, match="lodo-crash"):
+            _resume_run(cfg, out)
+
+    run_path = RunDir.path_for(cfg, out_root=out)
+    assert (run_path / "resume" / "units" / "truth_universal").is_dir()
+    assert not (run_path / "resume" / "task_truth_universal.json").exists()
+
+    fit_calls = 0
+    cache_names: list[str] = []
+    orig_fit = i3._fit_comparator_suite
+    orig_extract = i3.extract_prompts
+    with monkeypatch.context() as patch:
+
+        def spy_fit(**kwargs: Any) -> Any:
+            nonlocal fit_calls
+            fit_calls += 1
+            return orig_fit(**kwargs)
+
+        def spy_extract(*args: Any, **kwargs: Any) -> Any:
+            cp = kwargs.get("cache_path")
+            if cp is not None:
+                cache_names.append(cp.name)
+            return orig_extract(*args, **kwargs)
+
+        patch.setattr(i3, "_fit_comparator_suite", spy_fit)
+        patch.setattr(i3, "extract_prompts", spy_extract)
+        resumed = _resume_run(cfg, out)
+
+    assert fit_calls == 0
+    assert "tr_clean.dat" not in cache_names
+    assert "sel_packed_regime2.dat" not in cache_names
+    assert "tr_aug_draw.dat" not in cache_names
+    assert not (run_path / "resume" / "units").exists()
+    _assert_same_outputs(baseline.path, resumed.path)
+    _assert_same_key_order(baseline.path, resumed.path)
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("git_sha", "0123abcd"),
+        ("device", "NVIDIA A100-SXM4-40GB"),
+        ("config", {"experiment": "i3", "go": "other"}),
+    ],
+)
+def test_fit_refuses_unit_checkpoint_from_another_commit_config_or_device(
+    tiny_qwen3_long: LoadedModel,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    field: str,
+    value: Any,
+) -> None:
+    _patch_fast_unit_resume(
+        tiny_qwen3_long,
+        monkeypatch,
+        tasks=("sentiment",),
+        draw_sizes={"sentiment": ((4, 2),)},
+    )
+    cfg = _resume_cfg(f"resume-unit-refuse-{field}")
+    out = tmp_path / "run"
+    orig_fit = i3._fit_comparator_suite
+    with monkeypatch.context() as patch:
+
+        def cut_on_aug(**kwargs: Any) -> Any:
+            if kwargs.get("suffix") == "_aug":
+                raise _InterruptedError("stop-before-aug")
+            return orig_fit(**kwargs)
+
+        patch.setattr(i3, "_fit_comparator_suite", cut_on_aug)
+        with pytest.raises(_InterruptedError, match="stop-before-aug"):
+            _resume_run(cfg, out)
+
+    run_path = RunDir.path_for(cfg, out_root=out)
+    unit_json = (
+        run_path / "resume" / "units" / "sentiment" / "clean_regime1_n4.json"
+    )
+    assert unit_json.is_file()
+    _edit_marker(unit_json, field, value)
+
+    loads: list[str] = []
+
+    def no_load(key: str, **kwargs: Any) -> LoadedModel:
+        loads.append(key)
+        raise AssertionError("model loaded before unit identity check")
+
+    seen: list[str] = []
+    monkeypatch.setattr(i3, "load_reader_model", no_load)
+    _spy_extraction(monkeypatch, seen)
+
+    with pytest.raises(ValueError, match=rf"clean_regime1_n4\.json.*{field}"):
+        _resume_run(cfg, out)
+    assert loads == []
+    assert seen == []
+
+
+@pytest.mark.parametrize(
+    "corruption", ["edited_npz", "missing_npz", "corrupt_json"]
+)
+def test_fit_reruns_corrupted_or_missing_unit_checkpoint_only(
+    tiny_qwen3_long: LoadedModel,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    corruption: str,
+) -> None:
+    _patch_fast_unit_resume(
+        tiny_qwen3_long,
+        monkeypatch,
+        tasks=("sentiment",),
+        draw_sizes={"sentiment": ((4, 2),)},
+    )
+    cfg = _resume_cfg(f"resume-unit-corrupt-{corruption}")
+    baseline = _resume_run(cfg, tmp_path / "baseline")
+
+    out = tmp_path / "resumed"
+    with monkeypatch.context() as patch:
+
+        def cut_before_marker(*args: Any, **kwargs: Any) -> Path:
+            raise _InterruptedError("before-task-marker")
+
+        patch.setattr(i3, "_write_task_marker", cut_before_marker)
+        with pytest.raises(_InterruptedError, match="before-task-marker"):
+            _resume_run(cfg, out)
+
+    run_path = RunDir.path_for(cfg, out_root=out)
+    unit_dir = run_path / "resume" / "units" / "sentiment"
+    npz_path = unit_dir / "aug_regime2_n4_d1.npz"
+    json_path = unit_dir / "aug_regime2_n4_d1.json"
+    assert npz_path.is_file()
+    assert json_path.is_file()
+    if corruption == "edited_npz":
+        npz_path.write_bytes(npz_path.read_bytes() + b"\x00")
+    elif corruption == "missing_npz":
+        npz_path.unlink()
+    else:
+        json_path.write_text("{corrupt", encoding="utf-8")
+
+    fit_suffixes: list[str] = []
+    cache_names: list[str] = []
+    orig_fit = i3._fit_comparator_suite
+    orig_extract = i3.extract_prompts
+    with monkeypatch.context() as patch:
+
+        def spy_fit(**kwargs: Any) -> Any:
+            fit_suffixes.append(str(kwargs.get("suffix", "")))
+            return orig_fit(**kwargs)
+
+        def spy_extract(*args: Any, **kwargs: Any) -> Any:
+            cp = kwargs.get("cache_path")
+            if cp is not None:
+                cache_names.append(cp.name)
+            return orig_extract(*args, **kwargs)
+
+        patch.setattr(i3, "_fit_comparator_suite", spy_fit)
+        patch.setattr(i3, "extract_prompts", spy_extract)
+        resumed = _resume_run(cfg, out)
+
+    assert fit_suffixes == ["_aug"]
+    assert "tr_clean.dat" not in cache_names
+    assert not (run_path / "resume" / "units").exists()
+    _assert_same_outputs(baseline.path, resumed.path)
+    _assert_same_key_order(baseline.path, resumed.path)
+
+
+def test_fit_recomputes_missing_controls_unit_without_refitting_draws(
+    tiny_qwen3_long: LoadedModel,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _patch_fast_unit_resume(
+        tiny_qwen3_long,
+        monkeypatch,
+        tasks=("sentiment",),
+        draw_sizes={"sentiment": ((4, 2),)},
+    )
+    cfg = _resume_cfg("resume-missing-controls")
+    baseline = _resume_run(cfg, tmp_path / "baseline")
+
+    out = tmp_path / "resumed"
+    with monkeypatch.context() as patch:
+
+        def cut_before_marker(*args: Any, **kwargs: Any) -> Path:
+            raise _InterruptedError("before-task-marker")
+
+        patch.setattr(i3, "_write_task_marker", cut_before_marker)
+        with pytest.raises(_InterruptedError, match="before-task-marker"):
+            _resume_run(cfg, out)
+
+    run_path = RunDir.path_for(cfg, out_root=out)
+    ctrl_npz = run_path / "resume" / "units" / "sentiment" / "controls.npz"
+    assert ctrl_npz.is_file()
+    ctrl_npz.unlink()
+
+    fit_calls = 0
+    orig_fit = i3._fit_comparator_suite
+    with monkeypatch.context() as patch:
+
+        def spy_fit(**kwargs: Any) -> Any:
+            nonlocal fit_calls
+            fit_calls += 1
+            return orig_fit(**kwargs)
+
+        patch.setattr(i3, "_fit_comparator_suite", spy_fit)
+        resumed = _resume_run(cfg, out)
+
+    assert fit_calls == 0
+    assert not (run_path / "resume" / "units").exists()
+    _assert_same_outputs(baseline.path, resumed.path)
+    _assert_same_key_order(baseline.path, resumed.path)
