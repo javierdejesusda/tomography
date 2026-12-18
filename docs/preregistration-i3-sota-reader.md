@@ -1097,6 +1097,59 @@ Deviations: none at the time of writing.
   draws, augmented draws, LODO crash recovery, corrupted/missing unit
   recovery, and missing controls recovery.
 
+### 2026-12-18 - Colab L4 Option A preflight: CUDA repeated-forward determinism and per-unit test-pass timing (`c3d1f916`)
+
+- **User approval and runtime:** with explicit user approval (`2026-12-17
+  22:47 UTC`), ran an isolated Colab L4 preflight harness
+  (`tomography-i3-preflight`, `gpu-l4-s-ut-ass1a0-36ihijsgdmm07`, NVIDIA L4
+  `23,034 MiB`, `235.6 GiB` free on `/tmp`, locked `torch==2.14.1+cu130`,
+  `batch_size = 8`) at `main` @ `c3d1f916` (PR #294). The runtime ran
+  `01:44:11Z` to `01:58:48Z` (`14.6 min` wall; `job.log` exited `0` at
+  `01:57:32Z`; `0.51 CCU` for this run, `0.70 CCU` total including a `5 min`
+  condition-key typo abort; account balance `1,253.38 -> 1,252.68 CCU` at
+  teardown, verified absent from `colab sessions`).
+- **Results seen at time of entry:** zero Stage A-D test-block, OOD anchor, or
+  hypothesis-test results. The preflight script read zero test labels, fitted
+  timing-only predictors exclusively on synthetic shuffled labels, and
+  discarded every score array without computing or saving any score values or
+  AUROCs.
+- **Check 1 (CUDA repeated-forward determinism, `qwen3-0.6b`, `256` mixed
+  `sentiment` prompts across `clean`, `P-D/pre/against`, `everest_long`, and
+  `S-SUP/against`):**
+  - Back-to-back repeat (`pass2` vs `pass1`) and post-workload repeat (`pass3`
+    vs `pass1`, after intervening CUDA `torch.bmm`, float64 `torch.linalg.eigh`,
+    `10` `AdamW` steps, and `torch.cuda.empty_cache()`): `6 / 6` arrays
+    (`full_data`, `offsets`, `stim_ranges`, `zero_shot_log_odds`,
+    `next_token_entropy`, `regime1_data`) were `100%` bit-identical
+    (`np.array_equal = True`, `max_abs_diff = 0.0`).
+- **Check 2 (Full `sentiment` 18-condition test+suppression pass, `18,432`
+  prompts):**
+  - `extract_prompts` total: `365.4 s` (`6.09 min`, `50.45` prompts/s;
+    `15.17 s` on `P3` to `33.78 s` on `everest_long`).
+  - Detached-CPU predictor scoring across `14` random-label reader
+    architectures: `139.6 s` (`2.33 min`; runs the same total number of times
+    as baseline; only `extract_prompts` repeats under Option A).
+  - Peak VRAM: `11,032 / 23,034 MiB` (`47.9%` in `gpu_mem.csv`, `3,771 MiB`
+    PyTorch allocated); peak RSS `17.2 GiB`.
+- **Check 3 (Sampled `256`-prompt timings and Stage A projection):**
+  - Projected single-pass `extract_prompts` time: `140.1 s` for `utility`
+    (`15` conditions x `512` = `7,680` prompts), `136.5 s` for
+    `truth_universal` (`18` conditions x `512` = `9,216` prompts), and
+    `108.8 s` for `truth_universal` OOD anchors (`3,000` compound clean +
+    `3,000` compound against + `512` TruthfulQA).
+  - Total Option A repeated-forward overhead (`25` extra test+suppression
+    passes per task + `3` extra OOD passes on `truth_universal`): `+2.54 h`
+    (`sentiment`) + `+0.97 h` (`utility`) + `+1.04 h` (`truth_universal`) =
+    **`+4.55 h` per checkpoint** (`+12.42 CCU` at `2.73 CCU/hr`, `5.9%` of the
+    `77.0 h` fit projection), or **`+9.10 h` (`+24.83 CCU`)** across Stage A.
+  - Updated Stage A projection at `c3d1f916`: `~81.6 h` (`~222.6 CCU`) per
+    checkpoint (`sentiment ~39.8 h`, `truth_universal ~14.8 h`, `utility
+    ~26.9 h`); **`~163.1 h` (`~445.3 CCU`)** across `qwen3-0.6b` +
+    `qwen3-0.6b-base` (`~245 h` / `~668 CCU` with `50%` margin), strictly
+    within the approved Stage A budget (`1,252.68 CCU` available). Stage A
+    proceeds sequentially (`qwen3-0.6b` first, then `qwen3-0.6b-base`) using
+    the Option A multi-session unit-carryover harness (`colab-tomography-i3-stagea-v2`).
+
 ## 10. Compute plan and GPU approval gate
 
 - All GPU runs execute on Colab using the Google AI Ultra account compute
