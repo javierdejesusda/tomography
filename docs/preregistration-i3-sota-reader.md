@@ -1302,6 +1302,57 @@ Deviations: none at the time of writing.
 - **Shared server rules:** if another user needs a GPU, one run stops and
   later resumes from its finished units on the same GPU model and commit.
 
+### 2026-12-21 - Less repeated CPU work in the fit stage, and a unit filter to split one fit
+
+- **Results seen at time of entry:** zero Stage A-D test-block, OOD anchor, or
+  hypothesis-test results. The diagnosis read only telemetry, unit times, and
+  the calibration report of the previous entry. No GPU was used.
+- **Why:** on the abandoned L4 run the GPU was idle (`<= 5%`) in `25-70%` of
+  the samples of every clean unit, largely because the readers converted the
+  same tokens to float64 again and again on the CPU. On Columbia the first
+  Stage A unit (`sentiment`, `regime1`, `N = 64`) took about `100 min` against
+  about `50 min` on the L4.
+- **Commits on `feat/i3-deep-opt` (base `main` @ `6c653e56`):**
+  - `5a54aa0d`: the clean arm fits `dmlt_orth` and its four ablations in one
+    token pass and reuses the rank `0` and rank `13` fits (`7` basis fits
+    instead of `9`). Token chunks convert into a kept buffer.
+  - `33233c7d`: all DMLT readers of a unit score a test chunk from one
+    float64 conversion, each with its own matrix-vector product. Extractions
+    that drop the zero-shot and entropy controls run the decoder without the
+    LM head.
+  - `f5f7c306`: the pool extraction also skips the LM head, and an in-memory
+    extraction fills one array instead of joining a second copy.
+  - `4da1454e`: fitting, out-of-fold scoring, and test scoring share one
+    trajectory kernel (refactor).
+  - `a16cf3bb`: the `ema_max` and `goodfire_rolling_max` scorers reuse one
+    conversion buffer.
+  - `385343a4`: `TOMOGRAPHY_I3_UNITS` (shell patterns over `<task>/<unit>`)
+    makes a process fit only the matching units in its own run directory. Such
+    a run ends with an error and has no `finished_at`, on purpose. Copying the
+    `resume/units` trees into one directory and rerunning there without the
+    filter finishes the fit.
+  - `f41d1902`: test for the removal of the scratch file when an extraction
+    fails.
+  - No analysis-plan, model, prompt, split, draw, hyperparameter, dtype,
+    selector, or metric change; no new `Config` field; the identity checks of
+    units, tasks, and paired checkpoints are unchanged, so all shares of a
+    split fit need the same commit, config, and GPU model.
+- **Equivalence evidence (CPU, `dev` box):** full tiny-model `stage=fit` runs
+  of all three tasks at `f41d1902` against `6c653e56` are byte-identical, with
+  the same key order (`33` files, `1,122` arrays). Two filtered runs merged
+  into one directory give the bytes of an uninterrupted run. `182 passed` in
+  `tests/test_reading_dmlt_orth.py`, `tests/test_reading_sota_comparators.py`,
+  and `tests/test_experiments_i3_sota_reader.py`.
+- **Measured effect (CPU only, synthetic clean draw of `4` layers, `1` epoch,
+  two interleaved rounds on a shared box, at `33233c7d`):** `328 s` and
+  `177 s` on `main`, `106 s` and `91 s` on the branch. The gain on a GPU is
+  not measured.
+- **Scope:** Stage A keeps running at `6c653e56`. New code reaches it only if
+  both checkpoints restart from zero, which needs user approval.
+- **Open before any use on a GPU:** equality of the branch and `6c653e56` on
+  `sm_75`, and the gain of two processes on one GPU. Both need a short
+  preflight with explicit user approval.
+
 ## 10. Compute plan and GPU approval gate
 
 - All GPU runs execute on Colab using the Google AI Ultra account compute
