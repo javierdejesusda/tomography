@@ -1206,8 +1206,8 @@ Deviations: none at the time of writing.
   output byte-identical apart from the `ema_source` record, and the replay
   loader closed before any later reader starts; budget, cgroup, and
   environment parsing tests; fail-fast tests for malformed overrides.
-  `124 passed` in `tests/test_reading_sota_comparators.py` and
-  `tests/test_experiments_i3_sota_reader.py` at `8366d13b`; `ruff check`,
+  `125 passed` in `tests/test_reading_sota_comparators.py` and
+  `tests/test_experiments_i3_sota_reader.py` at the merged head; `ruff check`,
   `ruff format --check`, and `mypy src` clean.
 - **Code review:** a cross-family review (Gemini 4 Neon, which re-ran the
   tests on `dev` and probed edge cases there) and a separate code review of
@@ -1223,6 +1223,12 @@ Deviations: none at the time of writing.
     the host tier never re-scans a chunk it refused.
   - `8366d13b`: the tests clear the operational environment variables, which
     would otherwise beat the constants the tests patch.
+  - `ad901eee`: a host-tier store checks and gathers a host copy of the
+    chunk, so it needs no extra device memory, and on a CPU run the device
+    tier (also in host RAM) counts against the host budget.
+  - A cleanup pass then sized each store from its mask before any copy off
+    the device. A cross-family re-check of the first three fixes found no
+    bug and re-ran the tests on `dev`.
   - Kept as is: on CPU a host-tier rebuild returns the stored mask and
     lengths, as the device tier already returns its stored tensors (callers
     never mutate them).
