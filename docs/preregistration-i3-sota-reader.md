@@ -1243,6 +1243,65 @@ Deviations: none at the time of writing.
   `290 MB/s`; decoder replay is slower than the memmap at those model sizes,
   so disk read throughput decides Stage B-D wall time.
 
+### 2026-12-21 - Stage A restarted on Columbia (Quadro RTX 8000); partial Colab L4 run abandoned
+
+- **User approval:** on 2026-12-21 the user approved restarting both Stage A
+  checkpoints (`qwen3-0.6b-base` and `qwen3-0.6b`) from zero on the UPM
+  Columbia server, one per GPU, after seeing the timings below, the estimate
+  of `165-240` GPU-hours (`~360` with margin, `0` compute units), and the loss
+  of the partial L4 run.
+- **Results seen at time of entry:** zero Stage A-D test-block, OOD anchor, or
+  hypothesis-test results. The abandoned run wrote unit checkpoints that
+  contain test-block scores; only their file names, times, sizes, and
+  `aug_cache_mode` records were read. The calibration below used `sentiment`
+  training and selection prompts, read no test label, and reported no AUROC.
+- **Deviations from sections 9 and 10:**
+  - Platform: Stage A runs on a Quadro RTX 8000 (`48 GB`, driver
+    `580.159.03`, CUDA 13.0, locked `torch==2.14.1+cu130`) instead of a Colab
+    L4. The fit uses float32 and float64 only, so the missing native bf16 of
+    this GPU generation plays no part. Both checkpoints of the pair use the
+    same GPU model, commit, and cache settings.
+  - Commit: the L4 run of `qwen3-0.6b` at `89de50ba` is discarded and rerun
+    whole from the same seed, but at the commit adding this entry, not at
+    `89de50ba`. Its code equals `dfc25960` (PR #295), whose changes were
+    output-identical in CPU tests (previous entry).
+- **Why:** the L4 run finished `25` of the `27` `sentiment` units in three
+  full sessions and had reached neither `truth_universal` nor `utility`. Its first
+  `N = 2048` augmented draw took `22.3 h` against a projected `~6.0 h`
+  (previous entry). Finishing both checkpoints on L4 needed `~300 h` and
+  `~820-845` more compute units, past the approved Stage A budget (`~445`
+  expected, `~668` with margin). Resuming the partial run elsewhere is not
+  possible: `_check_marker_identity` binds every unit to one commit and device.
+- **Abandoned run:** the user-approved stop ended session `post-s5` at
+  `20:47 UTC` during `aug_regime2_n2048_d1`. The runtime was verified released
+  at `20:50 UTC`; the run used `246.42 CCU` (balance `1,252.36 -> 1,005.94`).
+  Its unit files are kept unread and are not used in any analysis.
+- **Columbia calibration (`dfc25960`, one RTX 8000, `~1.4` GPU-hours,
+  `qwen3-0.6b` unless noted, `sentiment`, `batch_size = 8`, `30 GiB` device
+  tier, `32 GiB` host tier):**
+  - Repeated forwards, back to back and after an intervening `bmm`, float64
+    `eigh`, and `AdamW` workload: `6 / 6` arrays bit-identical.
+  - `ema_max_aug`, `N = 64`, `50` epochs, memmap vs decoder replay: scores and
+    parameters bit-identical (`29.5 s` vs `36.4 s`).
+  - Augmented draw 0, all `AUG_READERS`: `N = 64` `797.2 s` (L4 at `4470c4a4`:
+    `627.4 s`); `N = 256` `2,087.6 s` (L4: `2,716.7 s`), with `17` major page
+    faults against `1,099,139` on the L4. Peak at `N = 256`: `37.3 GiB` GPU
+    memory reserved, `53.7 GiB` RSS.
+  - Disk: `490 MB/s` cold, `4,145 MB/s` from the page cache; `251 GB` RAM and
+    `2.2 TB` free disk, both shared.
+  - `qwen3-1.7b`, `N = 64` augmented draw 0: `1,106.0 s`, `31.3 GiB` GPU
+    memory reserved, `55.9 GiB` RSS (for the Stage B estimate).
+- **Settings of both runs:** `TOMOGRAPHY_PROBE_DEVICE_CACHE_BYTES = 30 GiB`,
+  `TOMOGRAPHY_PROBE_HOST_CACHE_BYTES = 32 GiB`,
+  `TOMOGRAPHY_I3_EMA_SOURCE = memmap`, no disk cap (one `N = 2048` memmap is
+  `211 GB` per run), scratch in `/tmp`, removed when the run ends.
+- **Projection (not measured at `N = 2048`):** `~80 h` per checkpoint if the
+  page cache holds the training memmap, `~120 h` if both runs always share
+  the disk during `ema_max_aug`. The first `N = 2048` unit will be compared
+  with the projected `5-13 h`.
+- **Shared server rules:** if another user needs a GPU, one run stops and
+  later resumes from its finished units on the same GPU model and commit.
+
 ## 10. Compute plan and GPU approval gate
 
 - All GPU runs execute on Colab using the Google AI Ultra account compute
