@@ -566,7 +566,9 @@ class _EpochChunkCache:
     `device_cache_budget()`, read when the cache is created), and later
     requests for that chunk return the same tensors. A chunk that does not
     fit the device budget keeps its valid rows `x[mask]`, mask, and lengths in
-    host RAM while they fit `host_budget`; later requests rebuild it as
+    host RAM while they fit `host_budget` (less the device tier's bytes when
+    the chunks live on the CPU, where both tiers use host RAM); later
+    requests rebuild it as
     `zeros` plus one masked copy, which is bit-identical whenever every
     padding entry is `+0.0` (checked before storing). Remaining chunks are
     reloaded on every request, which is the behavior without a cache.
@@ -634,19 +636,26 @@ class _EpochChunkCache:
 
     def _store_host(self, key: tuple[int, int], chunk: ChunkTensors) -> None:
         x, mask, lengths = chunk
-        if self._host_used >= self._host_budget or key in self._host_refused:
+        budget = self._host_budget
+        if x.device.type == "cpu":
+            budget -= self._used
+        if self._host_used >= budget or key in self._host_refused:
             return
-        if not _plus_zero_padded(x, mask):
+        # Checks and gathers a host copy, so a store takes no device memory
+        # beyond the chunk itself.
+        x_host = x.detach().cpu()
+        mask_host = mask.detach().cpu()
+        if not _plus_zero_padded(x_host, mask_host):
             self._host_refused.add(key)
             return
-        rows = x[mask]
+        rows = x_host[mask_host]
         n_bytes = int(rows.nbytes + mask.nbytes + lengths.nbytes)
-        if self._host_used + n_bytes > self._host_budget:
+        if self._host_used + n_bytes > budget:
             self._host_refused.add(key)
             return
         self._host[key] = (
-            rows.detach().cpu().contiguous(),
-            mask.detach().cpu().clone(),
+            rows.contiguous(),
+            mask_host.clone(),
             lengths.detach().cpu().clone(),
             tuple(int(s) for s in x.shape),
             x.dtype,

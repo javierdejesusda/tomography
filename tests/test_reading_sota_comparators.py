@@ -2696,6 +2696,33 @@ def test_epoch_chunk_cache_host_tier_checks_each_chunk_once(
     assert scans == len(chunks)
 
 
+def test_host_tier_budget_counts_a_cpu_device_tier() -> None:
+    mask = torch.tensor([[True, True, False], [True, False, False]])
+    lengths = torch.tensor([2, 1], dtype=torch.int64)
+    x = torch.randn((2, 3, 4), generator=torch.Generator().manual_seed(7))
+    x = x.masked_fill(~mask.unsqueeze(-1), 0.0)
+
+    def loader(start: int, end: int) -> sota_comparators.ChunkTensors:
+        del start, end
+        return x.clone(), mask.clone(), lengths.clone()
+
+    full = sum(t.nbytes for t in (x, mask, lengths))
+    rows = _host_tier_bytes((x, mask, lengths))
+    # On CPU the "device" tier also sits in host RAM, so both tiers share
+    # the host budget: one full chunk plus one chunk of rows.
+    cache = sota_comparators._EpochChunkCache(
+        loader, budget=full, host_budget=full + rows
+    )
+    keys = [(0, 2), (2, 4), (4, 6), (6, 8)]
+    for _ in range(2):
+        for key in keys:
+            got_x, _, _ = cache(*key)
+            assert torch.equal(got_x.view(torch.uint8), x.view(torch.uint8))
+    assert cache.used_bytes == full
+    assert cache.host_used_bytes == rows
+    assert cache.used_bytes + cache.host_used_bytes <= full + rows
+
+
 def test_epoch_chunk_cache_host_tier_respects_budget_after_device_tier(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
