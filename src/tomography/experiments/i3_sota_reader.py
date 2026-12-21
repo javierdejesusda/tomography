@@ -2288,29 +2288,12 @@ def _score_dmlt_group(
     window = scorers[0].window
     if any(scorer.window != window for scorer in scorers):
         raise ValueError("grouped DMLT scorers must share one window")
-    n_items, n_layers = seqs.n_items, seqs.n_layers
-    feats = np.empty((len(scorers), n_items, 4 * n_layers), dtype=np.float64)
-    scratch = dmlt.Float64Scratch()
-    for layer in range(n_layers):
-        base = 4 * layer
-        for start in range(0, n_items, DMLT_SCORE_CHUNK):
-            end = min(start + DMLT_SCORE_CHUNK, n_items)
-            tok_a, tok_b = int(seqs.offsets[start]), int(seqs.offsets[end])
-            chunk64 = scratch.load(seqs.data, layer, slice(tok_a, tok_b))
-            tok_scores = np.empty((len(scorers), tok_b - tok_a))
-            for row, scorer in enumerate(scorers):
-                tok_scores[row] = chunk64 @ scorer.w_raw[layer] + float(
-                    scorer.b_raw[layer]
-                )
-            stats = dmlt.trajectory_stats(
-                tok_scores,
-                seqs.offsets[start : end + 1] - tok_a,
-                window=window,
-            )
-            for row in range(len(scorers)):
-                feats[row, start:end, base : base + 4] = stats[
-                    :, 4 * row : 4 * row + 4
-                ]
+    feats = dmlt.trajectory_features_multi(
+        seqs,
+        [(scorer.w_raw, scorer.b_raw) for scorer in scorers],
+        window=window,
+        chunk_items=DMLT_SCORE_CHUNK,
+    )
     return [
         scorer.stacker.score(feats[row]) for row, scorer in enumerate(scorers)
     ]
@@ -2318,16 +2301,9 @@ def _score_dmlt_group(
 
 def _make_dmlt_scorer(fit: dmlt.DMLTOrthFit) -> _DmltScorer:
     """Returns a detached lightweight scorer folding standardizer and basis."""
-    w_raw = np.empty_like(fit.layer_weights, dtype=np.float64)
-    b_raw = np.empty_like(fit.layer_biases, dtype=np.float64)
-    for layer, q in enumerate(fit.basis.bases):
-        w_l = fit.layer_weights[layer]
-        w_perp = w_l - q @ (q.T @ w_l) if q.shape[1] > 0 else w_l
-        w_r = w_perp / fit.standardizer.rms[layer]
-        w_raw[layer] = w_r
-        b_raw[layer] = fit.layer_biases[layer] - float(
-            fit.standardizer.mean[layer] @ w_r
-        )
+    w_raw, b_raw = dmlt.fold_linear_weights(
+        fit.standardizer, fit.basis, fit.layer_weights, fit.layer_biases
+    )
     return _DmltScorer(
         w_raw=w_raw, b_raw=b_raw, stacker=fit.stacker, window=fit.window
     )
@@ -3999,25 +3975,19 @@ def _fit_comparator_suite(
             fold_seed=fold_seed,
         )
     dmlt_name = f"dmlt_orth{suffix}"
-    need_dmlt_any = bool(
-        dmlt_name in wanted
-        or (
-            suffix == ""
-            and (
-                {
-                    "dmlt_no_orth",
-                    "dmlt_qprd3",
-                    "dmlt_qhyb13",
-                    "dmlt_qpaired13",
-                    "layer_mix_qpaired",
-                    "hallutracer_qpaired",
-                }
-                & wanted
-            )
-        )
+    need_guarded = bool(
+        {dmlt_name, "layer_mix_qpaired", "hallutracer_qpaired"} & wanted
     )
-    need_folds = need_dmlt_any or (f"logistic_stack{suffix}" in wanted)
-    if need_folds:
+    wanted_ablations: set[str] = set()
+    if suffix == "":
+        wanted_ablations = wanted & {
+            "dmlt_no_orth",
+            "dmlt_qprd3",
+            "dmlt_qhyb13",
+            "dmlt_qpaired13",
+        }
+    need_dmlt = need_guarded or bool(wanted_ablations)
+    if need_dmlt or f"logistic_stack{suffix}" in wanted:
         shared.fold_standardizers()
     std = shared.standardizer()
     rms = std.rms
@@ -4026,24 +3996,20 @@ def _fit_comparator_suite(
         # The ablations share the token passes of the guarded fit, and the
         # rank 0 and rank 13 ones are two of its candidates.
         ablations: dict[str, int | dmlt.OrthogonalBasis] = {}
-        if suffix == "":
-            if "dmlt_no_orth" in wanted:
-                ablations["dmlt_no_orth"] = 0
-            if "dmlt_qprd3" in wanted:
-                ablations["dmlt_qprd3"] = dmlt.build_prd3_subspace(
-                    pool_high, pool_low, rms
-                )
-            if "dmlt_qhyb13" in wanted:
-                ablations["dmlt_qhyb13"] = dmlt.build_hyb13_subspace(
-                    pool_high, pool_low, pool_clean, rms
-                )
-            if "dmlt_qpaired13" in wanted:
-                ablations["dmlt_qpaired13"] = 13
-        need_guarded = bool(
-            {dmlt_name, "layer_mix_qpaired", "hallutracer_qpaired"} & wanted
-        )
+        if "dmlt_no_orth" in wanted_ablations:
+            ablations["dmlt_no_orth"] = 0
+        if "dmlt_qprd3" in wanted_ablations:
+            ablations["dmlt_qprd3"] = dmlt.build_prd3_subspace(
+                pool_high, pool_low, rms
+            )
+        if "dmlt_qhyb13" in wanted_ablations:
+            ablations["dmlt_qhyb13"] = dmlt.build_hyb13_subspace(
+                pool_high, pool_low, pool_clean, rms
+            )
+        if "dmlt_qpaired13" in wanted_ablations:
+            ablations["dmlt_qpaired13"] = 13
         dmlt_fit: dmlt.DMLTOrthFit | None = None
-        if need_guarded or ablations:
+        if need_dmlt:
             suite = dmlt.fit_dmlt_orth_suite(
                 train_seqs,
                 labels,

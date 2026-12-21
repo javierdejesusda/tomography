@@ -1569,7 +1569,6 @@ def test_fit_dmlt_orth_multi_rank_hoisted_matches_reference() -> None:
 
     # Reference: run _fit_part_a_for_basis independently per candidate rank.
     ref_clean: dict[int, float] = {}
-    ref_worst: dict[int, float] = {}
     ref_fits: dict[int, Any] = {}
     for k in ranks:
         basis_k = full_basis.truncate(k)
@@ -1594,12 +1593,10 @@ def test_fit_dmlt_orth_multi_rank_hoisted_matches_reference() -> None:
             device="cpu",
         )
         ref_clean[k] = float(auroc(fit_k[6][:, 0], inp["select_labels"]))
-        ref_worst[k] = float(fit_k[5])
-        ref_fits[k] = (basis_k, *fit_k)
+        ref_fits[k] = dmlt_orth._CandidateFit(basis_k, *fit_k)
     ref = dmlt_orth._assemble_dmlt_orth_fit(
         std,
         ref_clean,
-        ref_worst,
         ref_fits,
         clean_guard_tol=dmlt_orth.CLEAN_GUARD_TOL,
         window=dmlt_orth.ROLLING_WINDOW,
@@ -1948,9 +1945,93 @@ def test_float64_scratch_matches_fresh_conversion_and_reuses_memory() -> None:
     assert np.shares_memory(first, second)
 
     assert np.array_equal(scratch.load(data, 1, slice(0, 40)), ref[1])
-    # Float64 input keeps its full precision on the index path too.
-    wide = rng.standard_normal((2, 12, 7))
-    assert np.array_equal(scratch.load(wide, 1, idx[:3]), wide[1, idx[:3]])
+
+
+@pytest.mark.parametrize("scattered", [False, True])
+def test_layer_standardizer_matches_fresh_array_arithmetic(
+    scattered: bool,
+) -> None:
+    rng = np.random.default_rng(17)
+    seqs = TokenSequences.from_lists(
+        [
+            rng.standard_normal((2, int(n), 33), dtype=np.float32)
+            for n in rng.integers(1, 40, size=23)
+        ]
+    )
+    items = np.arange(1, 23, 2) if scattered else np.arange(23)
+    chunk_items = 4
+
+    got = fit_layer_standardizer(seqs, items, chunk_items=chunk_items)
+
+    # Written out with a new array per step, so that it shares no code with
+    # the helper that reuses its buffers.
+    offs = seqs.offsets
+    groups = [
+        np.concatenate([np.arange(offs[i], offs[i + 1]) for i in part])
+        for part in np.split(items, range(chunk_items, items.size, chunk_items))
+    ]
+    n_tokens = sum(group.size for group in groups)
+    for layer in range(2):
+        chunks = [
+            seqs.data[layer, group, :].astype(np.float64) for group in groups
+        ]
+        total = np.zeros(33)
+        for chunk in chunks:
+            total = total + chunk.sum(axis=0)
+        mean = total / float(n_tokens)
+        squares = 0.0
+        for chunk in chunks:
+            dev = chunk - mean
+            squares += float(np.sum(dev * dev))
+        assert np.array_equal(got.mean[layer], mean)
+        assert got.rms[layer] == np.sqrt(squares / float(n_tokens * 33))
+
+
+def test_trajectory_features_multi_matches_each_fit_with_one_load_per_chunk(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    rng = np.random.default_rng(23)
+    seqs = TokenSequences.from_lists(
+        [
+            rng.standard_normal((2, int(n), 9), dtype=np.float32)
+            for n in rng.integers(1, 30, size=11)
+        ]
+    )
+    folded = [
+        (rng.standard_normal((2, 9)), rng.standard_normal(2)) for _ in range(3)
+    ]
+    items = np.array([0, 1, 2, 5, 6, 9, 10], dtype=np.int64)
+    refs = []
+    for w_raw, b_raw in folded:
+        scores = np.stack(
+            [
+                seqs.data[layer].astype(np.float64) @ w_raw[layer]
+                + b_raw[layer]
+                for layer in range(2)
+            ]
+        )
+        refs.append(trajectory_stats(scores, seqs.offsets, window=4)[items])
+
+    loads: list[int] = []
+    real_load = dmlt_orth.Float64Scratch.load
+
+    def spy_load(self: Any, data: Any, layer: int, selector: Any) -> Any:
+        loads.append(layer)
+        return real_load(self, data, layer, selector)
+
+    monkeypatch.setattr(dmlt_orth.Float64Scratch, "load", spy_load)
+    got = dmlt_orth.trajectory_features_multi(
+        seqs, folded, window=4, item_indices=items, chunk_items=3
+    )
+
+    assert got.shape == (3, items.size, 8)
+    np.testing.assert_allclose(got, np.stack(refs), rtol=1e-12, atol=1e-13)
+    assert loads == [0, 0, 0, 1, 1, 1]
+    for row, fit in enumerate(folded):
+        alone = dmlt_orth.trajectory_features_multi(
+            seqs, [fit], window=4, item_indices=items, chunk_items=3
+        )
+        assert np.array_equal(alone[0], got[row])
 
 
 @pytest.mark.parametrize("n_renderings", [1, 2])

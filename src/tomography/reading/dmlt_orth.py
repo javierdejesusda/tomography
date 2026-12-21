@@ -16,8 +16,9 @@ Implements `DMLT-Orth` from sections 5.1 to 5.3 of
 from collections.abc import Mapping
 from collections.abc import Sequence
 from dataclasses import dataclass
+from dataclasses import replace
 from types import MappingProxyType
-from typing import Any
+from typing import NamedTuple
 
 import numpy as np
 from numpy.typing import NDArray
@@ -351,7 +352,7 @@ class Float64Scratch:
         self._f32: Float32Array = np.empty(0, dtype=np.float32)
 
     def load(
-        self, data: FloatArray, layer: int, selector: slice | IntArray
+        self, data: Float32Array, layer: int, selector: slice | IntArray
     ) -> Float64Array:
         """Returns `data[layer, selector, :]` as C-ordered float64.
 
@@ -363,7 +364,7 @@ class Float64Scratch:
         Returns:
             View of the kept buffer, valid until the next `load`.
         """
-        if isinstance(selector, slice) or data.dtype != np.float32:
+        if isinstance(selector, slice):
             src = data[layer, selector, :]
         else:
             d_model = int(data.shape[2])
@@ -402,7 +403,7 @@ def _chunk_token_selector(
 
 
 def _mean_and_square_sum(
-    data: FloatArray,
+    data: Float32Array,
     layer: int,
     selectors: Sequence[slice | IntArray],
     total_tokens: int,
@@ -1641,7 +1642,7 @@ class DMLTOrthFit:
         return w_raw
 
 
-def _fold_linear_weights(
+def fold_linear_weights(
     standardizer: LayerStandardizer,
     basis: OrthogonalBasis,
     weights: Float64Array,
@@ -1705,6 +1706,76 @@ def _prepare_item_chunks(
     return int(idx_arr.size), chunks
 
 
+def _token_score_stats(
+    chunk64: Float64Array,
+    weights: Sequence[Float64Array],
+    biases: Sequence[float],
+    local_offsets: IntArray,
+    *,
+    window: int,
+) -> Float64Array:
+    """Returns `(n, 4 * K)` statistics of `K` linear fits on one token chunk.
+
+    Each fit keeps its own matrix-vector product, because one product for all
+    of them could round differently.
+    """
+    tok_scores = np.empty((len(weights), chunk64.shape[0]), dtype=np.float64)
+    for row, (w_l, b_l) in enumerate(zip(weights, biases, strict=True)):
+        tok_scores[row] = chunk64 @ w_l + float(b_l)
+    return trajectory_stats(tok_scores, local_offsets, window=window)
+
+
+def trajectory_features_multi(
+    seqs: TokenSequences,
+    folded: Sequence[tuple[Float64Array, Float64Array]],
+    *,
+    window: int = ROLLING_WINDOW,
+    item_indices: IntArray | None = None,
+    chunk_items: int = SCORE_CHUNK_ITEMS,
+) -> Float64Array:
+    """Computes trajectory features of several fits in one token pass.
+
+    Every token chunk is converted once, and each fit gets the same bits it
+    would get alone.
+
+    Args:
+        seqs: Raw (unstandardized) token sequences.
+        folded: Raw-space `(weights, biases)` per fit, shapes `(L, d)` and
+            `(L,)`, as returned by `fold_linear_weights`.
+        window: Rolling mean window.
+        item_indices: Items to score, in output order. None scores all.
+        chunk_items: Items processed per streaming chunk.
+
+    Returns:
+        Array of shape `(len(folded), n_items_out, 4 * L)`.
+
+    Raises:
+        ValueError: If `chunk_items < 1` or `item_indices` is empty or out of
+            bounds.
+    """
+    n_out, chunks = _prepare_item_chunks(seqs, item_indices, chunk_items)
+    n_layers = seqs.n_layers
+    out = np.empty((len(folded), n_out, 4 * n_layers), dtype=np.float64)
+    scratch = Float64Scratch()
+    for layer in range(n_layers):
+        base = 4 * layer
+        weights = [w_raw[layer] for w_raw, _ in folded]
+        biases = [b_raw[layer] for _, b_raw in folded]
+        for pos_a, pos_b, sel, local_offs in chunks:
+            stats = _token_score_stats(
+                scratch.load(seqs.data, layer, sel),
+                weights,
+                biases,
+                local_offs,
+                window=window,
+            )
+            for row in range(len(folded)):
+                out[row, pos_a:pos_b, base : base + 4] = stats[
+                    :, 4 * row : 4 * row + 4
+                ]
+    return out
+
+
 def _trajectory_features_chunked(
     seqs: TokenSequences,
     standardizer: LayerStandardizer,
@@ -1717,22 +1788,14 @@ def _trajectory_features_chunked(
     chunk_items: int = SCORE_CHUNK_ITEMS,
 ) -> Float64Array:
     """Computes `(n_out, 4 * L)` trajectory features with zero copies."""
-    w_raw, b_raw = _fold_linear_weights(standardizer, basis, weights, biases)
-    n_out, chunks = _prepare_item_chunks(seqs, item_indices, chunk_items)
-    n_layers = seqs.n_layers
-    out = np.empty((n_out, 4 * n_layers), dtype=np.float64)
-    scratch = Float64Scratch()
-    for layer in range(n_layers):
-        base = 4 * layer
-        w_l = w_raw[layer]
-        b_l = float(b_raw[layer])
-        for pos_a, pos_b, sel, local_offs in chunks:
-            chunk64 = scratch.load(seqs.data, layer, sel)
-            tok_scores = (chunk64 @ w_l + b_l)[None, :]
-            out[pos_a:pos_b, base : base + 4] = trajectory_stats(
-                tok_scores, local_offs, window=window
-            )
-    return out
+    feats: Float64Array = trajectory_features_multi(
+        seqs,
+        [fold_linear_weights(standardizer, basis, weights, biases)],
+        window=window,
+        item_indices=item_indices,
+        chunk_items=chunk_items,
+    )[0]
+    return feats
 
 
 def _trajectory_features_grid_chunked(
@@ -1746,7 +1809,7 @@ def _trajectory_features_grid_chunked(
     chunk_items: int = SCORE_CHUNK_ITEMS,
 ) -> Float64Array:
     """Computes `(G, n_items, 4 * L)` trajectory features in one pass."""
-    w_raw, b_raw = _fold_linear_weights(standardizer, basis, weights, biases)
+    w_raw, b_raw = fold_linear_weights(standardizer, basis, weights, biases)
     n_out, chunks = _prepare_item_chunks(seqs, None, chunk_items)
     n_layers, n_grid, _ = w_raw.shape
     out = np.empty((n_grid, n_out, 4 * n_layers), dtype=np.float64)
@@ -1939,7 +2002,7 @@ def _fit_part_a_layers_multi(
     sel_w_raw: list[Float64Array] = []
     sel_b_raw: list[Float64Array] = []
     for b_idx, basis in enumerate(bases):
-        w_r, b_r = _fold_linear_weights(
+        w_r, b_r = fold_linear_weights(
             standardizer, basis, grid_w_all[b_idx], grid_b_all[b_idx]
         )
         sel_w_raw.append(w_r)
@@ -2070,7 +2133,7 @@ def _fit_part_a_layers_multi(
             del base_f
 
         for b_idx, basis in enumerate(bases):
-            wf_r, bf_r = _fold_linear_weights(
+            wf_r, bf_r = fold_linear_weights(
                 fold_std, basis, w_f_bases[b_idx], b_f_bases[b_idx]
             )
             oof_w_raw[b_idx].append(wf_r)
@@ -2085,14 +2148,17 @@ def _fit_part_a_layers_multi(
         base_col = 4 * layer
         for f_idx, (held_rows, f_chunks) in enumerate(fold_chunks_list):
             for pos_a, pos_b, sel, local_offs in f_chunks:
-                chunk64 = scratch.load(train_seqs.data, layer, sel)
+                stats = _token_score_stats(
+                    scratch.load(train_seqs.data, layer, sel),
+                    [w_folds[f_idx][layer] for w_folds in oof_w_raw],
+                    [b_folds[f_idx][layer] for b_folds in oof_b_raw],
+                    local_offs,
+                    window=window,
+                )
                 dst_rows = held_rows[pos_a:pos_b]
                 for b_idx in range(n_bases):
-                    w_l = oof_w_raw[b_idx][f_idx][layer]
-                    b_l = float(oof_b_raw[b_idx][f_idx][layer])
-                    tok_scores = (chunk64 @ w_l + b_l)[None, :]
                     oof_raw_all[b_idx][dst_rows, base_col : base_col + 4] = (
-                        trajectory_stats(tok_scores, local_offs, window=window)
+                        stats[:, 4 * b_idx : 4 * b_idx + 4]
                     )
 
     return [
@@ -2406,24 +2472,22 @@ def _fit_part_a_for_basis(
     )
 
 
-# Basis, weights, biases, penalties and criteria per layer, then the stacker,
-# its selection criterion and its selection scores.
-_CandidateFit = tuple[
-    OrthogonalBasis,
-    Float64Array,
-    Float64Array,
-    Float64Array,
-    Float64Array,
-    ShrunkStackFit,
-    float,
-    Float64Array,
-]
+class _CandidateFit(NamedTuple):
+    """One basis fitted end to end, before the rank guard."""
+
+    basis: OrthogonalBasis
+    layer_weights: Float64Array
+    layer_biases: Float64Array
+    layer_lambdas: Float64Array
+    layer_criteria: Float64Array
+    stacker: ShrunkStackFit
+    criterion: float
+    select_scores: Float64Array
 
 
 def _assemble_dmlt_orth_fit(
     standardizer: LayerStandardizer,
     rank_clean: Mapping[int, float],
-    rank_worst: Mapping[int, float],
     rank_fits: Mapping[int, _CandidateFit],
     *,
     clean_guard_tol: float,
@@ -2432,19 +2496,11 @@ def _assemble_dmlt_orth_fit(
     chunk_items: int,
 ) -> DMLTOrthFit:
     """Applies the clean-CV rank guard, scores reports, and packs fit."""
+    rank_worst = {k: fit.criterion for k, fit in rank_fits.items()}
     selected_k = select_guarded_rank(
         rank_clean, rank_worst, clean_tol=clean_guard_tol
     )
-    (
-        win_basis,
-        win_w,
-        win_b,
-        win_lambdas,
-        win_criteria,
-        win_stacker,
-        win_crit,
-        win_sel_scores,
-    ) = rank_fits[selected_k]
+    winner = rank_fits[selected_k]
 
     clean_floor = (
         rank_clean[0] - clean_guard_tol - SLACK if 0 in rank_clean else -np.inf
@@ -2466,18 +2522,11 @@ def _assemble_dmlt_orth_fit(
 
     fitted = DMLTOrthFit(
         standardizer=standardizer,
-        basis=win_basis,
         selected_rank=selected_k,
         rank_diagnostics=diagnostics,
-        layer_weights=win_w,
-        layer_biases=win_b,
-        layer_lambdas=win_lambdas,
-        layer_criteria=win_criteria,
-        stacker=win_stacker,
-        criterion=win_crit,
-        select_scores=win_sel_scores,
         report_scores=[],
         window=window,
+        **winner._asdict(),
     )
     report_scores: list[Float64Array] = []
     for rep_seqs, n_rep_conds in reports:
@@ -2487,22 +2536,7 @@ def _assemble_dmlt_orth_fit(
             )
         rep_flat = fitted.score_sequences(rep_seqs, chunk_items=chunk_items)
         report_scores.append(rep_flat.reshape(-1, n_rep_conds))
-
-    return DMLTOrthFit(
-        standardizer=standardizer,
-        basis=win_basis,
-        selected_rank=selected_k,
-        rank_diagnostics=diagnostics,
-        layer_weights=win_w,
-        layer_biases=win_b,
-        layer_lambdas=win_lambdas,
-        layer_criteria=win_criteria,
-        stacker=win_stacker,
-        criterion=win_crit,
-        select_scores=win_sel_scores,
-        report_scores=report_scores,
-        window=window,
-    )
+    return replace(fitted, report_scores=report_scores)
 
 
 class DMLTOrthLayerAccumulator:
@@ -2848,7 +2882,6 @@ class DMLTOrthLayerAccumulator:
             mean=self._std_mean.copy(), rms=self._std_rms.copy()
         )
         rank_clean: dict[int, float] = {}
-        rank_worst: dict[int, float] = {}
         rank_fits: dict[int, _CandidateFit] = {}
         for k in self._ranks:
             bases_k = tuple(q for q in self._bases[k] if q is not None)
@@ -2865,8 +2898,7 @@ class DMLTOrthLayerAccumulator:
             rank_clean[k] = float(
                 auroc(sel_scores_k[:, 0], self._select_labels)
             )
-            rank_worst[k] = crit_k
-            rank_fits[k] = (
+            rank_fits[k] = _CandidateFit(
                 basis_k,
                 self._chosen_w[k].copy(),
                 self._chosen_b[k].copy(),
@@ -2879,7 +2911,6 @@ class DMLTOrthLayerAccumulator:
         return _assemble_dmlt_orth_fit(
             standardizer,
             rank_clean,
-            rank_worst,
             rank_fits,
             clean_guard_tol=self._clean_guard_tol,
             window=self._window,
@@ -3126,14 +3157,14 @@ def fit_dmlt_orth_suite(
             stack_lambdas=stack_lambdas,
         )
         clean_auroc[key] = float(auroc(sel_scores[:, 0], select_labels))
-        fits[key] = (
+        fits[key] = _CandidateFit(
             basis,
             chosen_w,
             chosen_b,
             chosen_lambdas,
             chosen_criteria,
             stacker,
-            float(crit),
+            crit,
             sel_scores,
         )
 
@@ -3142,7 +3173,6 @@ def fit_dmlt_orth_suite(
         return _assemble_dmlt_orth_fit(
             standardizer,
             {rank: clean_auroc[key] for rank, key in keys.items()},
-            {rank: fits[key][6] for rank, key in keys.items()},
             {rank: fits[key] for rank, key in keys.items()},
             clean_guard_tol=clean_guard_tol,
             window=window,
@@ -3241,42 +3271,34 @@ def fit_dmlt_orth(
         ValueError: If sequence counts, shapes, `layer_chunk`, pool
             arguments, or precomputed statistics are invalid.
     """
-    shared: dict[str, Any] = {
-        "n_train_renderings": n_train_renderings,
-        "n_sel_conditions": n_sel_conditions,
-        "reports": reports,
-        "lambdas": lambdas,
-        "stack_lambdas": stack_lambdas,
-        "window": window,
-        "n_folds": n_folds,
-        "fold_seed": fold_seed,
-        "clean_guard_tol": clean_guard_tol,
-        "chunk_items": chunk_items,
-        "layer_chunk": layer_chunk,
-        "device": device,
-        "standardizer": standardizer,
-        "fold_standardizers": fold_standardizers,
-        "train_last": train_last,
-        "train_mean": train_mean,
-    }
-    args = (train_seqs, labels, pairs, texts, select_seqs, select_labels)
-    if fixed_basis is not None:
-        suite = fit_dmlt_orth_suite(
-            *args,
-            ablations={"fixed": fixed_basis},
-            candidate_ranks=(),
-            **shared,
-        )
-        return suite.ablations["fixed"]
-    if not candidate_ranks:
+    if fixed_basis is None and not candidate_ranks:
         raise ValueError("candidate_ranks must be non-empty")
-    guarded = fit_dmlt_orth_suite(
-        *args,
-        ablations={},
-        candidate_ranks=candidate_ranks,
+    suite = fit_dmlt_orth_suite(
+        train_seqs,
+        labels,
+        pairs,
+        texts,
+        select_seqs,
+        select_labels,
+        ablations={} if fixed_basis is None else {"fixed": fixed_basis},
+        n_train_renderings=n_train_renderings,
+        n_sel_conditions=n_sel_conditions,
         pool_high=pool_high,
         pool_low=pool_low,
-        **shared,
-    ).guarded
-    assert guarded is not None
-    return guarded
+        candidate_ranks=candidate_ranks if fixed_basis is None else (),
+        reports=reports,
+        lambdas=lambdas,
+        stack_lambdas=stack_lambdas,
+        window=window,
+        n_folds=n_folds,
+        fold_seed=fold_seed,
+        clean_guard_tol=clean_guard_tol,
+        chunk_items=chunk_items,
+        layer_chunk=layer_chunk,
+        device=device,
+        standardizer=standardizer,
+        fold_standardizers=fold_standardizers,
+        train_last=train_last,
+        train_mean=train_mean,
+    )
+    return suite.guarded or suite.ablations["fixed"]
