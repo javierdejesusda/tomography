@@ -1285,11 +1285,11 @@ Deviations: none at the time of writing.
     parameters bit-identical (`29.5 s` vs `36.4 s`).
   - Augmented draw 0, all `AUG_READERS`: `N = 64` `797.2 s` (L4 at `4470c4a4`:
     `627.4 s`); `N = 256` `2,087.6 s` (L4: `2,716.7 s`), with `17` major page
-    faults against `1,099,139` on the L4. Peak at `N = 256`: `37.3 GiB` GPU
+    faults against `1,099,139` on the L4. Peak at `N = 256`: `36.5 GiB` GPU
     memory reserved, `53.7 GiB` RSS.
   - Disk: `490 MB/s` cold, `4,145 MB/s` from the page cache; `251 GB` RAM and
     `2.2 TB` free disk, both shared.
-  - `qwen3-1.7b`, `N = 64` augmented draw 0: `1,106.0 s`, `31.3 GiB` GPU
+  - `qwen3-1.7b`, `N = 64` augmented draw 0: `1,106.0 s`, `30.6 GiB` GPU
     memory reserved, `55.9 GiB` RSS (for the Stage B estimate).
 - **Settings of both runs:** `TOMOGRAPHY_PROBE_DEVICE_CACHE_BYTES = 30 GiB`,
   `TOMOGRAPHY_PROBE_HOST_CACHE_BYTES = 32 GiB`,
