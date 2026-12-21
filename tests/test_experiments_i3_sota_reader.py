@@ -2348,15 +2348,15 @@ _VOLATILE_KEYS = frozenset(
 )
 
 
-def _strip_volatile(value: Any) -> Any:
+def _strip_volatile(value: Any, ignore: frozenset[str] = frozenset()) -> Any:
     if isinstance(value, dict):
         return {
-            key: _strip_volatile(item)
+            key: _strip_volatile(item, ignore)
             for key, item in value.items()
-            if key not in _VOLATILE_KEYS
+            if key not in _VOLATILE_KEYS and key not in ignore
         }
     if isinstance(value, list):
-        return [_strip_volatile(item) for item in value]
+        return [_strip_volatile(item, ignore) for item in value]
     return value
 
 
@@ -2368,7 +2368,9 @@ def _output_files(run_path: Path) -> list[Path]:
     )
 
 
-def _assert_same_outputs(expected: Path, actual: Path) -> tuple[int, int]:
+def _assert_same_outputs(
+    expected: Path, actual: Path, ignore: frozenset[str] = frozenset()
+) -> tuple[int, int]:
     files = _output_files(expected)
     assert files == _output_files(actual)
     n_arrays = 0
@@ -2376,7 +2378,9 @@ def _assert_same_outputs(expected: Path, actual: Path) -> tuple[int, int]:
         if rel.suffix == ".json":
             want = json.loads((expected / rel).read_text("utf-8"))
             got = json.loads((actual / rel).read_text("utf-8"))
-            assert _strip_volatile(got) == _strip_volatile(want), rel
+            assert _strip_volatile(got, ignore) == _strip_volatile(
+                want, ignore
+            ), rel
             continue
         assert rel.suffix == ".npz", rel
         with (
@@ -4036,3 +4040,270 @@ def test_fit_recomputes_missing_controls_unit_without_refitting_draws(
     assert not (run_path / "resume" / "units").exists()
     _assert_same_outputs(baseline.path, resumed.path)
     _assert_same_key_order(baseline.path, resumed.path)
+
+
+def test_fit_host_tier_matches_per_epoch_reload_end_to_end(
+    tiny_qwen3_long: LoadedModel,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sources = _synthetic_sources()
+    _patch_fast_i3(tiny_qwen3_long, sources, monkeypatch)
+    monkeypatch.setattr(i3, "TASKS", ("sentiment",))
+    # One epoch would request each chunk once, so nothing could be replayed.
+    monkeypatch.setattr(i3, "NEURAL_EPOCHS", 2)
+    monkeypatch.setattr(sc, "PROBE_CHUNK_CACHE_BYTES", 0)
+    rebuilds = 0
+    orig_rebuild = sc._EpochChunkCache._rebuild
+
+    def counting_rebuild(
+        self: sc._EpochChunkCache, key: tuple[int, int]
+    ) -> sc.ChunkTensors:
+        nonlocal rebuilds
+        rebuilds += 1
+        return orig_rebuild(self, key)
+
+    monkeypatch.setattr(sc._EpochChunkCache, "_rebuild", counting_rebuild)
+    cfg = _resume_cfg("host-tier")
+
+    monkeypatch.setattr(sc, "PROBE_HOST_CACHE_BYTES", 0)
+    reloaded = _resume_run(cfg, tmp_path / "reload")
+    assert rebuilds == 0
+
+    monkeypatch.setattr(sc, "PROBE_HOST_CACHE_BYTES", 1 << 30)
+    hosted = _resume_run(cfg, tmp_path / "hosted")
+    assert rebuilds > 0
+
+    n_files, n_arrays = _assert_same_outputs(reloaded.path, hosted.path)
+    assert n_files >= 4
+    assert n_arrays > 0
+    _assert_same_key_order(reloaded.path, hosted.path)
+
+
+@pytest.mark.parametrize(
+    "env",
+    [
+        "TOMOGRAPHY_PROBE_HOST_CACHE_BYTES",
+        "TOMOGRAPHY_PROBE_DEVICE_CACHE_BYTES",
+        "TOMOGRAPHY_I3_MAX_AUG_CACHE_BYTES",
+    ],
+)
+def test_fit_stage_rejects_invalid_cache_env_before_loading_model(
+    env: str,
+    tiny_qwen3: LoadedModel,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _patch_fast_i3(tiny_qwen3, _synthetic_sources(), monkeypatch)
+    load_called = False
+
+    def spy_load(key: str, **kwargs: Any) -> LoadedModel:
+        nonlocal load_called
+        load_called = True
+        return wrap_model(
+            tiny_qwen3.model, tiny_qwen3.tokenizer, checkpoint=MODELS[key]
+        )
+
+    monkeypatch.setattr(i3, "load_reader_model", spy_load)
+    monkeypatch.setenv(env, "lots")
+    cfg = i3.Config(
+        stage="fit",
+        model="qwen3-0.6b-base",
+        go="bad-host-env",
+        fit_device="cpu",
+    )
+    rdir = RunDir.create(cfg, out_root=tmp_path)
+    rdir._meta["git_dirty"] = False
+    with pytest.raises(ValueError, match=env):
+        i3.run(cfg, rdir)
+    assert not load_called
+
+
+def test_monolithic_ema_replay_matches_memmap_bit_exactly(
+    tiny_qwen3_long: LoadedModel,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sources = _synthetic_sources()
+    _patch_fast_i3(tiny_qwen3_long, sources, monkeypatch)
+    monkeypatch.setattr(i3, "TASKS", ("sentiment",))
+    monkeypatch.setattr(i3, "NEURAL_EPOCHS", 2)
+    # No device or host tier: every chunk of every epoch is replayed.
+    monkeypatch.setattr(sc, "PROBE_CHUNK_CACHE_BYTES", 0)
+    monkeypatch.setattr(i3, "EMA_HOST_CACHE_BYTES", 0)
+    calls = 0
+    starts: set[int] = set()
+    orig_call = i3._EmaStreamLoader.__call__
+
+    def counting_call(
+        self: i3._EmaStreamLoader, start: int, end: int
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        nonlocal calls
+        calls += 1
+        starts.add(start)
+        return orig_call(self, start, end)
+
+    monkeypatch.setattr(i3._EmaStreamLoader, "__call__", counting_call)
+    cfg = _resume_cfg("ema-source")
+    assert i3.EMA_SOURCE_ENV == "TOMOGRAPHY_I3_EMA_SOURCE"
+
+    monkeypatch.delenv(i3.EMA_SOURCE_ENV, raising=False)
+    memmap = _resume_run(cfg, tmp_path / "memmap")
+    assert calls == 0
+    monkeypatch.setenv(i3.EMA_SOURCE_ENV, "replay")
+    replay = _resume_run(cfg, tmp_path / "replay")
+    assert calls > 0
+    # Several chunks per epoch, so replayed batches cross chunk boundaries.
+    assert len(starts) > 1, starts
+
+    for run, want in ((memmap, "memmap"), (replay, "replay")):
+        checks = run.read_json("checks")
+        assert isinstance(checks, dict)
+        modes = checks["sentiment"]["aug_cache_modes"]
+        assert modes
+        assert all(m["mode"] == "monolithic" for m in modes)
+        assert all(m["ema_source"] == want for m in modes)
+    n_files, n_arrays = _assert_same_outputs(
+        memmap.path, replay.path, ignore=frozenset({"ema_source"})
+    )
+    assert n_files >= 4
+    assert n_arrays > 0
+
+
+def test_monolithic_ema_replay_frees_its_loader_before_later_readers(
+    tiny_qwen3_long: LoadedModel,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _patch_fast_i3(tiny_qwen3_long, _synthetic_sources(), monkeypatch)
+    monkeypatch.setattr(i3, "TASKS", ("sentiment",))
+    loaders: list[i3._EmaStreamLoader] = []
+    orig_make = i3._make_ema_stream_loader
+
+    def spy_make(*args: Any, **kwargs: Any) -> i3._EmaStreamLoader:
+        loader = orig_make(*args, **kwargs)
+        loaders.append(loader)
+        return loader
+
+    monkeypatch.setattr(i3, "_make_ema_stream_loader", spy_make)
+    # Readers the suite fits after `ema_max_aug`; each would otherwise run
+    # beside the loader's host cache (up to `EMA_HOST_CACHE_BYTES`).
+    later = (
+        "fit_goodfire_rolling_max",
+        "fit_goodfire_cov_span",
+        "fit_far_efc",
+        "fit_care",
+    )
+    seen: list[tuple[str, bool]] = []
+
+    def spy_fit(name: str) -> Callable[..., Any]:
+        orig = getattr(sc, name)
+
+        def wrapper(*args: Any, **kwargs: Any) -> Any:
+            if loaders:
+                seen.append((name, any(not ld._closed for ld in loaders)))
+            return orig(*args, **kwargs)
+
+        return wrapper
+
+    for name in later:
+        monkeypatch.setattr(sc, name, spy_fit(name))
+    monkeypatch.setenv(i3.EMA_SOURCE_ENV, "replay")
+    _resume_run(_resume_cfg("ema-scope"), tmp_path / "replay")
+    assert loaders
+    assert {name for name, _ in seen} == set(later)
+    assert not [name for name, still_open in seen if still_open], seen
+    assert all(ld._closed for ld in loaders)
+
+
+@pytest.mark.parametrize(
+    ("raw", "batch_size", "match"),
+    [
+        ("mmap", 2, "TOMOGRAPHY_I3_EMA_SOURCE"),
+        ("replay", 3, "EMA_CHUNK"),
+    ],
+)
+def test_fit_stage_rejects_bad_ema_source_before_loading_model(
+    raw: str,
+    batch_size: int,
+    match: str,
+    tiny_qwen3: LoadedModel,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _patch_fast_i3(tiny_qwen3, _synthetic_sources(), monkeypatch)
+    load_called = False
+
+    def spy_load(key: str, **kwargs: Any) -> LoadedModel:
+        nonlocal load_called
+        load_called = True
+        return wrap_model(
+            tiny_qwen3.model, tiny_qwen3.tokenizer, checkpoint=MODELS[key]
+        )
+
+    monkeypatch.setattr(i3, "load_reader_model", spy_load)
+    monkeypatch.setenv("TOMOGRAPHY_I3_EMA_SOURCE", raw)
+    cfg = i3.Config(
+        stage="fit",
+        model="qwen3-0.6b-base",
+        go="bad-ema-source",
+        batch_size=batch_size,
+        fit_device="cpu",
+    )
+    rdir = RunDir.create(cfg, out_root=tmp_path)
+    rdir._meta["git_dirty"] = False
+    with pytest.raises(ValueError, match=match):
+        i3.run(cfg, rdir)
+    assert not load_called
+
+
+def test_max_aug_cache_env_overrides_constant(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    env = i3.MAX_AUG_CACHE_ENV
+    assert env == "TOMOGRAPHY_I3_MAX_AUG_CACHE_BYTES"
+    monkeypatch.delenv(env, raising=False)
+    monkeypatch.setattr(i3, "MAX_AUG_CACHE_BYTES", None)
+    assert i3._max_aug_cache_bytes() is None
+    monkeypatch.setattr(i3, "MAX_AUG_CACHE_BYTES", 5)
+    assert i3._max_aug_cache_bytes() == 5
+    monkeypatch.setenv(env, " ")
+    assert i3._max_aug_cache_bytes() == 5
+    monkeypatch.setenv(env, "7")
+    assert i3._max_aug_cache_bytes() == 7
+    monkeypatch.setattr(i3, "MAX_AUG_CACHE_BYTES", None)
+    assert i3._max_aug_cache_bytes() == 7
+    monkeypatch.setenv(env, "-7")
+    with pytest.raises(ValueError, match=env):
+        i3._max_aug_cache_bytes()
+
+
+def test_max_aug_cache_env_cap_shards_the_aug_draw(
+    tiny_qwen3_long: LoadedModel,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _patch_fast_i3(tiny_qwen3_long, _synthetic_sources(), monkeypatch)
+    monkeypatch.setattr(i3, "TASKS", ("truth_universal",))
+    monkeypatch.setattr(i3, "REGIMES", ("regime2",))
+    monkeypatch.setattr(i3, "CLEAN_READERS", ("l2_lr",))
+    monkeypatch.setattr(i3, "AUG_READERS", ("l2_lr_aug",))
+    monkeypatch.setattr(i3, "MAX_AUG_CACHE_BYTES", None)
+    monkeypatch.setenv(i3.MAX_AUG_CACHE_ENV, "1")
+    cfg = i3.Config(
+        stage="fit",
+        model="qwen3-0.6b-base",
+        go="env-cap",
+        batch_size=8,
+        fit_device="cpu",
+    )
+    rdir = RunDir.create(cfg, out_root=tmp_path)
+    rdir._meta["git_dirty"] = False
+    rdir._meta["git_sha"] = "deadbeef"
+    i3.run(cfg, rdir)
+    checks = rdir.read_json("checks")
+    assert isinstance(checks, dict)
+    modes = checks["truth_universal"]["aug_cache_modes"]
+    assert modes
+    assert all(m["mode"] == "sharded" for m in modes)
+    assert all(m["budget_bytes"] == 1 for m in modes)

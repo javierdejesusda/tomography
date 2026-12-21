@@ -23,15 +23,18 @@ from collections.abc import Iterable
 from collections.abc import Mapping
 from collections.abc import Sequence
 from contextlib import ExitStack
+from contextlib import nullcontext
 from contextlib import suppress
 from dataclasses import dataclass
 from dataclasses import replace
 import datetime
 import errno
+from functools import partial
 import gc
 import hashlib
 import io
 import json
+import os
 from pathlib import Path
 import re
 import shutil
@@ -113,8 +116,22 @@ TOKEN_BATCH = 256
 TEST_SCORE_CHUNK = 256
 DISK_RESERVE_BYTES = 2 * 1024**3
 EMA_HOST_CACHE_BYTES = 20 * 1024**3
+# Where a monolithic aug draw's `ema_max_aug` reads its training chunks:
+# "memmap" (default) re-reads the extracted memmap every epoch; "replay"
+# re-runs `loaded.decoder` on the same right-padded `batch_size` prompt
+# batches that extraction used (`_EmaStreamLoader`, as sharded draws
+# always do), which beats a disk slower than the GPU. Replay equals the
+# memmap bit for bit only where the decoder forward is deterministic: it
+# is tested on CPU, and a GPU type needs a parity check before use.
+EMA_SOURCE_ENV = "TOMOGRAPHY_I3_EMA_SOURCE"
+EmaSource = Literal["memmap", "replay"]
 _EMA_PINNED_MAX_ELEMS = (512 * 1024**2) // 4
 MAX_AUG_CACHE_BYTES: int | None = None
+# A non-empty `MAX_AUG_CACHE_ENV` environment variable (whole bytes) caps
+# the aug training memmap per machine instead, e.g. on a shared disk or
+# with two runs on one host; larger draws then run layer-sharded, as on
+# a small disk. Each draw's `aug_cache_mode` record keeps the budget used.
+MAX_AUG_CACHE_ENV = "TOMOGRAPHY_I3_MAX_AUG_CACHE_BYTES"
 ANALYSIS_RESAMPLES = srs.N_RESAMPLES
 NEURAL_EPOCHS: int | None = None
 MLP_EPOCHS_ABLATION = tr.MLP_EPOCHS
@@ -2192,6 +2209,49 @@ def _neural_epochs(default_epochs: int) -> int:
     return NEURAL_EPOCHS
 
 
+def _max_aug_cache_bytes() -> int | None:
+    """Returns the aug memmap byte cap, or None for the free disk alone.
+
+    Returns:
+        The `MAX_AUG_CACHE_ENV` override when set, else
+        `MAX_AUG_CACHE_BYTES`.
+
+    Raises:
+        ValueError: If the environment override is malformed.
+    """
+    env = sc.env_bytes(MAX_AUG_CACHE_ENV)
+    return env if env is not None else MAX_AUG_CACHE_BYTES
+
+
+def _ema_source(batch_size: int) -> EmaSource:
+    """Returns the monolithic `ema_max_aug` chunk source set by the operator.
+
+    Args:
+        batch_size: Prompts per extraction forward pass.
+
+    Returns:
+        `"replay"` when `EMA_SOURCE_ENV` says so, else `"memmap"`.
+
+    Raises:
+        ValueError: If the variable holds another value, or replay is asked
+            for while `sc.EMA_CHUNK` is not a multiple of `batch_size` (the
+            replayed batches would then differ from the extracted ones).
+    """
+    raw = os.environ.get(EMA_SOURCE_ENV, "").strip()
+    if raw in ("", "memmap"):
+        return "memmap"
+    if raw != "replay":
+        raise ValueError(
+            f"{EMA_SOURCE_ENV} must be 'memmap' or 'replay', got {raw!r}"
+        )
+    if batch_size < 1 or sc.EMA_CHUNK % batch_size != 0:
+        raise ValueError(
+            f"{EMA_SOURCE_ENV}=replay needs EMA_CHUNK ({sc.EMA_CHUNK}) to be "
+            f"a multiple of batch_size, got {batch_size}"
+        )
+    return "replay"
+
+
 def _make_dmlt_scorer(fit: dmlt.DMLTOrthFit) -> SeqScorer:
     """Returns a detached lightweight scorer folding standardizer and basis."""
     n_layers = int(fit.layer_weights.shape[0])
@@ -3575,10 +3635,9 @@ def _fit_aug_suite_sharded(
         avail_ema = _available_cache_bytes(
             tmp_dir, reserve_bytes=2 * DISK_RESERVE_BYTES
         )
+        max_aug = _max_aug_cache_bytes()
         ema_disk_budget = (
-            avail_ema
-            if MAX_AUG_CACHE_BYTES is None
-            else min(avail_ema, MAX_AUG_CACHE_BYTES)
+            avail_ema if max_aug is None else min(avail_ema, max_aug)
         )
         with _make_ema_stream_loader(
             loaded,
@@ -3849,6 +3908,7 @@ def _fit_comparator_suite(
     fold_seed: int,
     device: str,
     shared: _ArmFitCache | None = None,
+    ema_loader_factory: Callable[[], _EmaStreamLoader] | None = None,
 ) -> tuple[
     dict[str, tuple[Float64Array, list[Float64Array], dict[str, Any]]],
     dict[str, tuple[Float64Array, LayerSpan]],
@@ -3858,7 +3918,11 @@ def _fit_comparator_suite(
 
     Every reader receives the standardizers (and DMLT token arrays) of
     `shared`, built here when None. The token arrays are released after the
-    last DMLT fit.
+    last DMLT fit. When `ema_loader_factory` is given, `ema_max` trains on
+    the chunks of the loader it returns (unstandardized, as
+    `sc.fit_ema_max` streams them), else on `train_seqs`. The loader is
+    opened for that fit alone and closed before the next reader starts, so
+    its host cache never sits beside theirs.
 
     Raises:
         ValueError: If the clean suite (`suffix == ""`) gets
@@ -4318,10 +4382,14 @@ def _fit_comparator_suite(
                 ),
             )
         if f"ema_max{suffix}" in wanted:
-            _record_comp(
-                f"ema_max{suffix}",
-                sc.fit_ema_max(
-                    train_seqs,
+            ema_cm = (
+                ema_loader_factory()
+                if ema_loader_factory is not None
+                else nullcontext()
+            )
+            with ema_cm as ema_loader:
+                ema_fit = sc.fit_ema_max(
+                    None if ema_loader is not None else train_seqs,
                     labels,
                     select_seqs,
                     select_labels,
@@ -4333,8 +4401,9 @@ def _fit_comparator_suite(
                     seed=seed,
                     device=device,
                     epochs=_neural_epochs(50),
-                ),
-            )
+                    train_chunk_loader=ema_loader,
+                )
+            _record_comp(f"ema_max{suffix}", ema_fit)
         if f"goodfire_rolling_max{suffix}" in wanted:
             _record_comp(
                 f"goodfire_rolling_max{suffix}",
@@ -6070,10 +6139,13 @@ def _fit_stage(run_dir: RunDir, config: Config, cuda: str | None) -> None:
             "regime2 must be the final active regime so Phase 1 caches can "
             f"be released safely, got {active_regimes!r}"
         )
-    if MAX_AUG_CACHE_BYTES is not None and MAX_AUG_CACHE_BYTES < 0:
-        raise ValueError(
-            f"MAX_AUG_CACHE_BYTES must be >= 0, got {MAX_AUG_CACHE_BYTES}"
-        )
+    max_aug = _max_aug_cache_bytes()
+    if max_aug is not None and max_aug < 0:
+        raise ValueError(f"MAX_AUG_CACHE_BYTES must be >= 0, got {max_aug}")
+    # Fails fast on malformed operator overrides, before any model loads.
+    sc.host_cache_budget()
+    sc.device_cache_budget()
+    ema_source = _ema_source(config.batch_size)
     if not is_pilot:
         unknown_aug = sorted(set(AUG_READERS) - _KNOWN_AUG_READERS)
         if unknown_aug:
@@ -7054,10 +7126,8 @@ def _fit_stage(run_dir: RunDir, config: Config, cuda: str | None) -> None:
                                         )
                                         budget_bytes = (
                                             avail_bytes
-                                            if MAX_AUG_CACHE_BYTES is None
-                                            else min(
-                                                avail_bytes, MAX_AUG_CACHE_BYTES
-                                            )
+                                            if max_aug is None
+                                            else min(avail_bytes, max_aug)
                                         )
                                         if tr_aug_bytes <= budget_bytes:
                                             aug_mode_rec: dict[str, Any] = {
@@ -7073,6 +7143,7 @@ def _fit_stage(run_dir: RunDir, config: Config, cuda: str | None) -> None:
                                                 "budget_bytes": int(
                                                     budget_bytes
                                                 ),
+                                                "ema_source": ema_source,
                                             }
                                             tr_aug_path = (
                                                 tmp_dir / "tr_aug_draw.dat"
@@ -7083,6 +7154,17 @@ def _fit_stage(run_dir: RunDir, config: Config, cuda: str | None) -> None:
                                             tr_aug_seqs: (
                                                 TokenSequences | None
                                             ) = None
+                                            ema_factory = (
+                                                partial(
+                                                    _make_ema_stream_loader,
+                                                    loaded,
+                                                    rendered_aug,
+                                                    batch_size=config.batch_size,
+                                                    host_cache_bytes=EMA_HOST_CACHE_BYTES,
+                                                )
+                                                if ema_source == "replay"
+                                                else None
+                                            )
                                             try:
                                                 tr_aug_ext = extract_prompts(
                                                     loaded,
@@ -7130,6 +7212,7 @@ def _fit_stage(run_dir: RunDir, config: Config, cuda: str | None) -> None:
                                                     seed=d_seed + 17,
                                                     fold_seed=f_seed,
                                                     device=device,
+                                                    ema_loader_factory=ema_factory,
                                                 )
                                             finally:
                                                 tr_aug_seqs = None
@@ -7165,6 +7248,7 @@ def _fit_stage(run_dir: RunDir, config: Config, cuda: str | None) -> None:
                                                 "budget_bytes": int(
                                                     budget_bytes
                                                 ),
+                                                "ema_source": "replay",
                                             }
                                             (
                                                 aug_res,

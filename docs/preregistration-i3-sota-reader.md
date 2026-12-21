@@ -1150,6 +1150,99 @@ Deviations: none at the time of writing.
     proceeds sequentially (`qwen3-0.6b` first, then `qwen3-0.6b-base`) using
     the Option A multi-session unit-carryover harness (`colab-tomography-i3-stagea-v2`).
 
+### 2026-12-21 - N = 2048 augmented-draw I/O: host RAM chunk tier, optional EMA decoder replay, and per-machine budgets
+
+- **Results seen at time of entry:** zero Stage A-D test-block, OOD anchor, or
+  hypothesis-test results. The diagnosis read only telemetry and unit metadata
+  of the running `qwen3-0.6b` Stage A fit (`gpu_mem.csv`, `job.log`,
+  `harness.log`, and the `aug_cache_mode` record of the carried
+  `aug_regime2_n2048_d0` unit), never scores. No GPU was used.
+- **Why:** the `qwen3-0.6b` `sentiment` `regime2` `N = 2048` draw 0 took
+  `22.3 h` on the L4 (projection at `4470c4a4`: `~6.0 h`). Its monolithic
+  training memmap is `211.25 GB` on a `52 GiB` VM, so `ema_max_aug` (`50`
+  epochs over all `28` layers, `~9.5 h` at `~5%` GPU) and `far_efc_aug` (`6`
+  layers x `3` penalties x `50` epochs, `~5.5 h` at `~6%` GPU) re-read it from
+  disk on every sweep at `~290 MB/s`; a cyclic scan larger than the page cache
+  gets almost no cache hits. At `N <= 256` the memmap fit in the page cache,
+  which is why the earlier projection missed this.
+- **Commits on `feat/i3-n2048-opt-parallel` (base `main` @ `89de50ba`):**
+  - `124382f0`: `_EpochChunkCache` gains a host RAM tier. A chunk that misses
+    the device budget keeps its standardized valid rows `x[mask]`, mask, and
+    lengths in host RAM and is rebuilt as `zeros` plus one masked copy, stored
+    only after every padding entry is checked to be `+0.0`, so a rebuild is
+    bit-identical to a fresh load. Budget: `0.4` of the RAM limit (the lower of
+    physical RAM and the container's cgroup memory limit), capped at
+    `32 GiB`; the operational environment variable
+    `TOMOGRAPHY_PROBE_HOST_CACHE_BYTES` overrides it (`0` disables the tier).
+    The tier is off for streamed EMA training, which has its own.
+  - `68199e61`: `TOMOGRAPHY_I3_EMA_SOURCE=replay` (default `memmap`) trains a
+    monolithic draw's `ema_max_aug` from `_EmaStreamLoader`, the decoder-replay
+    path every sharded draw already uses, on the same right-padded
+    `batch_size` prompt batches as extraction (required: `EMA_CHUNK` is a
+    multiple of `batch_size`). Each draw's `aug_cache_mode` record now names
+    its `ema_source` (`replay` for sharded draws).
+  - `38ac2bb3`: `TOMOGRAPHY_PROBE_DEVICE_CACHE_BYTES` overrides the `12 GiB`
+    device tier (the selection cache takes what the train cache's own budget
+    leaves), and `TOMOGRAPHY_I3_MAX_AUG_CACHE_BYTES` overrides
+    `MAX_AUG_CACHE_BYTES`, so a shared disk can cap the training memmap and
+    larger draws run layer-sharded, as the adaptive design already does on a
+    small disk. The fit stage validates every override before loading a
+    model.
+  - No analysis-plan, model, prompt, split, draw, hyperparameter, dtype,
+    selector, or metric change; no new `Config` field; `_check_marker_identity`
+    and `_check_analysis_inputs` unchanged. The environment variables are
+    operational and absent from the run config: cache budgets never change an
+    output bit; the EMA source and the disk cap can change float32 rounding on
+    a GPU only where decoder replay differs from extraction, so one checkpoint
+    (and both checkpoints of a paired stage) must keep one setting, which the
+    per-draw `aug_cache_mode` records make auditable.
+- **Equivalence evidence (CPU, `dev` box):** exact-equality tests for the host
+  tier (byte-level rebuilds in float32 and float64 including a `-0.0` payload
+  entry; chunks whose padding is not `+0.0` are never stored; partial budgets
+  after the device tier; all six chunked torch readers and EMA-Max with the
+  tier on vs off; an end-to-end `stage=fit` run with the tier on vs off,
+  every output byte-identical); an end-to-end `stage=fit` run with
+  `ema_source = replay` vs `memmap` over several chunks per epoch, every
+  output byte-identical apart from the `ema_source` record, and the replay
+  loader closed before any later reader starts; budget, cgroup, and
+  environment parsing tests; fail-fast tests for malformed overrides.
+  `125 passed` in `tests/test_reading_sota_comparators.py` and
+  `tests/test_experiments_i3_sota_reader.py` at the merged head; `ruff check`,
+  `ruff format --check`, and `mypy src` clean.
+- **Code review:** a cross-family review (Gemini 4 Neon, which re-ran the
+  tests on `dev` and probed edge cases there) and a separate code review of
+  `124382f0..38ac2bb3` found nothing that changes an output bit under any
+  budget or disk cap, and confirmed that replay equals memmap on CPU. Fixed
+  after review, each output-neutral and test-first:
+  - `81c8ca9f`: the replay loader is opened only around `ema_max_aug`, so
+    its host cache (up to `EMA_HOST_CACHE_BYTES`) no longer sits beside the
+    host tiers of the readers fitted after it (`goodfire_*`, `far_efc_aug`,
+    `care`), as in the sharded path.
+  - `d0b0e5b7`: the RAM limit also reads the memory limit of the process's
+    own cgroup and its ancestors (a host without a cgroup namespace), and
+    the host tier never re-scans a chunk it refused.
+  - `8366d13b`: the tests clear the operational environment variables, which
+    would otherwise beat the constants the tests patch.
+  - `ad901eee`: a host-tier store checks and gathers a host copy of the
+    chunk, so it needs no extra device memory, and on a CPU run the device
+    tier (also in host RAM) counts against the host budget.
+  - A cleanup pass then sized each store from its mask before any copy off
+    the device. A cross-family re-check of the first three fixes found no
+    bug and re-ran the tests on `dev`.
+  - Kept as is: on CPU a host-tier rebuild returns the stored mask and
+    lengths, as the device tier already returns its stored tensors (callers
+    never mutate them).
+- **Open before any use on a GPU:** replay vs memmap equality on CUDA (L4,
+  and `sm_75` on the Columbia RTX 8000) and L4 peak RSS with the host tier
+  (`17.2 GiB` was the `c3d1f916` test-pass peak) need short preflights, each
+  with explicit user approval. Until then `ema_source` stays `memmap`.
+- **Projected effect (L4, not measured):** per `sentiment` `N = 2048` draw
+  `~16.5-17.5 h` with the host tier and `~12.8-14 h` with replay as well (vs
+  `22.3 h`). For `qwen3-1.7b` and `qwen3-4b`, `ema_max_aug` at `N = 2048`
+  reads `~450 GB` or `~728 GB` per epoch, `~22 h` or `~35 h` per draw at
+  `290 MB/s`; decoder replay is slower than the memmap at those model sizes,
+  so disk read throughput decides Stage B-D wall time.
+
 ## 10. Compute plan and GPU approval gate
 
 - All GPU runs execute on Colab using the Google AI Ultra account compute

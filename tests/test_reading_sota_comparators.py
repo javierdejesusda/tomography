@@ -1,5 +1,7 @@
+from collections import Counter
 from collections.abc import Callable
 from collections.abc import Sequence
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -32,6 +34,18 @@ from tomography.reading.sota_comparators import fit_tfidf_control
 from tomography.reading.sota_comparators import sym_matrix_sqrt
 from tomography.reading.sota_comparators import tail_false_positive_rate
 from tomography.reading.sota_comparators import true_positive_rate_at_threshold
+
+_GIB = 1024**3
+
+
+@pytest.fixture(autouse=True)
+def _no_host_tier(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Turns the host RAM chunk tier off unless a test turns it on.
+
+    Its default budget follows the machine's RAM, so the reload-count tests
+    written for the device tier alone keep their meaning only without it.
+    """
+    monkeypatch.setattr(sota_comparators, "PROBE_HOST_CACHE_BYTES", 0)
 
 
 def _make_synthetic_dataset(
@@ -2567,3 +2581,527 @@ def test_precomputed_anchor_lr_matches_exact_across_anchor_readers(
         assert got.layer_weights is not None
         assert ref.layer_weights is not None
         assert np.array_equal(got.layer_weights, ref.layer_weights)
+
+
+def _host_tier_bytes(chunk: sota_comparators.ChunkTensors) -> int:
+    """Returns the host-tier footprint of one zero-padded chunk."""
+    x, m, lengths = chunk
+    return int(x[m].nbytes + m.nbytes + lengths.nbytes)
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+def test_epoch_chunk_cache_host_tier_rebuilds_zero_padded_chunks_exactly(
+    dtype: torch.dtype,
+) -> None:
+    mask = torch.tensor([[True, True, False], [True, False, False]])
+    lengths = torch.tensor([2, 1], dtype=torch.int64)
+    x = torch.randn((2, 3, 4), generator=torch.Generator().manual_seed(3))
+    x = x.to(dtype).masked_fill(~mask.unsqueeze(-1), 0.0)
+    x[0, 1, 2] = -0.0
+    calls = 0
+
+    def loader(start: int, end: int) -> sota_comparators.ChunkTensors:
+        nonlocal calls
+        calls += 1
+        assert (start, end) == (0, 2)
+        return x.clone(), mask.clone(), lengths.clone()
+
+    cache = sota_comparators._EpochChunkCache(
+        loader, budget=0, host_budget=1 << 20
+    )
+    outs = [cache(0, 2) for _ in range(3)]
+    assert calls == 1
+    assert cache.used_bytes == 0
+    assert cache.host_used_bytes == _host_tier_bytes((x, mask, lengths))
+    for got_x, got_m, got_l in outs:
+        assert got_x.dtype == dtype
+        assert torch.equal(got_x.view(torch.uint8), x.view(torch.uint8))
+        assert torch.equal(got_m, mask)
+        assert torch.equal(got_l, lengths)
+    assert outs[1][0] is not outs[2][0]
+
+
+@pytest.mark.parametrize("pad_value", [1.0, -0.0])
+def test_epoch_chunk_cache_host_tier_skips_chunks_without_plus_zero_padding(
+    pad_value: float,
+) -> None:
+    mask = torch.tensor([[True, False], [True, True]])
+    lengths = torch.tensor([1, 2], dtype=torch.int64)
+    x = torch.ones((2, 2, 3), dtype=torch.float32)
+    x[0, 1, :] = pad_value
+    calls = 0
+
+    def loader(start: int, end: int) -> sota_comparators.ChunkTensors:
+        nonlocal calls
+        calls += 1
+        return x.clone(), mask.clone(), lengths.clone()
+
+    cache = sota_comparators._EpochChunkCache(
+        loader, budget=0, host_budget=1 << 20
+    )
+    for _ in range(3):
+        got_x, _, _ = cache(0, 2)
+        assert torch.equal(got_x.view(torch.uint8), x.view(torch.uint8))
+    assert calls == 3
+    assert cache.host_used_bytes == 0
+
+
+def test_epoch_chunk_cache_host_tier_checks_each_chunk_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    mask = torch.tensor([[True, True, False], [True, False, False]])
+    lengths = torch.tensor([2, 1], dtype=torch.int64)
+    base = torch.randn((2, 3, 4), generator=torch.Generator().manual_seed(5))
+    good = base.masked_fill(~mask.unsqueeze(-1), 0.0)
+    bad_pad = good.clone()
+    bad_pad[1, 2, :] = 1.0
+    # Requested in this order: refused for its padding, stored, refused
+    # for its size.
+    chunks = {
+        (0, 2): bad_pad,
+        (2, 4): good,
+        (4, 6): good + 1.0 * mask[..., None],
+    }
+    loads: Counter[tuple[int, int]] = Counter()
+
+    def loader(start: int, end: int) -> sota_comparators.ChunkTensors:
+        loads[(start, end)] += 1
+        return chunks[(start, end)].clone(), mask.clone(), lengths.clone()
+
+    scans = 0
+    orig_scan = sota_comparators._plus_zero_padded
+
+    def counting_scan(x: torch.Tensor, m: torch.Tensor) -> bool:
+        nonlocal scans
+        scans += 1
+        return orig_scan(x, m)
+
+    monkeypatch.setattr(sota_comparators, "_plus_zero_padded", counting_scan)
+    # Room for one chunk only: the third passes the "tier full" check but
+    # not the size check.
+    one_chunk = _host_tier_bytes((good, mask, lengths))
+    cache = sota_comparators._EpochChunkCache(
+        loader, budget=0, host_budget=one_chunk + 1
+    )
+    epochs = 4
+    for _ in range(epochs):
+        for key, want in chunks.items():
+            got_x, got_m, got_l = cache(*key)
+            assert torch.equal(got_x.view(torch.uint8), want.view(torch.uint8))
+            assert torch.equal(got_m, mask)
+            assert torch.equal(got_l, lengths)
+    assert loads == {(0, 2): epochs, (2, 4): 1, (4, 6): epochs}
+    assert cache.host_used_bytes == one_chunk
+    # A chunk the tier refuses once is refused for good (the loader is
+    # deterministic and the tier never frees bytes), so it is never
+    # scanned again; one too large for the budget is never scanned at all.
+    assert scans == 2
+
+
+def test_host_tier_budget_counts_a_cpu_device_tier() -> None:
+    mask = torch.tensor([[True, True, False], [True, False, False]])
+    lengths = torch.tensor([2, 1], dtype=torch.int64)
+    x = torch.randn((2, 3, 4), generator=torch.Generator().manual_seed(7))
+    x = x.masked_fill(~mask.unsqueeze(-1), 0.0)
+
+    def loader(start: int, end: int) -> sota_comparators.ChunkTensors:
+        del start, end
+        return x.clone(), mask.clone(), lengths.clone()
+
+    full = sum(t.nbytes for t in (x, mask, lengths))
+    rows = _host_tier_bytes((x, mask, lengths))
+    # On CPU the "device" tier also sits in host RAM, so both tiers share
+    # the host budget: one full chunk plus one chunk of rows.
+    cache = sota_comparators._EpochChunkCache(
+        loader, budget=full, host_budget=full + rows
+    )
+    keys = [(0, 2), (2, 4), (4, 6), (6, 8)]
+    for _ in range(2):
+        for key in keys:
+            got_x, _, _ = cache(*key)
+            assert torch.equal(got_x.view(torch.uint8), x.view(torch.uint8))
+    assert cache.used_bytes == full
+    assert cache.host_used_bytes == rows
+    assert cache.used_bytes + cache.host_used_bytes <= full + rows
+
+
+def test_epoch_chunk_cache_host_tier_respects_budget_after_device_tier(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    epochs = 4
+    chunk_size = 3
+    tr_s, _, _, _, _, _, _, _ = _make_synthetic_dataset(
+        seed=53,
+        n_layers=2,
+        d_model=5,
+        n_train_pairs=5,
+        n_sel_pairs=2,
+        n_test_pairs=2,
+        min_len=2,
+        max_len=9,
+    )
+    dev = torch.device("cpu")
+    zero = torch.zeros(tr_s.d_model, dtype=torch.float32)
+    one = torch.tensor(1.0, dtype=torch.float32)
+    first_host = _host_tier_bytes(
+        sota_comparators._pad_single_layer_chunk(
+            tr_s, 1, 0, chunk_size, zero, one, dev
+        )
+    )
+
+    monkeypatch.setattr(sota_comparators, "PROBE_HOST_CACHE_BYTES", 1 << 30)
+    host_calls, host_params, _ = _train_spy_linear_probe(
+        0, monkeypatch, epochs=epochs, chunk_size=chunk_size
+    )
+    assert all(n == 1 for n in host_calls.values()), host_calls
+
+    monkeypatch.setattr(sota_comparators, "PROBE_HOST_CACHE_BYTES", first_host)
+    part_calls, part_params, _ = _train_spy_linear_probe(
+        0, monkeypatch, epochs=epochs, chunk_size=chunk_size
+    )
+    assert part_calls[(0, chunk_size)] == 1
+    assert all(
+        n == epochs for k, n in part_calls.items() if k != (0, chunk_size)
+    )
+
+    monkeypatch.setattr(sota_comparators, "PROBE_HOST_CACHE_BYTES", 0)
+    reload_calls, reload_params, first_bytes = _train_spy_linear_probe(
+        0, monkeypatch, epochs=epochs, chunk_size=chunk_size
+    )
+    assert all(n == epochs for n in reload_calls.values())
+
+    monkeypatch.setattr(sota_comparators, "PROBE_HOST_CACHE_BYTES", 1 << 30)
+    both_calls, both_params, _ = _train_spy_linear_probe(
+        first_bytes, monkeypatch, epochs=epochs, chunk_size=chunk_size
+    )
+    assert all(n == 1 for n in both_calls.values()), both_calls
+
+    for got in (host_params, part_params, both_params):
+        for a, b in zip(got, reload_params, strict=True):
+            assert torch.equal(a, b)
+
+
+def test_host_cache_budget_uses_override_or_capped_ram_fraction(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv(sota_comparators.PROBE_HOST_CACHE_ENV, raising=False)
+    monkeypatch.setattr(sota_comparators, "PROBE_HOST_CACHE_BYTES", None)
+    assert sota_comparators.PROBE_HOST_CACHE_RAM_FRACTION == 0.4
+    assert sota_comparators.PROBE_HOST_CACHE_MAX_BYTES == 32 * _GIB
+    l4_ram = 52 * _GIB
+    monkeypatch.setattr(sota_comparators, "_ram_limit_bytes", lambda: l4_ram)
+    assert sota_comparators.host_cache_budget() == int(l4_ram * 0.4)
+    shared_ram = 251 * _GIB
+    monkeypatch.setattr(
+        sota_comparators, "_ram_limit_bytes", lambda: shared_ram
+    )
+    assert sota_comparators.host_cache_budget() == 32 * _GIB
+    monkeypatch.setattr(sota_comparators, "_ram_limit_bytes", lambda: None)
+    assert sota_comparators.host_cache_budget() == 0
+    monkeypatch.setattr(sota_comparators, "PROBE_HOST_CACHE_BYTES", 123)
+    assert sota_comparators.host_cache_budget() == 123
+
+
+@pytest.mark.parametrize(
+    ("raw", "want"), [("0", 0), ("123", 123), (" 68719476736 ", 64 * _GIB)]
+)
+def test_host_cache_budget_env_override_wins(
+    raw: str, want: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert sota_comparators.PROBE_HOST_CACHE_ENV == (
+        "TOMOGRAPHY_PROBE_HOST_CACHE_BYTES"
+    )
+    monkeypatch.setattr(sota_comparators, "_ram_limit_bytes", lambda: 50 * _GIB)
+    monkeypatch.setenv(sota_comparators.PROBE_HOST_CACHE_ENV, raw)
+    for const in (None, 0, 7):
+        monkeypatch.setattr(sota_comparators, "PROBE_HOST_CACHE_BYTES", const)
+        assert sota_comparators.host_cache_budget() == want
+
+
+def test_host_cache_budget_treats_empty_env_as_unset(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(sota_comparators, "_ram_limit_bytes", lambda: 50 * _GIB)
+    monkeypatch.setenv(sota_comparators.PROBE_HOST_CACHE_ENV, " ")
+    monkeypatch.setattr(sota_comparators, "PROBE_HOST_CACHE_BYTES", None)
+    assert sota_comparators.host_cache_budget() == 20 * _GIB
+    monkeypatch.setattr(sota_comparators, "PROBE_HOST_CACHE_BYTES", 7)
+    assert sota_comparators.host_cache_budget() == 7
+
+
+@pytest.mark.parametrize("raw", ["abc", "-1", "1.5", "1e9", "32GiB"])
+def test_host_cache_budget_rejects_invalid_env_override(
+    raw: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(sota_comparators, "PROBE_HOST_CACHE_BYTES", None)
+    monkeypatch.setenv(sota_comparators.PROBE_HOST_CACHE_ENV, raw)
+    with pytest.raises(ValueError, match=sota_comparators.PROBE_HOST_CACHE_ENV):
+        sota_comparators.host_cache_budget()
+
+
+def test_ram_limit_bytes_takes_the_lower_of_physical_ram_and_cgroup_limit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    v2 = tmp_path / "memory.max"
+    v1 = tmp_path / "memory" / "memory.limit_in_bytes"
+    v1.parent.mkdir()
+    monkeypatch.setattr(sota_comparators, "_CGROUP_ROOT", tmp_path)
+    monkeypatch.setattr(
+        sota_comparators, "_PROC_SELF_CGROUP", tmp_path / "missing"
+    )
+    host = 251 * _GIB
+    monkeypatch.setattr(sota_comparators, "_physical_ram_bytes", lambda: host)
+    assert sota_comparators._ram_limit_bytes() == host
+    v2.write_text("max\n")
+    assert sota_comparators._ram_limit_bytes() == host
+    v2.write_text(f"{64 * _GIB}\n")
+    assert sota_comparators._ram_limit_bytes() == 64 * _GIB
+    v2.unlink()
+    v1.write_text("9223372036854771712\n")
+    assert sota_comparators._ram_limit_bytes() == host
+    v1.write_text(f"{48 * _GIB}\n")
+    assert sota_comparators._ram_limit_bytes() == 48 * _GIB
+    v1.write_text("garbage\n")
+    assert sota_comparators._ram_limit_bytes() == host
+    monkeypatch.setattr(sota_comparators, "_physical_ram_bytes", lambda: None)
+    assert sota_comparators._ram_limit_bytes() is None
+    v1.write_text(f"{48 * _GIB}\n")
+    assert sota_comparators._ram_limit_bytes() == 48 * _GIB
+
+
+def test_cgroup_limit_includes_the_process_cgroup_and_its_ancestors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "cgroup"
+    proc = tmp_path / "self_cgroup"
+    monkeypatch.setattr(sota_comparators, "_CGROUP_ROOT", root)
+    monkeypatch.setattr(sota_comparators, "_PROC_SELF_CGROUP", proc)
+    host = 251 * _GIB
+    monkeypatch.setattr(sota_comparators, "_physical_ram_bytes", lambda: host)
+    # cgroup v2 without a cgroup namespace (a systemd session or a job
+    # slice): the limit sits on the process's cgroup or an ancestor.
+    proc.write_text("0::/user.slice/user-1000.slice/session-7.scope\n")
+    session = root / "user.slice" / "user-1000.slice" / "session-7.scope"
+    session.mkdir(parents=True)
+    (session / "memory.max").write_text("max\n")
+    assert sota_comparators._ram_limit_bytes() == host
+    (root / "user.slice" / "memory.max").write_text(f"{64 * _GIB}\n")
+    assert sota_comparators._ram_limit_bytes() == 64 * _GIB
+    (session / "memory.max").write_text(f"{32 * _GIB}\n")
+    assert sota_comparators._ram_limit_bytes() == 32 * _GIB
+    # cgroup v1: the memory controller's own hierarchy.
+    proc.write_text("12:pids:/slurm/job_9\n7:cpuset,memory:/slurm/job_9\n")
+    job = root / "memory" / "slurm" / "job_9"
+    job.mkdir(parents=True)
+    (job / "memory.limit_in_bytes").write_text(f"{16 * _GIB}\n")
+    assert sota_comparators._ram_limit_bytes() == 16 * _GIB
+    # A path outside the cgroup namespace is never followed.
+    escaped = tmp_path / "outside"
+    escaped.mkdir()
+    (escaped / "memory.max").write_text(f"{1 * _GIB}\n")
+    proc.write_text("0::/../outside\n")
+    assert sota_comparators._ram_limit_bytes() == host
+    proc.write_bytes(b"\xff\xfe")
+    assert sota_comparators._ram_limit_bytes() == host
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "attention_probe",
+        "multimax",
+        "rolling_mean_attention",
+        "goodfire_cov_span",
+        "far_efc",
+        "ema_max",
+    ],
+)
+def test_reader_host_tier_is_bit_identical_and_loads_each_span_once(
+    name: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tr_s, tr_y, _, _, sel_s, sel_y, te_s, _ = _make_synthetic_dataset(
+        seed=71,
+        n_layers=3,
+        d_model=6,
+        n_train_pairs=8,
+        n_sel_pairs=4,
+        n_test_pairs=4,
+        n_renderings=2,
+        min_len=3,
+        max_len=20,
+    )
+    epochs = 3
+    chunk_size = 5
+    lambdas = (1e-3, 1e-1)
+    std = fit_layer_standardizer(tr_s, np.arange(0, tr_s.n_items, 2))
+    common = {
+        "n_train_renderings": 2,
+        "n_sel_conditions": 2,
+        "reports": [(te_s, 2)],
+        "lambdas": lambdas,
+        "epochs": epochs,
+        "seed": 5,
+        "chunk_size": chunk_size,
+        "standardizer": std,
+    }
+    builders = {
+        "attention_probe": lambda: fit_attention_probe(
+            tr_s, tr_y, sel_s, sel_y, **common
+        ),
+        "multimax": lambda: fit_multimax(
+            tr_s, tr_y, sel_s, sel_y, mlp_width=8, n_heads=3, **common
+        ),
+        "rolling_mean_attention": lambda: fit_rolling_mean_attention(
+            tr_s, tr_y, sel_s, sel_y, mlp_width=8, n_heads=3, **common
+        ),
+        "goodfire_cov_span": lambda: fit_goodfire_cov_span(
+            tr_s, tr_y, sel_s, sel_y, rank=3, **common
+        ),
+        "far_efc": lambda: fit_far_efc(
+            tr_s, tr_y, sel_s, sel_y, d_proj=4, n_factors=4, **common
+        ),
+        "ema_max": lambda: fit_ema_max(tr_s, tr_y, sel_s, sel_y, **common),
+    }
+    build = builders[name]
+    loads = _spy_train_pad_loads(monkeypatch, tr_s)
+    monkeypatch.setattr(sota_comparators, "PROBE_CHUNK_CACHE_BYTES", 0)
+    monkeypatch.setattr(sota_comparators, "PROBE_HOST_CACHE_BYTES", 1 << 30)
+    hosted = build()
+    hosted_loads = dict(loads)
+    loads.clear()
+    monkeypatch.setattr(sota_comparators, "PROBE_HOST_CACHE_BYTES", 0)
+    reloaded = build()
+
+    assert hosted_loads
+    assert all(n == 1 for n in hosted_loads.values()), hosted_loads
+    assert set(loads) == set(hosted_loads)
+    assert any(n > 1 for n in loads.values()), dict(loads)
+    assert hosted.params == reloaded.params
+    assert hosted.criterion == reloaded.criterion
+    assert np.array_equal(hosted.select_scores, reloaded.select_scores)
+    assert np.array_equal(hosted.report_scores[0], reloaded.report_scores[0])
+    assert np.array_equal(
+        hosted.score_sequences(te_s), reloaded.score_sequences(te_s)
+    )
+    if hosted.layer_weights is not None:
+        assert reloaded.layer_weights is not None
+        assert np.array_equal(hosted.layer_weights, reloaded.layer_weights)
+
+
+def test_streaming_ema_max_disables_host_tier(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tr_s, tr_y, _, _, sel_s, sel_y, _, _ = _make_synthetic_dataset(
+        seed=67,
+        n_layers=3,
+        d_model=6,
+        n_train_pairs=8,
+        n_sel_pairs=4,
+        n_test_pairs=4,
+        n_renderings=2,
+        min_len=3,
+        max_len=20,
+    )
+    epochs = 3
+    chunk_size = 7
+    n_chunks = (tr_s.n_items + chunk_size - 1) // chunk_size
+    std = fit_layer_standardizer(tr_s, np.arange(0, tr_s.n_items, 2))
+    all_layers = tuple(range(tr_s.n_layers))
+    zero_mean = torch.zeros(tr_s.n_layers * tr_s.d_model, dtype=torch.float32)
+    unit_rms = torch.ones(tr_s.n_layers * tr_s.d_model, dtype=torch.float32)
+    loads = 0
+
+    def raw_loader(
+        start: int, end: int
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        nonlocal loads
+        loads += 1
+        return sota_comparators._pad_selected_layers_chunk(
+            tr_s,
+            all_layers,
+            start,
+            end,
+            zero_mean,
+            unit_rms,
+            torch.device("cpu"),
+        )
+
+    monkeypatch.setattr(sota_comparators, "PROBE_CHUNK_CACHE_BYTES", 0)
+    monkeypatch.setattr(sota_comparators, "PROBE_HOST_CACHE_BYTES", 1 << 30)
+    fit_ema_max(
+        None,
+        tr_y,
+        sel_s,
+        sel_y,
+        n_train_renderings=2,
+        n_sel_conditions=2,
+        lambdas=(1e-3,),
+        epochs=epochs,
+        chunk_size=chunk_size,
+        standardizer=std,
+        train_chunk_loader=raw_loader,
+    )
+    assert loads == n_chunks * epochs
+
+
+def test_device_cache_budget_reads_env_override(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    env = sota_comparators.PROBE_DEVICE_CACHE_ENV
+    assert env == "TOMOGRAPHY_PROBE_DEVICE_CACHE_BYTES"
+    monkeypatch.delenv(env, raising=False)
+    assert sota_comparators.device_cache_budget() == 12 * _GIB
+    monkeypatch.setattr(sota_comparators, "PROBE_CHUNK_CACHE_BYTES", 5)
+    assert sota_comparators.device_cache_budget() == 5
+    monkeypatch.setenv(env, " ")
+    assert sota_comparators.device_cache_budget() == 5
+    monkeypatch.setenv(env, str(30 * _GIB))
+    assert sota_comparators.device_cache_budget() == 30 * _GIB
+    monkeypatch.setenv(env, "0")
+    assert sota_comparators.device_cache_budget() == 0
+    monkeypatch.setenv(env, "big")
+    with pytest.raises(ValueError, match=env):
+        sota_comparators.device_cache_budget()
+
+
+def test_device_cache_env_budget_covers_train_and_selection_caches(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    x = torch.zeros((2, 4, 3), dtype=torch.float32)
+    m = torch.ones((2, 4), dtype=torch.bool)
+    ln = torch.full((2,), 4, dtype=torch.int64)
+    one = int(x.nbytes + m.nbytes + ln.nbytes)
+    loads: dict[str, int] = {}
+
+    def make(tag: str) -> Callable[[int, int], sota_comparators.ChunkTensors]:
+        def load(start: int, end: int) -> sota_comparators.ChunkTensors:
+            key = f"{tag}{start}"
+            loads[key] = loads.get(key, 0) + 1
+            return x.clone(), m.clone(), ln.clone()
+
+        return load
+
+    def run() -> dict[str, int]:
+        loads.clear()
+        train = sota_comparators._EpochChunkCache(make("t"))
+        for _ in range(3):
+            train(0, 2)
+        # As in the fits: the selection cache gets what training left.
+        load_sel = make("s")
+        sel = sota_comparators._make_sel_chunk_loader(
+            None,  # type: ignore[arg-type]
+            lambda _seqs, start, end: load_sel(start, end),
+            train,
+        )
+        for _ in range(3):
+            sel(None, 0, 2)  # type: ignore[arg-type]
+            sel(None, 2, 4)  # type: ignore[arg-type]
+        return dict(loads)
+
+    env = sota_comparators.PROBE_DEVICE_CACHE_ENV
+    monkeypatch.delenv(env, raising=False)
+    assert run() == {"t0": 1, "s0": 1, "s2": 1}
+    monkeypatch.setenv(env, str(2 * one))
+    assert run() == {"t0": 1, "s0": 1, "s2": 3}
+    monkeypatch.setenv(env, "0")
+    assert run() == {"t0": 3, "s0": 3, "s2": 3}
