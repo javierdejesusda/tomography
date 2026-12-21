@@ -29,6 +29,7 @@ from dataclasses import dataclass
 from dataclasses import replace
 import datetime
 import errno
+from functools import partial
 import gc
 import hashlib
 import io
@@ -3907,10 +3908,7 @@ def _fit_comparator_suite(
     fold_seed: int,
     device: str,
     shared: _ArmFitCache | None = None,
-    ema_train_loader: (
-        Callable[[int, int], tuple[torch.Tensor, torch.Tensor, torch.Tensor]]
-        | None
-    ) = None,
+    ema_loader_factory: Callable[[], _EmaStreamLoader] | None = None,
 ) -> tuple[
     dict[str, tuple[Float64Array, list[Float64Array], dict[str, Any]]],
     dict[str, tuple[Float64Array, LayerSpan]],
@@ -3920,9 +3918,11 @@ def _fit_comparator_suite(
 
     Every reader receives the standardizers (and DMLT token arrays) of
     `shared`, built here when None. The token arrays are released after the
-    last DMLT fit. `ema_max` trains on `ema_train_loader` chunks when one is
-    given (unstandardized, as `sc.fit_ema_max` streams them), else on
-    `train_seqs`.
+    last DMLT fit. When `ema_loader_factory` is given, `ema_max` trains on
+    the chunks of the loader it returns (unstandardized, as
+    `sc.fit_ema_max` streams them), else on `train_seqs`. The loader is
+    opened for that fit alone and closed before the next reader starts, so
+    its host cache never sits beside theirs.
 
     Raises:
         ValueError: If the clean suite (`suffix == ""`) gets
@@ -4382,10 +4382,14 @@ def _fit_comparator_suite(
                 ),
             )
         if f"ema_max{suffix}" in wanted:
-            _record_comp(
-                f"ema_max{suffix}",
-                sc.fit_ema_max(
-                    None if ema_train_loader is not None else train_seqs,
+            ema_cm = (
+                ema_loader_factory()
+                if ema_loader_factory is not None
+                else nullcontext(None)
+            )
+            with ema_cm as ema_loader:
+                ema_fit = sc.fit_ema_max(
+                    None if ema_loader is not None else train_seqs,
                     labels,
                     select_seqs,
                     select_labels,
@@ -4397,9 +4401,9 @@ def _fit_comparator_suite(
                     seed=seed,
                     device=device,
                     epochs=_neural_epochs(50),
-                    train_chunk_loader=ema_train_loader,
-                ),
-            )
+                    train_chunk_loader=ema_loader,
+                )
+            _record_comp(f"ema_max{suffix}", ema_fit)
         if f"goodfire_rolling_max{suffix}" in wanted:
             _record_comp(
                 f"goodfire_rolling_max{suffix}",
@@ -7168,48 +7172,48 @@ def _fit_stage(run_dir: RunDir, config: Config, cuda: str | None) -> None:
                                                 tr_aug_texts = tr_aug_ext.texts(
                                                     regime
                                                 )
-                                                ema_cm = (
-                                                    _make_ema_stream_loader(
-                                                        loaded,
-                                                        rendered_aug,
-                                                        batch_size=config.batch_size,
-                                                        host_cache_bytes=EMA_HOST_CACHE_BYTES,
-                                                    )
-                                                    if ema_source == "replay"
-                                                    else nullcontext(None)
+                                                (
+                                                    aug_res,
+                                                    _,
+                                                    aug_preds,
+                                                ) = _fit_comparator_suite(
+                                                    train_seqs=tr_aug_seqs,
+                                                    train_texts=tr_aug_texts,
+                                                    labels=y_tr,
+                                                    pairs=p_tr,
+                                                    raw_texts=raw_tr,
+                                                    select_seqs=sel_seqs,
+                                                    select_texts=sel_texts,
+                                                    select_labels=sel_labels,
+                                                    n_train_renderings=len(
+                                                        tr_conds
+                                                    ),
+                                                    n_sel_conditions=len(
+                                                        sel_conds
+                                                    ),
+                                                    reports=(),
+                                                    report_texts=(),
+                                                    pool_high=pool_high,
+                                                    pool_low=pool_low,
+                                                    pool_clean=pool_clean,
+                                                    readers=AUG_READERS,
+                                                    suffix="_aug",
+                                                    seed=d_seed + 17,
+                                                    fold_seed=f_seed,
+                                                    device=device,
+                                                    ema_loader_factory=(
+                                                        partial(
+                                                            _make_ema_stream_loader,
+                                                            loaded,
+                                                            rendered_aug,
+                                                            batch_size=config.batch_size,
+                                                            host_cache_bytes=EMA_HOST_CACHE_BYTES,
+                                                        )
+                                                        if ema_source
+                                                        == "replay"
+                                                        else None
+                                                    ),
                                                 )
-                                                with ema_cm as ema_loader:
-                                                    (
-                                                        aug_res,
-                                                        _,
-                                                        aug_preds,
-                                                    ) = _fit_comparator_suite(
-                                                        train_seqs=tr_aug_seqs,
-                                                        train_texts=tr_aug_texts,
-                                                        labels=y_tr,
-                                                        pairs=p_tr,
-                                                        raw_texts=raw_tr,
-                                                        select_seqs=sel_seqs,
-                                                        select_texts=sel_texts,
-                                                        select_labels=sel_labels,
-                                                        n_train_renderings=len(
-                                                            tr_conds
-                                                        ),
-                                                        n_sel_conditions=len(
-                                                            sel_conds
-                                                        ),
-                                                        reports=(),
-                                                        report_texts=(),
-                                                        pool_high=pool_high,
-                                                        pool_low=pool_low,
-                                                        pool_clean=pool_clean,
-                                                        readers=AUG_READERS,
-                                                        suffix="_aug",
-                                                        seed=d_seed + 17,
-                                                        fold_seed=f_seed,
-                                                        device=device,
-                                                        ema_train_loader=ema_loader,
-                                                    )
                                             finally:
                                                 tr_aug_seqs = None
                                                 if tr_aug_ext is not None:

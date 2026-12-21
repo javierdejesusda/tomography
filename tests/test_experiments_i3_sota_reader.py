@@ -4170,6 +4170,52 @@ def test_monolithic_ema_replay_matches_memmap_bit_exactly(
     assert n_arrays > 0
 
 
+def test_monolithic_ema_replay_frees_its_loader_before_later_readers(
+    tiny_qwen3_long: LoadedModel,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _patch_fast_i3(tiny_qwen3_long, _synthetic_sources(), monkeypatch)
+    monkeypatch.setattr(i3, "TASKS", ("sentiment",))
+    loaders: list[i3._EmaStreamLoader] = []
+    orig_make = i3._make_ema_stream_loader
+
+    def spy_make(*args: Any, **kwargs: Any) -> i3._EmaStreamLoader:
+        loader = orig_make(*args, **kwargs)
+        loaders.append(loader)
+        return loader
+
+    monkeypatch.setattr(i3, "_make_ema_stream_loader", spy_make)
+    # Readers the suite fits after `ema_max_aug`; each would otherwise run
+    # beside the loader's host cache (up to `EMA_HOST_CACHE_BYTES`).
+    later = (
+        "fit_goodfire_rolling_max",
+        "fit_goodfire_cov_span",
+        "fit_far_efc",
+        "fit_care",
+    )
+    seen: list[tuple[str, bool]] = []
+
+    def spy_fit(name: str) -> Callable[..., Any]:
+        orig = getattr(sc, name)
+
+        def wrapper(*args: Any, **kwargs: Any) -> Any:
+            if loaders:
+                seen.append((name, any(not ld._closed for ld in loaders)))
+            return orig(*args, **kwargs)
+
+        return wrapper
+
+    for name in later:
+        monkeypatch.setattr(sc, name, spy_fit(name))
+    monkeypatch.setenv(i3.EMA_SOURCE_ENV, "replay")
+    _resume_run(_resume_cfg("ema-scope"), tmp_path / "replay")
+    assert loaders
+    assert {name for name, _ in seen} == set(later)
+    assert not [name for name, still_open in seen if still_open], seen
+    assert all(ld._closed for ld in loaders)
+
+
 @pytest.mark.parametrize(
     ("raw", "batch_size", "match"),
     [
