@@ -223,6 +223,24 @@ def fixed_machine(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(socket, "gethostname", lambda: "testhost-box.lan")
 
 
+# Operational overrides of the probe caches and the I3 EMA source. Each beats
+# the module constant that tests patch, so one exported in the shell running
+# the suite would change what a test measures.
+_OPERATIONAL_ENV = (
+    "TOMOGRAPHY_PROBE_HOST_CACHE_BYTES",
+    "TOMOGRAPHY_PROBE_DEVICE_CACHE_BYTES",
+    "TOMOGRAPHY_I3_EMA_SOURCE",
+    "TOMOGRAPHY_I3_MAX_AUG_CACHE_BYTES",
+)
+
+
+@pytest.fixture(autouse=True)
+def _no_operational_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Clears the operator's cache and EMA source overrides for each test."""
+    for name in _OPERATIONAL_ENV:
+        monkeypatch.delenv(name, raising=False)
+
+
 @pytest.fixture(autouse=True, scope="session")
 def _one_blas_thread() -> Iterator[None]:
     """Runs the BLAS libraries of numpy and scipy on one thread.
