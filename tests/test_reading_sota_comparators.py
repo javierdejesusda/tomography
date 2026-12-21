@@ -2924,3 +2924,66 @@ def test_streaming_ema_max_disables_host_tier(
         train_chunk_loader=raw_loader,
     )
     assert loads == n_chunks * epochs
+
+
+def test_device_cache_budget_reads_env_override(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    env = sota_comparators.PROBE_DEVICE_CACHE_ENV
+    assert env == "TOMOGRAPHY_PROBE_DEVICE_CACHE_BYTES"
+    monkeypatch.delenv(env, raising=False)
+    assert sota_comparators.device_cache_budget() == 12 * _GIB
+    monkeypatch.setattr(sota_comparators, "PROBE_CHUNK_CACHE_BYTES", 5)
+    assert sota_comparators.device_cache_budget() == 5
+    monkeypatch.setenv(env, " ")
+    assert sota_comparators.device_cache_budget() == 5
+    monkeypatch.setenv(env, str(30 * _GIB))
+    assert sota_comparators.device_cache_budget() == 30 * _GIB
+    monkeypatch.setenv(env, "0")
+    assert sota_comparators.device_cache_budget() == 0
+    monkeypatch.setenv(env, "big")
+    with pytest.raises(ValueError, match=env):
+        sota_comparators.device_cache_budget()
+
+
+def test_device_cache_env_budget_covers_train_and_selection_caches(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    x = torch.zeros((2, 4, 3), dtype=torch.float32)
+    m = torch.ones((2, 4), dtype=torch.bool)
+    ln = torch.full((2,), 4, dtype=torch.int64)
+    one = int(x.nbytes + m.nbytes + ln.nbytes)
+    loads: dict[str, int] = {}
+
+    def make(tag: str) -> Callable[[int, int], sota_comparators.ChunkTensors]:
+        def load(start: int, end: int) -> sota_comparators.ChunkTensors:
+            key = f"{tag}{start}"
+            loads[key] = loads.get(key, 0) + 1
+            return x.clone(), m.clone(), ln.clone()
+
+        return load
+
+    def run() -> dict[str, int]:
+        loads.clear()
+        train = sota_comparators._EpochChunkCache(make("t"))
+        for _ in range(3):
+            train(0, 2)
+        # As in the fits: the selection cache gets what training left.
+        load_sel = make("s")
+        sel = sota_comparators._make_sel_chunk_loader(
+            None,  # type: ignore[arg-type]
+            lambda _seqs, start, end: load_sel(start, end),
+            train,
+        )
+        for _ in range(3):
+            sel(None, 0, 2)  # type: ignore[arg-type]
+            sel(None, 2, 4)  # type: ignore[arg-type]
+        return dict(loads)
+
+    env = sota_comparators.PROBE_DEVICE_CACHE_ENV
+    monkeypatch.delenv(env, raising=False)
+    assert run() == {"t0": 1, "s0": 1, "s2": 1}
+    monkeypatch.setenv(env, str(2 * one))
+    assert run() == {"t0": 1, "s0": 1, "s2": 3}
+    monkeypatch.setenv(env, "0")
+    assert run() == {"t0": 3, "s0": 3, "s2": 3}

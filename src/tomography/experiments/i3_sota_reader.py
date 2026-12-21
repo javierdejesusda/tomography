@@ -126,6 +126,11 @@ EMA_SOURCE_ENV = "TOMOGRAPHY_I3_EMA_SOURCE"
 EmaSource = Literal["memmap", "replay"]
 _EMA_PINNED_MAX_ELEMS = (512 * 1024**2) // 4
 MAX_AUG_CACHE_BYTES: int | None = None
+# A non-empty `MAX_AUG_CACHE_ENV` environment variable (whole bytes) caps
+# the aug training memmap per machine instead, e.g. on a shared disk or
+# with two runs on one host; larger draws then run layer-sharded, as on
+# a small disk. Each draw's `aug_cache_mode` record keeps the budget used.
+MAX_AUG_CACHE_ENV = "TOMOGRAPHY_I3_MAX_AUG_CACHE_BYTES"
 ANALYSIS_RESAMPLES = srs.N_RESAMPLES
 NEURAL_EPOCHS: int | None = None
 MLP_EPOCHS_ABLATION = tr.MLP_EPOCHS
@@ -2203,6 +2208,20 @@ def _neural_epochs(default_epochs: int) -> int:
     return NEURAL_EPOCHS
 
 
+def _max_aug_cache_bytes() -> int | None:
+    """Returns the aug memmap byte cap, or None for the free disk alone.
+
+    Returns:
+        The `MAX_AUG_CACHE_ENV` override when set, else
+        `MAX_AUG_CACHE_BYTES`.
+
+    Raises:
+        ValueError: If the environment override is malformed.
+    """
+    env = sc.env_bytes(MAX_AUG_CACHE_ENV)
+    return env if env is not None else MAX_AUG_CACHE_BYTES
+
+
 def _ema_source(batch_size: int) -> EmaSource:
     """Returns the monolithic `ema_max_aug` chunk source set by the operator.
 
@@ -3615,10 +3634,9 @@ def _fit_aug_suite_sharded(
         avail_ema = _available_cache_bytes(
             tmp_dir, reserve_bytes=2 * DISK_RESERVE_BYTES
         )
+        max_aug = _max_aug_cache_bytes()
         ema_disk_budget = (
-            avail_ema
-            if MAX_AUG_CACHE_BYTES is None
-            else min(avail_ema, MAX_AUG_CACHE_BYTES)
+            avail_ema if max_aug is None else min(avail_ema, max_aug)
         )
         with _make_ema_stream_loader(
             loaded,
@@ -6117,12 +6135,12 @@ def _fit_stage(run_dir: RunDir, config: Config, cuda: str | None) -> None:
             "regime2 must be the final active regime so Phase 1 caches can "
             f"be released safely, got {active_regimes!r}"
         )
-    if MAX_AUG_CACHE_BYTES is not None and MAX_AUG_CACHE_BYTES < 0:
-        raise ValueError(
-            f"MAX_AUG_CACHE_BYTES must be >= 0, got {MAX_AUG_CACHE_BYTES}"
-        )
+    max_aug = _max_aug_cache_bytes()
+    if max_aug is not None and max_aug < 0:
+        raise ValueError(f"MAX_AUG_CACHE_BYTES must be >= 0, got {max_aug}")
     # Fails fast on malformed operator overrides, before any model loads.
     sc.host_cache_budget()
+    sc.device_cache_budget()
     ema_source = _ema_source(config.batch_size)
     if not is_pilot:
         unknown_aug = sorted(set(AUG_READERS) - _KNOWN_AUG_READERS)
@@ -7104,10 +7122,8 @@ def _fit_stage(run_dir: RunDir, config: Config, cuda: str | None) -> None:
                                         )
                                         budget_bytes = (
                                             avail_bytes
-                                            if MAX_AUG_CACHE_BYTES is None
-                                            else min(
-                                                avail_bytes, MAX_AUG_CACHE_BYTES
-                                            )
+                                            if max_aug is None
+                                            else min(avail_bytes, max_aug)
                                         )
                                         if tr_aug_bytes <= budget_bytes:
                                             aug_mode_rec: dict[str, Any] = {

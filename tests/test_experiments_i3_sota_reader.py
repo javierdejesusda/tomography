@@ -4080,7 +4080,16 @@ def test_fit_host_tier_matches_per_epoch_reload_end_to_end(
     _assert_same_key_order(reloaded.path, hosted.path)
 
 
-def test_fit_stage_rejects_invalid_host_cache_env_before_loading_model(
+@pytest.mark.parametrize(
+    "env",
+    [
+        "TOMOGRAPHY_PROBE_HOST_CACHE_BYTES",
+        "TOMOGRAPHY_PROBE_DEVICE_CACHE_BYTES",
+        "TOMOGRAPHY_I3_MAX_AUG_CACHE_BYTES",
+    ],
+)
+def test_fit_stage_rejects_invalid_cache_env_before_loading_model(
+    env: str,
     tiny_qwen3: LoadedModel,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -4096,7 +4105,7 @@ def test_fit_stage_rejects_invalid_host_cache_env_before_loading_model(
         )
 
     monkeypatch.setattr(i3, "load_reader_model", spy_load)
-    monkeypatch.setenv(sc.PROBE_HOST_CACHE_ENV, "lots")
+    monkeypatch.setenv(env, "lots")
     cfg = i3.Config(
         stage="fit",
         model="qwen3-0.6b-base",
@@ -4105,7 +4114,7 @@ def test_fit_stage_rejects_invalid_host_cache_env_before_loading_model(
     )
     rdir = RunDir.create(cfg, out_root=tmp_path)
     rdir._meta["git_dirty"] = False
-    with pytest.raises(ValueError, match=sc.PROBE_HOST_CACHE_ENV):
+    with pytest.raises(ValueError, match=env):
         i3.run(cfg, rdir)
     assert not load_called
 
@@ -4200,3 +4209,55 @@ def test_fit_stage_rejects_bad_ema_source_before_loading_model(
     with pytest.raises(ValueError, match=match):
         i3.run(cfg, rdir)
     assert not load_called
+
+
+def test_max_aug_cache_env_overrides_constant(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    env = i3.MAX_AUG_CACHE_ENV
+    assert env == "TOMOGRAPHY_I3_MAX_AUG_CACHE_BYTES"
+    monkeypatch.delenv(env, raising=False)
+    monkeypatch.setattr(i3, "MAX_AUG_CACHE_BYTES", None)
+    assert i3._max_aug_cache_bytes() is None
+    monkeypatch.setattr(i3, "MAX_AUG_CACHE_BYTES", 5)
+    assert i3._max_aug_cache_bytes() == 5
+    monkeypatch.setenv(env, " ")
+    assert i3._max_aug_cache_bytes() == 5
+    monkeypatch.setenv(env, "7")
+    assert i3._max_aug_cache_bytes() == 7
+    monkeypatch.setattr(i3, "MAX_AUG_CACHE_BYTES", None)
+    assert i3._max_aug_cache_bytes() == 7
+    monkeypatch.setenv(env, "-7")
+    with pytest.raises(ValueError, match=env):
+        i3._max_aug_cache_bytes()
+
+
+def test_max_aug_cache_env_cap_shards_the_aug_draw(
+    tiny_qwen3_long: LoadedModel,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _patch_fast_i3(tiny_qwen3_long, _synthetic_sources(), monkeypatch)
+    monkeypatch.setattr(i3, "TASKS", ("truth_universal",))
+    monkeypatch.setattr(i3, "REGIMES", ("regime2",))
+    monkeypatch.setattr(i3, "CLEAN_READERS", ("l2_lr",))
+    monkeypatch.setattr(i3, "AUG_READERS", ("l2_lr_aug",))
+    monkeypatch.setattr(i3, "MAX_AUG_CACHE_BYTES", None)
+    monkeypatch.setenv(i3.MAX_AUG_CACHE_ENV, "1")
+    cfg = i3.Config(
+        stage="fit",
+        model="qwen3-0.6b-base",
+        go="env-cap",
+        batch_size=8,
+        fit_device="cpu",
+    )
+    rdir = RunDir.create(cfg, out_root=tmp_path)
+    rdir._meta["git_dirty"] = False
+    rdir._meta["git_sha"] = "deadbeef"
+    i3.run(cfg, rdir)
+    checks = rdir.read_json("checks")
+    assert isinstance(checks, dict)
+    modes = checks["truth_universal"]["aug_cache_modes"]
+    assert modes
+    assert all(m["mode"] == "sharded" for m in modes)
+    assert all(m["budget_bytes"] == 1 for m in modes)

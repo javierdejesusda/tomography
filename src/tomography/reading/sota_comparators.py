@@ -100,6 +100,10 @@ EMA_CHUNK = 32
 # constant on purpose: outputs and memory use never depend on live free
 # memory.
 PROBE_CHUNK_CACHE_BYTES = 12 * 1024**3
+# A non-empty `PROBE_DEVICE_CACHE_ENV` environment variable (whole bytes)
+# overrides the device budget above per machine, e.g. to use more of a
+# 48 GB GPU. The train and selection caches of a fit share it.
+PROBE_DEVICE_CACHE_ENV = "TOMOGRAPHY_PROBE_DEVICE_CACHE_BYTES"
 # Host RAM tier below the device budget above. Chunks that do not fit on the
 # device keep only their standardized valid rows `x[mask]` (plus mask and
 # lengths) in host RAM, so later epochs rebuild them with `zeros` and one
@@ -439,7 +443,7 @@ def _ram_limit_bytes() -> int | None:
     return min(known) if known else None
 
 
-def _env_cache_bytes(name: str) -> int | None:
+def env_bytes(name: str) -> int | None:
     """Returns the byte count in environment variable `name`, or None.
 
     Args:
@@ -461,6 +465,22 @@ def _env_cache_bytes(name: str) -> int | None:
     return int(raw)
 
 
+def device_cache_budget() -> int:
+    """Returns the device-tier byte budget of a new `_EpochChunkCache`.
+
+    Returns:
+        The `PROBE_DEVICE_CACHE_ENV` override when set, else
+        `PROBE_CHUNK_CACHE_BYTES`.
+
+    Raises:
+        ValueError: If the environment override is malformed.
+    """
+    env = env_bytes(PROBE_DEVICE_CACHE_ENV)
+    if env is not None:
+        return env
+    return max(0, int(PROBE_CHUNK_CACHE_BYTES))
+
+
 def host_cache_budget() -> int:
     """Returns the host-tier byte budget of a new `_EpochChunkCache`.
 
@@ -473,7 +493,7 @@ def host_cache_budget() -> int:
     Raises:
         ValueError: If the environment override is malformed.
     """
-    env = _env_cache_bytes(PROBE_HOST_CACHE_ENV)
+    env = env_bytes(PROBE_HOST_CACHE_ENV)
     if env is not None:
         return env
     if PROBE_HOST_CACHE_BYTES is not None:
@@ -506,7 +526,7 @@ class _EpochChunkCache:
     Wraps a deterministic `(start, end) -> (x, mask, lengths)` loader. The
     first request for a chunk runs the loader; the result is kept while the
     running total of kept bytes stays within `budget` (defaulting to
-    `PROBE_CHUNK_CACHE_BYTES`, read when the cache is created), and later
+    `device_cache_budget()`, read when the cache is created), and later
     requests for that chunk return the same tensors. A chunk that does not
     fit the device budget keeps its valid rows `x[mask]`, mask, and lengths in
     host RAM while they fit `host_budget`; later requests rebuild it as
@@ -528,15 +548,13 @@ class _EpochChunkCache:
         Args:
             loader: Deterministic chunk loader returning fresh tensors.
             budget: Optional explicit device byte budget. Defaults to
-                `PROBE_CHUNK_CACHE_BYTES`.
+                `device_cache_budget()`.
             host_budget: Optional explicit host-tier byte budget. Defaults
                 to `host_cache_budget()`.
         """
         self._loader = loader
         self._budget = (
-            int(PROBE_CHUNK_CACHE_BYTES)
-            if budget is None
-            else max(0, int(budget))
+            device_cache_budget() if budget is None else max(0, int(budget))
         )
         self._host_budget = (
             host_cache_budget()
@@ -557,6 +575,11 @@ class _EpochChunkCache:
                 torch.device,
             ],
         ] = {}
+
+    @property
+    def budget(self) -> int:
+        """Device-tier byte budget fixed when the cache was created."""
+        return self._budget
 
     @property
     def used_bytes(self) -> int:
@@ -1676,7 +1699,7 @@ def _make_sel_chunk_loader(
     train_chunks: _EpochChunkCache,
 ) -> Callable[[TokenSequences, int, int], ChunkTensors]:
     """Wraps `load_sel` in an `_EpochChunkCache` using remaining budget."""
-    budget = max(0, int(PROBE_CHUNK_CACHE_BYTES) - train_chunks.used_bytes)
+    budget = max(0, train_chunks.budget - train_chunks.used_bytes)
 
     def _load(start: int, end: int) -> ChunkTensors:
         return load_sel(select_seqs, start, end)
