@@ -18,6 +18,8 @@ from collections.abc import Mapping
 from collections.abc import Sequence
 from dataclasses import dataclass
 from functools import partial
+import os
+from pathlib import Path
 from types import MappingProxyType
 from typing import Any
 
@@ -98,6 +100,28 @@ EMA_CHUNK = 32
 # constant on purpose: outputs and memory use never depend on live free
 # memory.
 PROBE_CHUNK_CACHE_BYTES = 12 * 1024**3
+# Host RAM tier below the device budget above. Chunks that do not fit on the
+# device keep only their standardized valid rows `x[mask]` (plus mask and
+# lengths) in host RAM, so later epochs rebuild them with `zeros` and one
+# masked copy instead of re-reading the training memmap. Readers whose train
+# set exceeds host RAM (N = 2048 aug draws, 211 GB) otherwise thrash the page
+# cache on every epoch (EMA-Max: 50 sweeps of all layers; FAR-EFC: 150 sweeps
+# of 6 layers). None sizes the tier to `PROBE_HOST_CACHE_RAM_FRACTION` of the
+# RAM limit (the lower of physical RAM and the container's cgroup memory
+# limit: static per machine type, never live free memory), capped at
+# `PROBE_HOST_CACHE_MAX_BYTES` so a large shared host is not monopolized; an
+# int fixes it in bytes. A non-empty `PROBE_HOST_CACHE_ENV` environment
+# variable (whole bytes, 0 disables the tier) overrides both, so an operator
+# can size the tier per machine without a code change. Outputs never depend
+# on any of these values.
+PROBE_HOST_CACHE_BYTES: int | None = None
+PROBE_HOST_CACHE_RAM_FRACTION = 0.4
+PROBE_HOST_CACHE_MAX_BYTES = 32 * 1024**3
+PROBE_HOST_CACHE_ENV = "TOMOGRAPHY_PROBE_HOST_CACHE_BYTES"
+_CGROUP_MEMORY_LIMIT_FILES = (
+    Path("/sys/fs/cgroup/memory.max"),
+    Path("/sys/fs/cgroup/memory/memory.limit_in_bytes"),
+)
 
 
 @dataclass(frozen=True, eq=False)
@@ -376,6 +400,106 @@ def _chunk_lengths_and_mask(
 ChunkTensors = tuple[torch.Tensor, torch.Tensor, torch.Tensor]
 
 
+def _physical_ram_bytes() -> int | None:
+    """Returns total physical RAM in bytes, or None when unavailable."""
+    try:
+        pages = os.sysconf("SC_PHYS_PAGES")
+        page_size = os.sysconf("SC_PAGE_SIZE")
+    except (AttributeError, OSError, ValueError):
+        return None
+    if pages <= 0 or page_size <= 0:
+        return None
+    return int(pages) * int(page_size)
+
+
+def _cgroup_memory_limit_bytes() -> int | None:
+    """Returns the tightest cgroup memory limit in bytes, or None if unset."""
+    limits: list[int] = []
+    for path in _CGROUP_MEMORY_LIMIT_FILES:
+        try:
+            raw = path.read_text(encoding="ascii").strip()
+        except (OSError, UnicodeDecodeError):
+            continue
+        if raw.isascii() and raw.isdigit() and int(raw) > 0:
+            limits.append(int(raw))
+    return min(limits) if limits else None
+
+
+def _ram_limit_bytes() -> int | None:
+    """Returns the RAM this process may use, or None when unknown.
+
+    Containers report the host's RAM to `os.sysconf`, so a lower cgroup
+    memory limit wins over physical RAM.
+    """
+    known = [
+        b
+        for b in (_physical_ram_bytes(), _cgroup_memory_limit_bytes())
+        if b is not None
+    ]
+    return min(known) if known else None
+
+
+def _env_cache_bytes(name: str) -> int | None:
+    """Returns the byte count in environment variable `name`, or None.
+
+    Args:
+        name: Environment variable holding a whole number of bytes.
+
+    Returns:
+        The value, or None when the variable is unset or blank.
+
+    Raises:
+        ValueError: If the value is not a non-negative whole number.
+    """
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return None
+    if not (raw.isascii() and raw.isdigit()):
+        raise ValueError(
+            f"{name} must be a non-negative whole number of bytes, got {raw!r}"
+        )
+    return int(raw)
+
+
+def host_cache_budget() -> int:
+    """Returns the host-tier byte budget of a new `_EpochChunkCache`.
+
+    Returns:
+        The `PROBE_HOST_CACHE_ENV` override when set, else
+        `PROBE_HOST_CACHE_BYTES` when set, else
+        `PROBE_HOST_CACHE_RAM_FRACTION` of the RAM limit capped at
+        `PROBE_HOST_CACHE_MAX_BYTES`, else 0.
+
+    Raises:
+        ValueError: If the environment override is malformed.
+    """
+    env = _env_cache_bytes(PROBE_HOST_CACHE_ENV)
+    if env is not None:
+        return env
+    if PROBE_HOST_CACHE_BYTES is not None:
+        return max(0, int(PROBE_HOST_CACHE_BYTES))
+    ram = _ram_limit_bytes()
+    if ram is None:
+        return 0
+    share = int(ram * PROBE_HOST_CACHE_RAM_FRACTION)
+    return max(0, min(share, PROBE_HOST_CACHE_MAX_BYTES))
+
+
+def _plus_zero_padded(x: torch.Tensor, mask: torch.Tensor) -> bool:
+    """Returns True when every padding entry of `x` is exactly `+0.0`."""
+    if (
+        mask.dtype != torch.bool
+        or x.dim() < 2
+        or tuple(x.shape[:2]) != tuple(mask.shape)
+        or not x.is_floating_point()
+    ):
+        return False
+    pad = x[~mask]
+    if pad.numel() == 0:
+        return True
+    return not bool(((pad != 0) | torch.signbit(pad)).any())
+
+
 class _EpochChunkCache:
     """Builds each training chunk once and replays it on later requests.
 
@@ -383,8 +507,12 @@ class _EpochChunkCache:
     first request for a chunk runs the loader; the result is kept while the
     running total of kept bytes stays within `budget` (defaulting to
     `PROBE_CHUNK_CACHE_BYTES`, read when the cache is created), and later
-    requests for that chunk return the same tensors. Chunks that do not fit
-    are reloaded on every request, which is the behavior without a cache.
+    requests for that chunk return the same tensors. A chunk that does not
+    fit the device budget keeps its valid rows `x[mask]`, mask, and lengths in
+    host RAM while they fit `host_budget`; later requests rebuild it as
+    `zeros` plus one masked copy, which is bit-identical whenever every
+    padding entry is `+0.0` (checked before storing). Remaining chunks are
+    reloaded on every request, which is the behavior without a cache.
     Callers must not mutate returned tensors.
     """
 
@@ -393,13 +521,16 @@ class _EpochChunkCache:
         loader: Callable[[int, int], ChunkTensors],
         *,
         budget: int | None = None,
+        host_budget: int | None = None,
     ) -> None:
         """Creates an empty cache over `loader`.
 
         Args:
             loader: Deterministic chunk loader returning fresh tensors.
-            budget: Optional explicit byte budget. Defaults to
+            budget: Optional explicit device byte budget. Defaults to
                 `PROBE_CHUNK_CACHE_BYTES`.
+            host_budget: Optional explicit host-tier byte budget. Defaults
+                to `host_cache_budget()`.
         """
         self._loader = loader
         self._budget = (
@@ -407,13 +538,62 @@ class _EpochChunkCache:
             if budget is None
             else max(0, int(budget))
         )
+        self._host_budget = (
+            host_cache_budget()
+            if host_budget is None
+            else max(0, int(host_budget))
+        )
         self._used = 0
+        self._host_used = 0
         self._chunks: dict[tuple[int, int], ChunkTensors] = {}
+        self._host: dict[
+            tuple[int, int],
+            tuple[
+                torch.Tensor,
+                torch.Tensor,
+                torch.Tensor,
+                tuple[int, ...],
+                torch.dtype,
+                torch.device,
+            ],
+        ] = {}
 
     @property
     def used_bytes(self) -> int:
-        """Total bytes currently held in the cache."""
+        """Total bytes currently held in the device tier."""
         return self._used
+
+    @property
+    def host_used_bytes(self) -> int:
+        """Total bytes currently held in the host tier."""
+        return self._host_used
+
+    def _store_host(self, key: tuple[int, int], chunk: ChunkTensors) -> None:
+        x, mask, lengths = chunk
+        if self._host_used >= self._host_budget:
+            return
+        if not _plus_zero_padded(x, mask):
+            return
+        rows = x[mask]
+        n_bytes = int(rows.nbytes + mask.nbytes + lengths.nbytes)
+        if self._host_used + n_bytes > self._host_budget:
+            return
+        self._host[key] = (
+            rows.detach().cpu().contiguous(),
+            mask.detach().cpu().clone(),
+            lengths.detach().cpu().clone(),
+            tuple(int(s) for s in x.shape),
+            x.dtype,
+            x.device,
+        )
+        self._host_used += n_bytes
+
+    def _rebuild(self, key: tuple[int, int]) -> ChunkTensors:
+        rows, mask, lengths, shape, dtype, dev = self._host[key]
+        m_t = mask.to(device=dev)
+        x_t = torch.zeros(shape, dtype=dtype, device=dev)
+        x_t[m_t] = rows.to(device=dev)
+        return x_t, m_t, lengths.to(device=dev)
 
     def __call__(self, start: int, end: int) -> ChunkTensors:
         """Returns the chunk for items `[start:end]`, loading it if needed.
@@ -429,11 +609,15 @@ class _EpochChunkCache:
         hit = self._chunks.get(key)
         if hit is not None:
             return hit
+        if key in self._host:
+            return self._rebuild(key)
         chunk = self._loader(start, end)
         n_bytes = sum(t.nbytes for t in chunk)
         if self._used + n_bytes <= self._budget:
             self._chunks[key] = chunk
             self._used += n_bytes
+        else:
+            self._store_host(key, chunk)
         return chunk
 
 
@@ -1497,7 +1681,7 @@ def _make_sel_chunk_loader(
     def _load(start: int, end: int) -> ChunkTensors:
         return load_sel(select_seqs, start, end)
 
-    cache = _EpochChunkCache(_load, budget=budget)
+    cache = _EpochChunkCache(_load, budget=budget, host_budget=0)
 
     def _cached(_seqs: TokenSequences, start: int, end: int) -> ChunkTensors:
         return cache(start, end)
@@ -2535,7 +2719,12 @@ def fit_ema_max(
             )
             for k in range(n_lam)
         ]
-        load_cached_chunk = _EpochChunkCache(load_train_chunk)
+        # A streaming loader keeps its own host and disk tiers; a second
+        # host tier here would double its RAM footprint.
+        load_cached_chunk = _EpochChunkCache(
+            load_train_chunk,
+            host_budget=0 if train_chunk_loader is not None else None,
+        )
         for _ in range(epochs):
             for acc_w, acc_b in grad_accs:
                 acc_w.zero_()
@@ -2571,6 +2760,7 @@ def fit_ema_max(
                 torch.nn.utils.clip_grad_norm_((ws[k], bs[k]), max_norm=5.0)
                 opts[k].step()
                 scheds[k].step()
+        del load_cached_chunk
 
     w_raws: list[Float64Array] = []
     b_raws: list[float] = []

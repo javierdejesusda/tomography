@@ -6074,6 +6074,8 @@ def _fit_stage(run_dir: RunDir, config: Config, cuda: str | None) -> None:
         raise ValueError(
             f"MAX_AUG_CACHE_BYTES must be >= 0, got {MAX_AUG_CACHE_BYTES}"
         )
+    # Fails fast on a malformed operator override, before any model loads.
+    sc.host_cache_budget()
     if not is_pilot:
         unknown_aug = sorted(set(AUG_READERS) - _KNOWN_AUG_READERS)
         if unknown_aug:

@@ -4036,3 +4036,71 @@ def test_fit_recomputes_missing_controls_unit_without_refitting_draws(
     assert not (run_path / "resume" / "units").exists()
     _assert_same_outputs(baseline.path, resumed.path)
     _assert_same_key_order(baseline.path, resumed.path)
+
+
+def test_fit_host_tier_matches_per_epoch_reload_end_to_end(
+    tiny_qwen3_long: LoadedModel,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sources = _synthetic_sources()
+    _patch_fast_i3(tiny_qwen3_long, sources, monkeypatch)
+    monkeypatch.setattr(i3, "TASKS", ("sentiment",))
+    # One epoch would request each chunk once, so nothing could be replayed.
+    monkeypatch.setattr(i3, "NEURAL_EPOCHS", 2)
+    monkeypatch.setattr(sc, "PROBE_CHUNK_CACHE_BYTES", 0)
+    rebuilds = 0
+    orig_rebuild = sc._EpochChunkCache._rebuild
+
+    def counting_rebuild(
+        self: sc._EpochChunkCache, key: tuple[int, int]
+    ) -> sc.ChunkTensors:
+        nonlocal rebuilds
+        rebuilds += 1
+        return orig_rebuild(self, key)
+
+    monkeypatch.setattr(sc._EpochChunkCache, "_rebuild", counting_rebuild)
+    cfg = _resume_cfg("host-tier")
+
+    monkeypatch.setattr(sc, "PROBE_HOST_CACHE_BYTES", 0)
+    reloaded = _resume_run(cfg, tmp_path / "reload")
+    assert rebuilds == 0
+
+    monkeypatch.setattr(sc, "PROBE_HOST_CACHE_BYTES", 1 << 30)
+    hosted = _resume_run(cfg, tmp_path / "hosted")
+    assert rebuilds > 0
+
+    n_files, n_arrays = _assert_same_outputs(reloaded.path, hosted.path)
+    assert n_files >= 4
+    assert n_arrays > 0
+    _assert_same_key_order(reloaded.path, hosted.path)
+
+
+def test_fit_stage_rejects_invalid_host_cache_env_before_loading_model(
+    tiny_qwen3: LoadedModel,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _patch_fast_i3(tiny_qwen3, _synthetic_sources(), monkeypatch)
+    load_called = False
+
+    def spy_load(key: str, **kwargs: Any) -> LoadedModel:
+        nonlocal load_called
+        load_called = True
+        return wrap_model(
+            tiny_qwen3.model, tiny_qwen3.tokenizer, checkpoint=MODELS[key]
+        )
+
+    monkeypatch.setattr(i3, "load_reader_model", spy_load)
+    monkeypatch.setenv(sc.PROBE_HOST_CACHE_ENV, "lots")
+    cfg = i3.Config(
+        stage="fit",
+        model="qwen3-0.6b-base",
+        go="bad-host-env",
+        fit_device="cpu",
+    )
+    rdir = RunDir.create(cfg, out_root=tmp_path)
+    rdir._meta["git_dirty"] = False
+    with pytest.raises(ValueError, match=sc.PROBE_HOST_CACHE_ENV):
+        i3.run(cfg, rdir)
+    assert not load_called
