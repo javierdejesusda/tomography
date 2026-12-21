@@ -1103,11 +1103,10 @@ def test_token_scoring_reuses_one_conversion_buffer_per_pass(
         kwargs |= {"epochs": 2, "chunk_size": 6}
     scratch = sota_comparators.Float64Scratch
     real_load = scratch.load
-    loads: list[int] = []
+    loads: list[tuple[Any, Any, int]] = []
 
     def spy_load(self: Any, data: Any, layer: int, selector: Any) -> Any:
-        if data is sel_s.data:
-            loads.append(layer)
+        loads.append((self, data, layer))
         return real_load(self, data, layer, selector)
 
     def fresh_load(self: Any, data: Any, layer: int, selector: Any) -> Any:
@@ -1118,9 +1117,16 @@ def test_token_scoring_reuses_one_conversion_buffer_per_pass(
     monkeypatch.setattr(scratch, "load", fresh_load)
     ref = reader(tr_s, tr_y, sel_s, sel_y, **kwargs)
 
-    n_chunks = -(-sel_s.n_items // 5)
-    assert n_chunks > 1
-    assert sorted(loads) == sorted([0, 1, 2] * n_chunks)
+    for seqs in (sel_s, te_s):
+        n_chunks = -(-seqs.n_items // 5)
+        assert n_chunks > 1
+        mine = [(buf, layer) for buf, data, layer in loads if data is seqs.data]
+        layers = {layer for _, layer in mine}
+        # Goodfire predicts from its best layer alone.
+        n_layers = 1 if seqs is te_s and reader is not fit_ema_max else 3
+        assert len(layers) == n_layers
+        assert len(mine) == n_chunks * n_layers
+        assert len({id(buf) for buf, _ in mine}) == 1
     assert np.array_equal(got.select_scores, ref.select_scores)
     assert np.array_equal(got.report_scores[0], ref.report_scores[0])
     assert got.params == ref.params
