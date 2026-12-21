@@ -2,6 +2,7 @@ from collections import Counter
 from collections.abc import Callable
 from collections.abc import Sequence
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pytest
@@ -1073,6 +1074,56 @@ def test_fit_ema_max_batches_all_lambdas_in_one_pass_and_matches_single_lambda(
         atol=1e-12,
         rtol=1e-12,
     )
+
+
+@pytest.mark.parametrize("reader", [fit_ema_max, fit_goodfire_rolling_max])
+def test_token_scoring_reuses_one_conversion_buffer_per_pass(
+    reader: Callable[..., sota_comparators.ComparatorFit],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tr_s, tr_y, _, _, sel_s, sel_y, te_s, _ = _make_synthetic_dataset(
+        seed=45,
+        n_layers=3,
+        d_model=8,
+        n_train_pairs=8,
+        n_sel_pairs=6,
+        n_test_pairs=6,
+        n_renderings=2,
+        min_len=4,
+        max_len=14,
+    )
+    monkeypatch.setattr(sota_comparators, "SCORE_CHUNK_ITEMS", 5)
+    kwargs: dict[str, Any] = {
+        "n_train_renderings": 2,
+        "n_sel_conditions": 2,
+        "reports": [(te_s, 2)],
+        "lambdas": (1e-2, 1e-1),
+    }
+    if reader is fit_ema_max:
+        kwargs |= {"epochs": 2, "chunk_size": 6}
+    scratch = sota_comparators.Float64Scratch
+    real_load = scratch.load
+    loads: list[int] = []
+
+    def spy_load(self: Any, data: Any, layer: int, selector: Any) -> Any:
+        if data is sel_s.data:
+            loads.append(layer)
+        return real_load(self, data, layer, selector)
+
+    def fresh_load(self: Any, data: Any, layer: int, selector: Any) -> Any:
+        return np.array(data[layer, selector, :], dtype=np.float64)
+
+    monkeypatch.setattr(scratch, "load", spy_load)
+    got = reader(tr_s, tr_y, sel_s, sel_y, **kwargs)
+    monkeypatch.setattr(scratch, "load", fresh_load)
+    ref = reader(tr_s, tr_y, sel_s, sel_y, **kwargs)
+
+    n_chunks = -(-sel_s.n_items // 5)
+    assert n_chunks > 1
+    assert sorted(loads) == sorted([0, 1, 2] * n_chunks)
+    assert np.array_equal(got.select_scores, ref.select_scores)
+    assert np.array_equal(got.report_scores[0], ref.report_scores[0])
+    assert got.params == ref.params
 
 
 def test_fit_ema_max_streaming_chunk_loader_matches_train_seqs() -> None:

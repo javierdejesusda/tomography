@@ -38,6 +38,7 @@ from tomography.reading.dmlt_orth import SCORE_CHUNK_ITEMS
 from tomography.reading.dmlt_orth import SLACK
 from tomography.reading.dmlt_orth import Float32Array
 from tomography.reading.dmlt_orth import Float64Array
+from tomography.reading.dmlt_orth import Float64Scratch
 from tomography.reading.dmlt_orth import FloatArray
 from tomography.reading.dmlt_orth import IntArray
 from tomography.reading.dmlt_orth import LayerStandardizer
@@ -2734,6 +2735,7 @@ def fit_ema_max(
     ) -> Float64Array:
         n_k = len(w_raws)
         out = np.empty((n_k, seqs.n_items), dtype=np.float64)
+        scratch = Float64Scratch()
         for pos_a in range(0, seqs.n_items, SCORE_CHUNK_ITEMS):
             pos_b = min(pos_a + SCORE_CHUNK_ITEMS, seqs.n_items)
             tok_a = int(seqs.offsets[pos_a])
@@ -2743,9 +2745,7 @@ def fit_ema_max(
             for k, b_raw in enumerate(b_raws):
                 tok_k[k, :] = b_raw
             for layer_i in range(n_layers):
-                chunk64 = np.asarray(
-                    seqs.data[layer_i, tok_a:tok_b, :], dtype=np.float64
-                )
+                chunk64 = scratch.load(seqs.data, layer_i, slice(tok_a, tok_b))
                 for k, w_raw in enumerate(w_raws):
                     tok_k[k] += chunk64 @ w_raw[layer_i]
             for k in range(n_k):
@@ -2973,6 +2973,7 @@ def fit_goodfire_rolling_max(
     sel_flat = np.empty(
         (n_layers, lam_arr.size, select_seqs.n_items), dtype=np.float64
     )
+    sel_scratch = Float64Scratch()
     for layer_i in range(n_layers):
         global_layer = layer_offset + layer_i
         w_l = w_raw_grid[layer_i]
@@ -2982,8 +2983,8 @@ def fit_goodfire_rolling_max(
             tok_a = int(select_seqs.offsets[pos_a])
             tok_b = int(select_seqs.offsets[pos_b])
             local_offs = select_seqs.offsets[pos_a : pos_b + 1] - tok_a
-            chunk64 = np.asarray(
-                select_seqs.data[global_layer, tok_a:tok_b, :], dtype=np.float64
+            chunk64 = sel_scratch.load(
+                select_seqs.data, global_layer, slice(tok_a, tok_b)
             )
             tok = (chunk64 @ w_l.T + b_l[None, :]).T
             # Column 2 of each grid entry's 4-stat block is rolling_max_W.
@@ -3004,13 +3005,14 @@ def fit_goodfire_rolling_max(
 
     def predict(seqs: TokenSequences) -> Float64Array:
         out = np.empty(seqs.n_items, dtype=np.float64)
+        scratch = Float64Scratch()
         for pos_a in range(0, seqs.n_items, SCORE_CHUNK_ITEMS):
             pos_b = min(pos_a + SCORE_CHUNK_ITEMS, seqs.n_items)
             tok_a = int(seqs.offsets[pos_a])
             tok_b = int(seqs.offsets[pos_b])
             local_offs = seqs.offsets[pos_a : pos_b + 1] - tok_a
-            chunk64 = np.asarray(
-                seqs.data[best_global_layer, tok_a:tok_b, :], dtype=np.float64
+            chunk64 = scratch.load(
+                seqs.data, best_global_layer, slice(tok_a, tok_b)
             )
             tok_r = (chunk64 @ w_raw_win + b_raw_win)[None, :]
             out[pos_a:pos_b] = trajectory_stats(
