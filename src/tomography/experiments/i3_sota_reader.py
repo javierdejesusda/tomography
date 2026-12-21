@@ -4385,7 +4385,7 @@ def _fit_comparator_suite(
             ema_cm = (
                 ema_loader_factory()
                 if ema_loader_factory is not None
-                else nullcontext(None)
+                else nullcontext()
             )
             with ema_cm as ema_loader:
                 ema_fit = sc.fit_ema_max(
@@ -7154,6 +7154,17 @@ def _fit_stage(run_dir: RunDir, config: Config, cuda: str | None) -> None:
                                             tr_aug_seqs: (
                                                 TokenSequences | None
                                             ) = None
+                                            ema_factory = (
+                                                partial(
+                                                    _make_ema_stream_loader,
+                                                    loaded,
+                                                    rendered_aug,
+                                                    batch_size=config.batch_size,
+                                                    host_cache_bytes=EMA_HOST_CACHE_BYTES,
+                                                )
+                                                if ema_source == "replay"
+                                                else None
+                                            )
                                             try:
                                                 tr_aug_ext = extract_prompts(
                                                     loaded,
@@ -7201,18 +7212,7 @@ def _fit_stage(run_dir: RunDir, config: Config, cuda: str | None) -> None:
                                                     seed=d_seed + 17,
                                                     fold_seed=f_seed,
                                                     device=device,
-                                                    ema_loader_factory=(
-                                                        partial(
-                                                            _make_ema_stream_loader,
-                                                            loaded,
-                                                            rendered_aug,
-                                                            batch_size=config.batch_size,
-                                                            host_cache_bytes=EMA_HOST_CACHE_BYTES,
-                                                        )
-                                                        if ema_source
-                                                        == "replay"
-                                                        else None
-                                                    ),
+                                                    ema_loader_factory=ema_factory,
                                                 )
                                             finally:
                                                 tr_aug_seqs = None

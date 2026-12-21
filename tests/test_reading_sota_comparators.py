@@ -2655,9 +2655,11 @@ def test_epoch_chunk_cache_host_tier_checks_each_chunk_once(
     good = base.masked_fill(~mask.unsqueeze(-1), 0.0)
     bad_pad = good.clone()
     bad_pad[1, 2, :] = 1.0
+    # Requested in this order: refused for its padding, stored, refused
+    # for its size.
     chunks = {
-        (0, 2): good,
-        (2, 4): bad_pad,
+        (0, 2): bad_pad,
+        (2, 4): good,
         (4, 6): good + 1.0 * mask[..., None],
     }
     loads: Counter[tuple[int, int]] = Counter()
@@ -2675,8 +2677,8 @@ def test_epoch_chunk_cache_host_tier_checks_each_chunk_once(
         return orig_scan(x, m)
 
     monkeypatch.setattr(sota_comparators, "_plus_zero_padded", counting_scan)
-    # Room for the first chunk only: the third passes the "tier full" check
-    # but not the size check.
+    # Room for one chunk only: the third passes the "tier full" check but
+    # not the size check.
     one_chunk = _host_tier_bytes((good, mask, lengths))
     cache = sota_comparators._EpochChunkCache(
         loader, budget=0, host_budget=one_chunk + 1
@@ -2688,12 +2690,12 @@ def test_epoch_chunk_cache_host_tier_checks_each_chunk_once(
             assert torch.equal(got_x.view(torch.uint8), want.view(torch.uint8))
             assert torch.equal(got_m, mask)
             assert torch.equal(got_l, lengths)
-    assert loads == {(0, 2): 1, (2, 4): epochs, (4, 6): epochs}
+    assert loads == {(0, 2): epochs, (2, 4): 1, (4, 6): epochs}
     assert cache.host_used_bytes == one_chunk
     # A chunk the tier refuses once is refused for good (the loader is
     # deterministic and the tier never frees bytes), so it is never
-    # scanned again.
-    assert scans == len(chunks)
+    # scanned again; one too large for the budget is never scanned at all.
+    assert scans == 2
 
 
 def test_host_tier_budget_counts_a_cpu_device_tier() -> None:

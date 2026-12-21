@@ -18,6 +18,7 @@ from collections.abc import Mapping
 from collections.abc import Sequence
 from dataclasses import dataclass
 from functools import partial
+import math
 import os
 from pathlib import Path
 from types import MappingProxyType
@@ -641,6 +642,16 @@ class _EpochChunkCache:
             budget -= self._used
         if self._host_used >= budget or key in self._host_refused:
             return
+        # Exactly `rows.nbytes + mask.nbytes + lengths.nbytes` for a valid
+        # chunk, known before anything is copied off the device.
+        n_bytes = (
+            int(mask.sum()) * math.prod(x.shape[2:]) * x.element_size()
+            + mask.nbytes
+            + lengths.nbytes
+        )
+        if self._host_used + n_bytes > budget:
+            self._host_refused.add(key)
+            return
         # Checks and gathers a host copy, so a store takes no device memory
         # beyond the chunk itself.
         x_host = x.detach().cpu()
@@ -649,12 +660,8 @@ class _EpochChunkCache:
             self._host_refused.add(key)
             return
         rows = x_host[mask_host]
-        n_bytes = int(rows.nbytes + mask.nbytes + lengths.nbytes)
-        if self._host_used + n_bytes > budget:
-            self._host_refused.add(key)
-            return
         self._host[key] = (
-            rows.contiguous(),
+            rows,
             mask_host.clone(),
             lengths.detach().cpu().clone(),
             tuple(int(s) for s in x.shape),
