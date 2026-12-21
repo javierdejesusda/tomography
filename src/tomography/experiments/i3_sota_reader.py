@@ -3981,27 +3981,40 @@ def _fit_comparator_suite(
     rms = std.rms
 
     try:
+        # The ablations share the token passes of the guarded fit, and the
+        # rank 0 and rank 13 ones are two of its candidates.
+        ablations: dict[str, int | dmlt.OrthogonalBasis] = {}
+        if suffix == "":
+            if "dmlt_no_orth" in wanted:
+                ablations["dmlt_no_orth"] = 0
+            if "dmlt_qprd3" in wanted:
+                ablations["dmlt_qprd3"] = dmlt.build_prd3_subspace(
+                    pool_high, pool_low, rms
+                )
+            if "dmlt_qhyb13" in wanted:
+                ablations["dmlt_qhyb13"] = dmlt.build_hyb13_subspace(
+                    pool_high, pool_low, pool_clean, rms
+                )
+            if "dmlt_qpaired13" in wanted:
+                ablations["dmlt_qpaired13"] = 13
+        need_guarded = bool(
+            {dmlt_name, "layer_mix_qpaired", "hallutracer_qpaired"} & wanted
+        )
         dmlt_fit: dmlt.DMLTOrthFit | None = None
-        if (
-            dmlt_name in wanted
-            or {
-                "layer_mix_qpaired",
-                "hallutracer_qpaired",
-            }
-            & wanted
-        ):
-            dmlt_fit = dmlt.fit_dmlt_orth(
+        if need_guarded or ablations:
+            suite = dmlt.fit_dmlt_orth_suite(
                 train_seqs,
                 labels,
                 pairs,
                 raw_texts,
                 select_seqs,
                 select_labels,
+                ablations=ablations,
                 n_train_renderings=n_train_renderings,
                 n_sel_conditions=n_sel_conditions,
                 pool_high=pool_high,
                 pool_low=pool_low,
-                candidate_ranks=CANDIDATE_RANKS,
+                candidate_ranks=CANDIDATE_RANKS if need_guarded else (),
                 reports=reports,
                 lambdas=LAMBDAS,
                 stack_lambdas=STACK_LAMBDAS,
@@ -4010,106 +4023,23 @@ def _fit_comparator_suite(
                 device=device,
                 **shared.dmlt_kwargs(),
             )
-            if dmlt_name in wanted:
-                results[dmlt_name] = (
-                    dmlt_fit.select_scores,
-                    dmlt_fit.report_scores,
+            dmlt_fit = suite.guarded
+            dmlt_fits = dict(suite.ablations)
+            if dmlt_fit is not None and dmlt_name in wanted:
+                dmlt_fits = {dmlt_name: dmlt_fit, **dmlt_fits}
+            for name, fit in dmlt_fits.items():
+                results[name] = (
+                    fit.select_scores,
+                    fit.report_scores,
                     {
-                        "selected_rank": dmlt_fit.selected_rank,
-                        "stack_lambda": dmlt_fit.stacker.lam,
-                        "criterion": dmlt_fit.criterion,
+                        "selected_rank": fit.selected_rank,
+                        "stack_lambda": fit.stacker.lam,
+                        "criterion": fit.criterion,
                     },
                 )
-                directions[dmlt_name] = (dmlt_fit.steering_directions(), None)
-                predictors[dmlt_name] = (_make_dmlt_scorer(dmlt_fit), None)
-
-        if suffix == "" and "dmlt_no_orth" in wanted:
-            no_fit = dmlt.fit_dmlt_orth(
-                train_seqs,
-                labels,
-                pairs,
-                raw_texts,
-                select_seqs,
-                select_labels,
-                n_train_renderings=1,
-                n_sel_conditions=n_sel_conditions,
-                candidate_ranks=(0,),
-                reports=reports,
-                lambdas=LAMBDAS,
-                stack_lambdas=STACK_LAMBDAS,
-                n_folds=N_FOLDS,
-                fold_seed=fold_seed,
-                device=device,
-                **shared.dmlt_kwargs(),
-            )
-            results["dmlt_no_orth"] = (
-                no_fit.select_scores,
-                no_fit.report_scores,
-                {
-                    "selected_rank": 0,
-                    "stack_lambda": no_fit.stacker.lam,
-                    "criterion": no_fit.criterion,
-                },
-            )
-            directions["dmlt_no_orth"] = (no_fit.steering_directions(), None)
-            predictors["dmlt_no_orth"] = (_make_dmlt_scorer(no_fit), None)
-
-        if suffix == "":
-            ablation_bases: list[tuple[str, dmlt.OrthogonalBasis]] = []
-            if "dmlt_qprd3" in wanted:
-                ablation_bases.append(
-                    (
-                        "dmlt_qprd3",
-                        dmlt.build_prd3_subspace(pool_high, pool_low, rms),
-                    )
-                )
-            if "dmlt_qhyb13" in wanted:
-                ablation_bases.append(
-                    (
-                        "dmlt_qhyb13",
-                        dmlt.build_hyb13_subspace(
-                            pool_high, pool_low, pool_clean, rms
-                        ),
-                    )
-                )
-            if "dmlt_qpaired13" in wanted:
-                ablation_bases.append(
-                    (
-                        "dmlt_qpaired13",
-                        dmlt.build_paired_subspace(
-                            pool_high, pool_low, rms, max_rank=13
-                        ),
-                    )
-                )
-            for abl_name, abl_basis in ablation_bases:
-                abl_fit = dmlt.fit_dmlt_orth(
-                    train_seqs,
-                    labels,
-                    pairs,
-                    raw_texts,
-                    select_seqs,
-                    select_labels,
-                    n_train_renderings=1,
-                    n_sel_conditions=n_sel_conditions,
-                    fixed_basis=abl_basis,
-                    reports=reports,
-                    lambdas=LAMBDAS,
-                    stack_lambdas=STACK_LAMBDAS,
-                    n_folds=N_FOLDS,
-                    fold_seed=fold_seed,
-                    device=device,
-                    **shared.dmlt_kwargs(),
-                )
-                results[abl_name] = (
-                    abl_fit.select_scores,
-                    abl_fit.report_scores,
-                    {
-                        "selected_rank": abl_fit.selected_rank,
-                        "stack_lambda": abl_fit.stacker.lam,
-                        "criterion": abl_fit.criterion,
-                    },
-                )
-                predictors[abl_name] = (_make_dmlt_scorer(abl_fit), None)
+                if name in (dmlt_name, "dmlt_no_orth"):
+                    directions[name] = (fit.steering_directions(), None)
+                predictors[name] = (_make_dmlt_scorer(fit), None)
 
         qpaired_anchor: sc.AnchorLRResult | None = None
         if (

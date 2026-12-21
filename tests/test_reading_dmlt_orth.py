@@ -1876,3 +1876,158 @@ def test_regime1_unit_length_standardizers_multi_rank_and_shard_mean() -> None:
             multi_tr,
             shard_mean=np.zeros((1, 1, 1), dtype=np.float64),
         )
+
+
+def _trajectory_stats_per_item(
+    scores: np.ndarray, offsets: np.ndarray, window: int
+) -> np.ndarray:
+    """Reference trajectory statistics with one rolling sum per item."""
+    n_rows, n_items = scores.shape[0], offsets.size - 1
+    lengths = np.diff(offsets)
+    mean = np.add.reduceat(scores, offsets[:-1], axis=1) / lengths[None, :]
+    dev = (scores - np.repeat(mean, lengths, axis=1)) ** 2
+    var = np.add.reduceat(dev, offsets[:-1], axis=1) / lengths[None, :]
+    rmax = mean.copy()
+    for i in np.flatnonzero(lengths >= window):
+        a, b = int(offsets[i]), int(offsets[i + 1])
+        cs = np.zeros((n_rows, b - a + 1))
+        np.cumsum(scores[:, a:b], axis=1, out=cs[:, 1:])
+        win = (cs[:, window:] - cs[:, :-window]) * (1.0 / float(window))
+        rmax[:, i] = win.max(axis=1)
+    out = np.empty((n_items, 4 * n_rows))
+    for row in range(n_rows):
+        out[:, 4 * row] = scores[row, offsets[1:] - 1]
+        out[:, 4 * row + 1] = mean[row]
+        out[:, 4 * row + 2] = rmax[row]
+        out[:, 4 * row + 3] = np.where(
+            lengths > 1, np.sqrt(np.maximum(var[row], 0.0)), 0.0
+        )
+    return out
+
+
+@pytest.mark.parametrize("window", [1, 3, 10])
+@pytest.mark.parametrize("max_len", [2, 12, 90])
+def test_trajectory_stats_matches_per_item_rolling_sums_exactly(
+    window: int, max_len: int
+) -> None:
+    rng = np.random.default_rng(100 * window + max_len)
+    lengths = rng.integers(1, max_len + 1, size=257)
+    offsets = np.concatenate([[0], np.cumsum(lengths)]).astype(np.int64)
+    scores = rng.standard_normal((6, int(offsets[-1]))) * 10.0 ** (
+        rng.integers(-3, 4, size=(6, 1))
+    )
+
+    got = trajectory_stats(scores, offsets, window=window)
+
+    ref = _trajectory_stats_per_item(scores, offsets, window)
+    assert np.array_equal(got, ref)
+    # Rows never interact, whatever their count or memory order.
+    fortran = trajectory_stats(
+        np.asfortranarray(scores), offsets, window=window
+    )
+    assert np.array_equal(fortran, ref)
+    for row in range(scores.shape[0]):
+        single = trajectory_stats(scores[row : row + 1], offsets, window=window)
+        assert np.array_equal(single, ref[:, 4 * row : 4 * row + 4])
+
+
+def test_float64_scratch_matches_fresh_conversion_and_reuses_memory() -> None:
+    rng = np.random.default_rng(5)
+    data = rng.standard_normal((2, 40, 7), dtype=np.float32)
+    ref = data.astype(np.float64)
+    scratch = dmlt_orth.Float64Scratch()
+
+    first = scratch.load(data, 1, slice(0, 30))
+    assert first.dtype == np.float64
+    assert np.array_equal(first, ref[1, :30])
+
+    idx = np.array([3, 4, 5, 20, 21, 39], dtype=np.int64)
+    second = scratch.load(data, 0, idx)
+    assert np.array_equal(second, ref[0, idx])
+    assert second.flags.c_contiguous
+    assert np.shares_memory(first, second)
+
+    assert np.array_equal(scratch.load(data, 1, slice(0, 40)), ref[1])
+    # Float64 input keeps its full precision on the index path too.
+    wide = rng.standard_normal((2, 12, 7))
+    assert np.array_equal(scratch.load(wide, 1, idx[:3]), wide[1, idx[:3]])
+
+
+@pytest.mark.parametrize("n_renderings", [1, 2])
+def test_fit_dmlt_orth_suite_matches_separate_fits_in_one_pass(
+    n_renderings: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    inp = _synthetic_dmlt_inputs(n_renderings, seed=31)
+    args = (
+        inp["train_seqs"],
+        inp["labels"],
+        inp["pairs"],
+        inp["raw_texts"],
+        inp["select_seqs"],
+        inp["select_labels"],
+    )
+    pools = {"pool_high": inp["pool_high"], "pool_low": inp["pool_low"]}
+    common: dict[str, Any] = {
+        "n_train_renderings": n_renderings,
+        "n_sel_conditions": 2,
+        "reports": ((inp["select_seqs"], 2),),
+        "fold_seed": 4,
+    }
+    rms = dmlt_orth.fit_clean_standardizer(inp["train_seqs"], n_renderings).rms
+    prd3 = build_prd3_subspace(inp["pool_high"], inp["pool_low"], rms)
+    paired = build_paired_subspace(
+        inp["pool_high"], inp["pool_low"], rms, max_rank=13
+    )
+    ref_guarded = fit_dmlt_orth(*args, **pools, **common)
+    ref_none = fit_dmlt_orth(*args, candidate_ranks=(0,), **common)
+    ref_prd3 = fit_dmlt_orth(*args, fixed_basis=prd3, **common)
+    ref_paired = fit_dmlt_orth(*args, fixed_basis=paired, **common)
+
+    n_bases: list[int] = []
+    real = dmlt_orth._fit_part_a_layers_multi
+
+    def spy(*a: Any, **k: Any) -> Any:
+        n_bases.append(len(a[11]))
+        return real(*a, **k)
+
+    monkeypatch.setattr(dmlt_orth, "_fit_part_a_layers_multi", spy)
+    suite = dmlt_orth.fit_dmlt_orth_suite(
+        *args,
+        ablations={"none": 0, "prd3": prd3, "paired13": 13},
+        **pools,
+        **common,
+    )
+
+    assert n_bases == [len(CANDIDATE_RANKS) + 1]
+    assert suite.guarded is not None
+    assert list(suite.ablations) == ["none", "prd3", "paired13"]
+    _assert_dmlt_fits_identical(suite.guarded, ref_guarded)
+    _assert_dmlt_fits_identical(suite.ablations["none"], ref_none)
+    _assert_dmlt_fits_identical(suite.ablations["prd3"], ref_prd3)
+    _assert_dmlt_fits_identical(suite.ablations["paired13"], ref_paired)
+
+    only = dmlt_orth.fit_dmlt_orth_suite(
+        *args, ablations={"none": 0}, candidate_ranks=(), **common
+    )
+    assert only.guarded is None
+    _assert_dmlt_fits_identical(only.ablations["none"], ref_none)
+
+
+def test_fit_dmlt_orth_suite_rejects_empty_or_poolless_requests() -> None:
+    inp = _synthetic_dmlt_inputs(1, seed=2)
+    args = (
+        inp["train_seqs"],
+        inp["labels"],
+        inp["pairs"],
+        inp["raw_texts"],
+        inp["select_seqs"],
+        inp["select_labels"],
+    )
+    with pytest.raises(ValueError, match="nothing to fit"):
+        dmlt_orth.fit_dmlt_orth_suite(
+            *args, ablations={}, candidate_ranks=(), n_sel_conditions=2
+        )
+    with pytest.raises(ValueError, match="pool_high"):
+        dmlt_orth.fit_dmlt_orth_suite(
+            *args, ablations={"p": 13}, candidate_ranks=(), n_sel_conditions=2
+        )

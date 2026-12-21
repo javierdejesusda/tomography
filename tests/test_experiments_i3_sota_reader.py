@@ -1941,7 +1941,7 @@ def test_fit_stage_fits_each_standardizer_once_per_arm_and_draw(
     orig_last = TokenSequences.last_tokens_f32
     orig_mean = TokenSequences.mean_tokens
     token_owners = {
-        "fit_dmlt_orth",
+        "fit_dmlt_orth_suite",
         "dmlt_kwargs",
         "train_last",
         "mean_tokens_or_none",
@@ -2126,6 +2126,7 @@ def test_clean_suite_shared_statistics_match_self_fitting_comparators(
         "dmlt_orth",
         "dmlt_no_orth",
         "dmlt_qprd3",
+        "dmlt_qhyb13",
         "dmlt_qpaired13",
         "layer_mix_qpaired",
         "l2_lr",
@@ -2134,6 +2135,14 @@ def test_clean_suite_shared_statistics_match_self_fitting_comparators(
         "attention_probe",
         "ema_max",
     )
+    part_a_bases: list[int] = []
+    real_part_a = dmlt._fit_part_a_layers_multi
+
+    def spy_part_a(*args: Any, **kwargs: Any) -> Any:
+        part_a_bases.append(len(args[11]))
+        return real_part_a(*args, **kwargs)
+
+    monkeypatch.setattr(dmlt, "_fit_part_a_layers_multi", spy_part_a)
     results, directions, _ = i3._fit_comparator_suite(
         train_seqs=train_seqs,
         train_texts=raw_texts,
@@ -2157,6 +2166,9 @@ def test_clean_suite_shared_statistics_match_self_fitting_comparators(
         device="cpu",
     )
     assert set(results) == set(readers)
+    # One pass over ranks 0, 3 and 13 plus the prd3 and hyb13 bases.
+    assert part_a_bases == [5]
+    assert list(results)[:5] == list(readers[:5])
 
     dmlt_common: dict[str, Any] = {
         "n_train_renderings": 1,
@@ -2190,6 +2202,14 @@ def test_clean_suite_shared_statistics_match_self_fitting_comparators(
             fixed_basis=dmlt.build_prd3_subspace(pool_high, pool_low, rms),
             **dmlt_common,
         ),
+        "dmlt_qhyb13": dmlt.fit_dmlt_orth(
+            *dmlt_args,
+            select_labels,
+            fixed_basis=dmlt.build_hyb13_subspace(
+                pool_high, pool_low, inp["pool_clean"], rms
+            ),
+            **dmlt_common,
+        ),
         "dmlt_qpaired13": dmlt.fit_dmlt_orth(
             *dmlt_args,
             select_labels,
@@ -2205,6 +2225,7 @@ def test_clean_suite_shared_statistics_match_self_fitting_comparators(
         assert got_reports == []
         assert got_audit["criterion"] == ref.criterion, name
         assert got_audit["stack_lambda"] == ref.stacker.lam, name
+        assert got_audit["selected_rank"] == ref.selected_rank, name
     for name in ("dmlt_orth", "dmlt_no_orth"):
         assert directions[name][1] is None
         assert np.array_equal(

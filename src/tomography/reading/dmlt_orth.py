@@ -17,6 +17,7 @@ from collections.abc import Mapping
 from collections.abc import Sequence
 from dataclasses import dataclass
 from types import MappingProxyType
+from typing import Any
 
 import numpy as np
 from numpy.typing import NDArray
@@ -231,15 +232,14 @@ class TokenSequences:
         n_items = self.n_items
         lengths = self.lengths.astype(np.float64)
         out = np.empty((self.n_layers, n_items, self.d_model), dtype=np.float64)
+        scratch = Float64Scratch()
         for layer in range(self.n_layers):
             for start in range(0, n_items, chunk_items):
                 end = min(start + chunk_items, n_items)
                 tok_a = int(self.offsets[start])
                 tok_b = int(self.offsets[end])
                 local_offs = self.offsets[start:end] - tok_a
-                chunk64 = np.asarray(
-                    self.data[layer, tok_a:tok_b, :], dtype=np.float64
-                )
+                chunk64 = scratch.load(self.data, layer, slice(tok_a, tok_b))
                 sums = np.add.reduceat(chunk64, local_offs, axis=0)
                 out[layer, start:end, :] = sums / lengths[start:end, None]
         return out
@@ -336,6 +336,50 @@ def check_fold_standardizers(
         check_standardizer_shape(f_std, n_layers, d_model)
 
 
+class Float64Scratch:
+    """Converts float32 token chunks to float64 in memory it keeps.
+
+    A fresh `(tokens, d_model)` float64 chunk is over 100 MB, so allocating
+    one per chunk spends more time faulting pages in than converting. Every
+    `load` overwrites the array the previous one returned. Use one instance
+    per thread.
+    """
+
+    def __init__(self) -> None:
+        """Starts with empty buffers that grow to the largest chunk."""
+        self._f64: Float64Array = np.empty(0, dtype=np.float64)
+        self._f32: Float32Array = np.empty(0, dtype=np.float32)
+
+    def load(
+        self, data: FloatArray, layer: int, selector: slice | IntArray
+    ) -> Float64Array:
+        """Returns `data[layer, selector, :]` as C-ordered float64.
+
+        Args:
+            data: Token activations `(L, n_tokens, d_model)`.
+            layer: Layer to read.
+            selector: Token slice, or non-negative in-range token indices.
+
+        Returns:
+            View of the kept buffer, valid until the next `load`.
+        """
+        if isinstance(selector, slice) or data.dtype != np.float32:
+            src = data[layer, selector, :]
+        else:
+            d_model = int(data.shape[2])
+            need = int(selector.size) * d_model
+            if self._f32.size < need:
+                self._f32 = np.empty(need, dtype=np.float32)
+            src = self._f32[:need].reshape(selector.size, d_model)
+            # The indices are in range; "clip" skips the copy "raise" makes.
+            np.take(data[layer, :, :], selector, axis=0, out=src, mode="clip")
+        if self._f64.size < src.size:
+            self._f64 = np.empty(src.size, dtype=np.float64)
+        out = self._f64[: src.size].reshape(src.shape)
+        np.copyto(out, src)
+        return out
+
+
 def _chunk_token_selector(
     offsets: IntArray, idx_chunk: IntArray
 ) -> slice | IntArray:
@@ -355,6 +399,27 @@ def _chunk_token_selector(
             for s, e in zip(starts, ends, strict=True)
         ]
     )
+
+
+def _mean_and_square_sum(
+    data: FloatArray,
+    layer: int,
+    selectors: Sequence[slice | IntArray],
+    total_tokens: int,
+    scratch: Float64Scratch,
+) -> tuple[Float64Array, float]:
+    """Returns the token mean and summed squared deviation of one layer."""
+    acc = np.zeros(data.shape[2], dtype=np.float64)
+    for sel in selectors:
+        acc += scratch.load(data, layer, sel).sum(axis=0)
+    mean = acc / float(total_tokens)
+    sq_sum = 0.0
+    for sel in selectors:
+        dev = scratch.load(data, layer, sel)
+        np.subtract(dev, mean, out=dev)
+        np.multiply(dev, dev, out=dev)
+        sq_sum += float(np.sum(dev))
+    return mean, sq_sum
 
 
 def fit_layer_standardizer(
@@ -405,18 +470,12 @@ def fit_layer_standardizer(
     mean = np.empty((n_layers, d_model), dtype=np.float64)
     rms = np.empty(n_layers, dtype=np.float64)
     denom_sq = float(total_tokens * d_model)
+    scratch = Float64Scratch()
     for layer in range(n_layers):
-        acc = np.zeros(d_model, dtype=np.float64)
-        for sel in selectors:
-            chunk64 = np.asarray(seqs.data[layer, sel, :], dtype=np.float64)
-            acc += chunk64.sum(axis=0)
-        layer_mean = acc / float(total_tokens)
+        layer_mean, sq_sum = _mean_and_square_sum(
+            seqs.data, layer, selectors, total_tokens, scratch
+        )
         mean[layer] = layer_mean
-        sq_sum = 0.0
-        for sel in selectors:
-            chunk64 = np.asarray(seqs.data[layer, sel, :], dtype=np.float64)
-            diff = chunk64 - layer_mean
-            sq_sum += float(np.sum(diff * diff))
         rms_val = float(np.sqrt(sq_sum / denom_sq))
         rms[layer] = rms_val if rms_val > eps else 1.0
     return LayerStandardizer(mean=mean, rms=rms)
@@ -551,23 +610,17 @@ def fit_clean_and_fold_standardizers(
         np.empty((n_layers, d_model), dtype=np.float64) for _ in range(n_groups)
     ]
     rmss = [np.empty(n_layers, dtype=np.float64) for _ in range(n_groups)]
-    layer_clean = np.empty((clean_total_tokens, d_model), dtype=np.float32)
+    layer_clean = np.empty((1, clean_total_tokens, d_model), dtype=np.float32)
+    scratch = Float64Scratch()
 
     for layer in range(n_layers):
         for dst_a, dst_b, src_sel in gather_chunks:
-            layer_clean[dst_a:dst_b] = seqs.data[layer, src_sel, :]
+            layer_clean[0, dst_a:dst_b] = seqs.data[layer, src_sel, :]
         for g_idx, (total_toks, sels) in enumerate(group_specs):
-            acc = np.zeros(d_model, dtype=np.float64)
-            for sel in sels:
-                chunk64 = np.asarray(layer_clean[sel, :], dtype=np.float64)
-                acc += chunk64.sum(axis=0)
-            layer_mean = acc / float(total_toks)
+            layer_mean, sq_sum = _mean_and_square_sum(
+                layer_clean, 0, sels, total_toks, scratch
+            )
             means[g_idx][layer] = layer_mean
-            sq_sum = 0.0
-            for sel in sels:
-                chunk64 = np.asarray(layer_clean[sel, :], dtype=np.float64)
-                diff = chunk64 - layer_mean
-                sq_sum += float(np.sum(diff * diff))
             rms_val = float(np.sqrt(sq_sum / float(total_toks * d_model)))
             rmss[g_idx][layer] = rms_val if rms_val > eps else 1.0
 
@@ -1235,7 +1288,7 @@ def trajectory_stats(
     """
     if window < 1:
         raise ValueError(f"window must be >= 1, got {window}")
-    sc = np.asarray(scores, dtype=np.float64)
+    sc = np.asarray(scores, dtype=np.float64, order="C")
     offs = np.asarray(offsets, dtype=np.int64)
     if sc.ndim != 2 or offs.ndim != 1 or offs.size < 2:
         raise ValueError("scores must be 2D (L, T) and offsets 1D")
@@ -1259,14 +1312,25 @@ def trajectory_stats(
     rmax_vals = mean_vals.copy()
     long_indices = np.flatnonzero(lengths >= window)
     if long_indices.size > 0:
-        inv_w = 1.0 / float(window)
-        for idx in long_indices:
-            start = int(offs[idx])
-            end = int(offs[idx + 1])
-            seg_cs = np.zeros((n_layers, end - start + 1), dtype=np.float64)
-            np.cumsum(sc[:, start:end], axis=1, out=seg_cs[:, 1:])
-            win_means = (seg_cs[:, window:] - seg_cs[:, :-window]) * inv_w
-            rmax_vals[:, idx] = win_means.max(axis=1)
+        # Every item is padded to the longest one with whatever follows it.
+        # Running sums go left to right, so the padding only reaches windows
+        # past the item's end, which the mask drops.
+        long_lengths = lengths[long_indices]
+        max_len = int(long_lengths.max())
+        gather = offs[long_indices][:, None] + np.arange(max_len)[None, :]
+        np.minimum(gather, sc.shape[1] - 1, out=gather)
+        seg_cs = np.zeros(
+            (n_layers, long_indices.size, max_len + 1), dtype=np.float64
+        )
+        np.cumsum(sc[:, gather], axis=2, out=seg_cs[:, :, 1:])
+        win_means = seg_cs[:, :, window:] - seg_cs[:, :, :-window]
+        win_means *= 1.0 / float(window)
+        past_end = (
+            np.arange(max_len + 1 - window)[None, :]
+            > (long_lengths - window)[:, None]
+        )
+        win_means[:, past_end] = -np.inf
+        rmax_vals[:, long_indices] = win_means.max(axis=2)
 
     out = np.empty((n_items, 4 * n_layers), dtype=np.float64)
     for layer in range(n_layers):
@@ -1657,12 +1721,13 @@ def _trajectory_features_chunked(
     n_out, chunks = _prepare_item_chunks(seqs, item_indices, chunk_items)
     n_layers = seqs.n_layers
     out = np.empty((n_out, 4 * n_layers), dtype=np.float64)
+    scratch = Float64Scratch()
     for layer in range(n_layers):
         base = 4 * layer
         w_l = w_raw[layer]
         b_l = float(b_raw[layer])
         for pos_a, pos_b, sel, local_offs in chunks:
-            chunk64 = np.asarray(seqs.data[layer, sel, :], dtype=np.float64)
+            chunk64 = scratch.load(seqs.data, layer, sel)
             tok_scores = (chunk64 @ w_l + b_l)[None, :]
             out[pos_a:pos_b, base : base + 4] = trajectory_stats(
                 tok_scores, local_offs, window=window
@@ -1685,12 +1750,13 @@ def _trajectory_features_grid_chunked(
     n_out, chunks = _prepare_item_chunks(seqs, None, chunk_items)
     n_layers, n_grid, _ = w_raw.shape
     out = np.empty((n_grid, n_out, 4 * n_layers), dtype=np.float64)
+    scratch = Float64Scratch()
     for layer in range(n_layers):
         base = 4 * layer
         w_l = w_raw[layer]
         b_l = b_raw[layer]
         for pos_a, pos_b, sel, local_offs in chunks:
-            chunk64 = np.asarray(seqs.data[layer, sel, :], dtype=np.float64)
+            chunk64 = scratch.load(seqs.data, layer, sel)
             tok_scores = (chunk64 @ w_l.T + b_l[None, :]).T
             chunk_stats = trajectory_stats(
                 tok_scores, local_offs, window=window
@@ -1884,12 +1950,11 @@ def _fit_part_a_layers_multi(
         np.empty((n_lam, n_sel_out, 4 * n_layers), dtype=np.float64)
         for _ in range(n_bases)
     ]
+    scratch = Float64Scratch()
     for layer in range(n_layers):
         base_col = 4 * layer
         for pos_a, pos_b, sel, local_offs in sel_chunks:
-            chunk64 = np.asarray(
-                select_seqs.data[layer, sel, :], dtype=np.float64
-            )
+            chunk64 = scratch.load(select_seqs.data, layer, sel)
             for b_idx in range(n_bases):
                 w_l = sel_w_raw[b_idx][layer]
                 b_l = sel_b_raw[b_idx][layer]
@@ -2020,9 +2085,7 @@ def _fit_part_a_layers_multi(
         base_col = 4 * layer
         for f_idx, (held_rows, f_chunks) in enumerate(fold_chunks_list):
             for pos_a, pos_b, sel, local_offs in f_chunks:
-                chunk64 = np.asarray(
-                    train_seqs.data[layer, sel, :], dtype=np.float64
-                )
+                chunk64 = scratch.load(train_seqs.data, layer, sel)
                 dst_rows = held_rows[pos_a:pos_b]
                 for b_idx in range(n_bases):
                     w_l = oof_w_raw[b_idx][f_idx][layer]
@@ -2343,23 +2406,25 @@ def _fit_part_a_for_basis(
     )
 
 
+# Basis, weights, biases, penalties and criteria per layer, then the stacker,
+# its selection criterion and its selection scores.
+_CandidateFit = tuple[
+    OrthogonalBasis,
+    Float64Array,
+    Float64Array,
+    Float64Array,
+    Float64Array,
+    ShrunkStackFit,
+    float,
+    Float64Array,
+]
+
+
 def _assemble_dmlt_orth_fit(
     standardizer: LayerStandardizer,
     rank_clean: Mapping[int, float],
     rank_worst: Mapping[int, float],
-    rank_fits: Mapping[
-        int,
-        tuple[
-            OrthogonalBasis,
-            Float64Array,
-            Float64Array,
-            Float64Array,
-            Float64Array,
-            ShrunkStackFit,
-            float,
-            Float64Array,
-        ],
-    ],
+    rank_fits: Mapping[int, _CandidateFit],
     *,
     clean_guard_tol: float,
     window: int,
@@ -2784,19 +2849,7 @@ class DMLTOrthLayerAccumulator:
         )
         rank_clean: dict[int, float] = {}
         rank_worst: dict[int, float] = {}
-        rank_fits: dict[
-            int,
-            tuple[
-                OrthogonalBasis,
-                Float64Array,
-                Float64Array,
-                Float64Array,
-                Float64Array,
-                ShrunkStackFit,
-                float,
-                Float64Array,
-            ],
-        ] = {}
+        rank_fits: dict[int, _CandidateFit] = {}
         for k in self._ranks:
             bases_k = tuple(q for q in self._bases[k] if q is not None)
             basis_k = OrthogonalBasis(bases_k)
@@ -2833,6 +2886,280 @@ class DMLTOrthLayerAccumulator:
             reports=reports,
             chunk_items=self._chunk_items,
         )
+
+
+@dataclass(frozen=True, eq=False)
+class DMLTOrthSuite:
+    """Fits returned together by `fit_dmlt_orth_suite`.
+
+    Attributes:
+        guarded: Fit at the rank the clean-CV guard selected, or None when no
+            candidate ranks were given.
+        ablations: Ungated fits by name, in the order they were requested.
+    """
+
+    guarded: DMLTOrthFit | None
+    ablations: Mapping[str, DMLTOrthFit]
+
+
+def fit_dmlt_orth_suite(
+    train_seqs: TokenSequences,
+    labels: IntArray,
+    pairs: IntArray,
+    texts: Sequence[str],
+    select_seqs: TokenSequences,
+    select_labels: IntArray,
+    *,
+    ablations: Mapping[str, int | OrthogonalBasis],
+    n_train_renderings: int = 1,
+    n_sel_conditions: int = 1,
+    pool_high: FloatArray | None = None,
+    pool_low: FloatArray | None = None,
+    candidate_ranks: Sequence[int] = CANDIDATE_RANKS,
+    reports: Sequence[tuple[TokenSequences, int]] = (),
+    lambdas: Sequence[float] = LAMBDAS,
+    stack_lambdas: Sequence[float] = STACK_LAMBDAS,
+    window: int = ROLLING_WINDOW,
+    n_folds: int = N_FOLDS,
+    fold_seed: int = 0,
+    clean_guard_tol: float = CLEAN_GUARD_TOL,
+    chunk_items: int = SCORE_CHUNK_ITEMS,
+    layer_chunk: int | None = None,
+    device: str = "cpu",
+    standardizer: LayerStandardizer | None = None,
+    fold_standardizers: Sequence[LayerStandardizer] | None = None,
+    train_last: Float32Array | None = None,
+    train_mean: Float64Array | None = None,
+) -> DMLTOrthSuite:
+    """Fits `DMLT-Orth` and its ablations in one shared pass (section 5.2).
+
+    Every returned fit is bit-identical to its own `fit_dmlt_orth` call. All
+    bases share one read of the training and selection tokens, and an
+    ablation at an integer rank reuses the candidate fit of that rank.
+
+    Args:
+        train_seqs: Training token sequences, length `len(labels) *
+            n_train_renderings` in text-major order with rendering 0 clean.
+        labels: Binary 0/1 labels of the training texts, shape `(n_train,)`.
+        pairs: Pair ids of the training texts, shape `(n_train,)`.
+        texts: Raw training texts, length `n_train`, for `cluster_pair_folds`.
+        select_seqs: Selection token sequences, length `len(select_labels) *
+            n_sel_conditions` in text-major order with condition 0 clean.
+        select_labels: Binary 0/1 labels of the selection texts.
+        ablations: Ungated fits by name, each an explicit basis or the rank
+            of the paired-level subspace to project out.
+        n_train_renderings: Renderings per training text (`1` for clean
+            training, `K` for decoy-augmented training).
+        n_sel_conditions: Conditions per selection text (condition 0 is clean).
+        pool_high: Unlabeled pool activations at `high` levels, `(L, M, W, d)`.
+        pool_low: Unlabeled pool activations at `low` levels, `(L, M, W, d)`.
+        candidate_ranks: Ranks evaluated by the clean-CV rank guard. Empty
+            fits the ablations alone.
+        reports: Optional `(report_seqs, n_conditions)` blocks every fit scores.
+        lambdas: Per-layer L2 logistic penalty grid.
+        stack_lambdas: `ShrunkStack` penalty grid.
+        window: Rolling mean window `W` (default 10).
+        n_folds: Number of pair/group cross-fitting folds (default 5).
+        fold_seed: Seed passed to `cluster_pair_folds`.
+        clean_guard_tol: Clean selection non-inferiority margin (default 0.005).
+        chunk_items: Items processed per streaming chunk.
+        layer_chunk: Optional maximum layers standardized and fitted together.
+            When None, adapts to keep chunk buffers within
+            `LOGISTIC_CHUNK_BYTES`.
+        device: Torch device for layer logistic fits.
+        standardizer: Optional precomputed clean standardizer, equal to
+            `fit_layer_standardizer(train_seqs, clean_indices,
+            chunk_items=chunk_items)`. Fitted here when None.
+        fold_standardizers: Optional precomputed per-fold clean
+            standardizers in `cluster_pair_folds` order, each fitted on
+            `fit_texts * n_train_renderings` with `chunk_items`. Fitted here
+            when None.
+        train_last: Optional precomputed `train_seqs.last_tokens_f32()`.
+        train_mean: Optional precomputed
+            `train_seqs.mean_tokens(chunk_items=chunk_items)`. Must be None
+            when every training sequence has one token.
+
+    Returns:
+        The rank-guarded fit, if any, and the ablations in given order.
+
+    Raises:
+        ValueError: If there is nothing to fit, or sequence counts, shapes,
+            `layer_chunk`, pool arguments, or precomputed statistics are
+            invalid.
+    """
+    if not candidate_ranks and not ablations:
+        raise ValueError("nothing to fit: no candidate ranks and no ablations")
+    if layer_chunk is not None and layer_chunk < 1:
+        raise ValueError(f"layer_chunk must be >= 1, got {layer_chunk}")
+    n_texts = int(labels.size)
+    if (
+        n_train_renderings < 1
+        or train_seqs.n_items != n_texts * n_train_renderings
+    ):
+        raise ValueError(
+            "train_seqs item count must equal len(labels) * n_train_renderings"
+        )
+    if (
+        n_sel_conditions < 1
+        or select_seqs.n_items != int(select_labels.size) * n_sel_conditions
+    ):
+        raise ValueError(
+            "select_seqs item count must equal len(select_labels) * "
+            "n_sel_conditions"
+        )
+    if (
+        select_seqs.n_layers != train_seqs.n_layers
+        or select_seqs.d_model != train_seqs.d_model
+    ):
+        raise ValueError("select_seqs layers and width must match train_seqs")
+
+    n_layers = train_seqs.n_layers
+    d_model = train_seqs.d_model
+    token_shape = (n_layers, train_seqs.n_items, d_model)
+    unit_lengths = bool(np.all(train_seqs.lengths == 1))
+    if standardizer is not None:
+        check_standardizer_shape(standardizer, n_layers, d_model)
+    if train_last is not None and (
+        train_last.shape != token_shape or train_last.dtype != np.float32
+    ):
+        raise ValueError(
+            f"train_last must be float32 of shape {token_shape}, got "
+            f"{train_last.dtype} {train_last.shape}"
+        )
+    if train_mean is not None and (
+        unit_lengths
+        or train_mean.shape != token_shape
+        or train_mean.dtype != np.float64
+    ):
+        raise ValueError(
+            f"train_mean must be float64 of shape {token_shape} and None "
+            "for unit-length sequences"
+        )
+    folds = mr.cluster_pair_folds(
+        pair_matrix(pairs), texts, n_folds=n_folds, seed=fold_seed
+    )
+    if fold_standardizers is not None:
+        check_fold_standardizers(
+            fold_standardizers, len(folds), n_layers, d_model
+        )
+
+    if standardizer is None and fold_standardizers is None:
+        standardizer, fold_stds = fit_clean_and_fold_standardizers(
+            train_seqs, folds, n_train_renderings, chunk_items=chunk_items
+        )
+    else:
+        if standardizer is None:
+            standardizer = fit_clean_standardizer(
+                train_seqs, n_train_renderings, chunk_items=chunk_items
+            )
+        fold_stds = (
+            fit_fold_standardizers(
+                train_seqs, folds, n_train_renderings, chunk_items=chunk_items
+            )
+            if fold_standardizers is None
+            else list(fold_standardizers)
+        )
+    if train_last is None:
+        train_last = train_seqs.last_tokens_f32()
+    if train_mean is None:
+        train_mean = mean_tokens_or_none(train_seqs, chunk_items=chunk_items)
+
+    ranks = sorted(
+        set(candidate_ranks)
+        | {spec for spec in ablations.values() if isinstance(spec, int)}
+    )
+    max_k = max(ranks, default=0)
+    if max_k > 0:
+        if pool_high is None or pool_low is None:
+            raise ValueError(
+                "pool_high and pool_low are required when max rank > 0"
+            )
+        full_basis = build_paired_subspace(
+            pool_high, pool_low, standardizer.rms, max_rank=max_k
+        )
+    else:
+        full_basis = OrthogonalBasis.empty(n_layers, d_model)
+    bases: dict[int | str, OrthogonalBasis] = {
+        k: full_basis.truncate(k) for k in ranks
+    }
+    for name, spec in ablations.items():
+        if not isinstance(spec, int):
+            bases[name] = spec
+
+    row_labels = np.repeat(labels, n_train_renderings)
+    part_a_results = _fit_part_a_layers_multi(
+        train_seqs,
+        train_last,
+        train_mean,
+        row_labels,
+        n_train_renderings,
+        folds,
+        fold_stds,
+        select_seqs,
+        select_labels,
+        n_sel_conditions,
+        standardizer,
+        list(bases.values()),
+        lambdas=lambdas,
+        window=window,
+        chunk_items=chunk_items,
+        layer_chunk=layer_chunk,
+        device=device,
+    )
+    clean_auroc: dict[int | str, float] = {}
+    fits: dict[int | str, _CandidateFit] = {}
+    for (key, basis), (
+        chosen_w,
+        chosen_b,
+        chosen_lambdas,
+        chosen_criteria,
+        sel_raw_feats,
+        oof_raw,
+    ) in zip(bases.items(), part_a_results, strict=True):
+        stacker, crit, sel_scores = _finalize_part_a_stack(
+            oof_raw,
+            sel_raw_feats,
+            row_labels,
+            select_labels,
+            n_layers=n_layers,
+            n_sel_conditions=n_sel_conditions,
+            stack_lambdas=stack_lambdas,
+        )
+        clean_auroc[key] = float(auroc(sel_scores[:, 0], select_labels))
+        fits[key] = (
+            basis,
+            chosen_w,
+            chosen_b,
+            chosen_lambdas,
+            chosen_criteria,
+            stacker,
+            float(crit),
+            sel_scores,
+        )
+
+    def assemble(keys: Mapping[int, int | str]) -> DMLTOrthFit:
+        """Runs the rank guard over the fits of `keys`, by reported rank."""
+        return _assemble_dmlt_orth_fit(
+            standardizer,
+            {rank: clean_auroc[key] for rank, key in keys.items()},
+            {rank: fits[key][6] for rank, key in keys.items()},
+            {rank: fits[key] for rank, key in keys.items()},
+            clean_guard_tol=clean_guard_tol,
+            window=window,
+            reports=reports,
+            chunk_items=chunk_items,
+        )
+
+    guarded = (
+        assemble({k: k for k in sorted(set(candidate_ranks))})
+        if candidate_ranks
+        else None
+    )
+    ablation_fits: dict[str, DMLTOrthFit] = {}
+    for name, spec in ablations.items():
+        key = spec if isinstance(spec, int) else name
+        ablation_fits[name] = assemble({max(bases[key].ranks, default=0): key})
+    return DMLTOrthSuite(guarded=guarded, ablations=ablation_fits)
 
 
 def fit_dmlt_orth(
@@ -2914,177 +3241,42 @@ def fit_dmlt_orth(
         ValueError: If sequence counts, shapes, `layer_chunk`, pool
             arguments, or precomputed statistics are invalid.
     """
-    if layer_chunk is not None and layer_chunk < 1:
-        raise ValueError(f"layer_chunk must be >= 1, got {layer_chunk}")
-    n_texts = int(labels.size)
-    if (
-        n_train_renderings < 1
-        or train_seqs.n_items != n_texts * n_train_renderings
-    ):
-        raise ValueError(
-            "train_seqs item count must equal len(labels) * n_train_renderings"
-        )
-    if (
-        n_sel_conditions < 1
-        or select_seqs.n_items != int(select_labels.size) * n_sel_conditions
-    ):
-        raise ValueError(
-            "select_seqs item count must equal len(select_labels) * "
-            "n_sel_conditions"
-        )
-    if (
-        select_seqs.n_layers != train_seqs.n_layers
-        or select_seqs.d_model != train_seqs.d_model
-    ):
-        raise ValueError("select_seqs layers and width must match train_seqs")
-
-    n_layers = train_seqs.n_layers
-    d_model = train_seqs.d_model
-    token_shape = (n_layers, train_seqs.n_items, d_model)
-    unit_lengths = bool(np.all(train_seqs.lengths == 1))
-    if standardizer is not None:
-        check_standardizer_shape(standardizer, n_layers, d_model)
-    if train_last is not None and (
-        train_last.shape != token_shape or train_last.dtype != np.float32
-    ):
-        raise ValueError(
-            f"train_last must be float32 of shape {token_shape}, got "
-            f"{train_last.dtype} {train_last.shape}"
-        )
-    if train_mean is not None and (
-        unit_lengths
-        or train_mean.shape != token_shape
-        or train_mean.dtype != np.float64
-    ):
-        raise ValueError(
-            f"train_mean must be float64 of shape {token_shape} and None "
-            "for unit-length sequences"
-        )
-    folds = mr.cluster_pair_folds(
-        pair_matrix(pairs), texts, n_folds=n_folds, seed=fold_seed
-    )
-    if fold_standardizers is not None:
-        check_fold_standardizers(
-            fold_standardizers, len(folds), n_layers, d_model
-        )
-
-    if standardizer is None and fold_standardizers is None:
-        standardizer, fold_stds = fit_clean_and_fold_standardizers(
-            train_seqs, folds, n_train_renderings, chunk_items=chunk_items
-        )
-    else:
-        if standardizer is None:
-            standardizer = fit_clean_standardizer(
-                train_seqs, n_train_renderings, chunk_items=chunk_items
-            )
-        fold_stds = (
-            fit_fold_standardizers(
-                train_seqs, folds, n_train_renderings, chunk_items=chunk_items
-            )
-            if fold_standardizers is None
-            else list(fold_standardizers)
-        )
-    if train_last is None:
-        train_last = train_seqs.last_tokens_f32()
-    if train_mean is None:
-        train_mean = mean_tokens_or_none(train_seqs, chunk_items=chunk_items)
-
+    shared: dict[str, Any] = {
+        "n_train_renderings": n_train_renderings,
+        "n_sel_conditions": n_sel_conditions,
+        "reports": reports,
+        "lambdas": lambdas,
+        "stack_lambdas": stack_lambdas,
+        "window": window,
+        "n_folds": n_folds,
+        "fold_seed": fold_seed,
+        "clean_guard_tol": clean_guard_tol,
+        "chunk_items": chunk_items,
+        "layer_chunk": layer_chunk,
+        "device": device,
+        "standardizer": standardizer,
+        "fold_standardizers": fold_standardizers,
+        "train_last": train_last,
+        "train_mean": train_mean,
+    }
+    args = (train_seqs, labels, pairs, texts, select_seqs, select_labels)
     if fixed_basis is not None:
-        rank_fixed = max(fixed_basis.ranks, default=0)
-        candidates: list[tuple[int, OrthogonalBasis]] = [
-            (rank_fixed, fixed_basis)
-        ]
-    else:
-        ranks_sorted = sorted(set(candidate_ranks))
-        if not ranks_sorted:
-            raise ValueError("candidate_ranks must be non-empty")
-        max_k = max(ranks_sorted)
-        if max_k > 0:
-            if pool_high is None or pool_low is None:
-                raise ValueError(
-                    "pool_high and pool_low are required when max rank > 0"
-                )
-            full_basis = build_paired_subspace(
-                pool_high, pool_low, standardizer.rms, max_rank=max_k
-            )
-        else:
-            full_basis = OrthogonalBasis.empty(
-                train_seqs.n_layers, train_seqs.d_model
-            )
-        candidates = [(k, full_basis.truncate(k)) for k in ranks_sorted]
-
-    rank_clean: dict[int, float] = {}
-    rank_worst: dict[int, float] = {}
-    rank_fits: dict[
-        int,
-        tuple[
-            OrthogonalBasis,
-            Float64Array,
-            Float64Array,
-            Float64Array,
-            Float64Array,
-            ShrunkStackFit,
-            float,
-            Float64Array,
-        ],
-    ] = {}
-    row_labels = np.repeat(labels, n_train_renderings)
-    part_a_results = _fit_part_a_layers_multi(
-        train_seqs,
-        train_last,
-        train_mean,
-        row_labels,
-        n_train_renderings,
-        folds,
-        fold_stds,
-        select_seqs,
-        select_labels,
-        n_sel_conditions,
-        standardizer,
-        [basis for _, basis in candidates],
-        lambdas=lambdas,
-        window=window,
-        chunk_items=chunk_items,
-        layer_chunk=layer_chunk,
-        device=device,
-    )
-    for (k, basis), (
-        chosen_w,
-        chosen_b,
-        chosen_lambdas,
-        chosen_criteria,
-        sel_raw_feats,
-        oof_raw,
-    ) in zip(candidates, part_a_results, strict=True):
-        stacker, crit, sel_scores_k = _finalize_part_a_stack(
-            oof_raw,
-            sel_raw_feats,
-            row_labels,
-            select_labels,
-            n_layers=train_seqs.n_layers,
-            n_sel_conditions=n_sel_conditions,
-            stack_lambdas=stack_lambdas,
+        suite = fit_dmlt_orth_suite(
+            *args,
+            ablations={"fixed": fixed_basis},
+            candidate_ranks=(),
+            **shared,
         )
-        rank_clean[k] = float(auroc(sel_scores_k[:, 0], select_labels))
-        rank_worst[k] = float(crit)
-        rank_fits[k] = (
-            basis,
-            chosen_w,
-            chosen_b,
-            chosen_lambdas,
-            chosen_criteria,
-            stacker,
-            crit,
-            sel_scores_k,
-        )
-
-    return _assemble_dmlt_orth_fit(
-        standardizer,
-        rank_clean,
-        rank_worst,
-        rank_fits,
-        clean_guard_tol=clean_guard_tol,
-        window=window,
-        reports=reports,
-        chunk_items=chunk_items,
-    )
+        return suite.ablations["fixed"]
+    if not candidate_ranks:
+        raise ValueError("candidate_ranks must be non-empty")
+    guarded = fit_dmlt_orth_suite(
+        *args,
+        ablations={},
+        candidate_ranks=candidate_ranks,
+        pool_high=pool_high,
+        pool_low=pool_low,
+        **shared,
+    ).guarded
+    assert guarded is not None
+    return guarded
