@@ -3860,10 +3860,11 @@ def test_fit_split_by_unit_filter_merges_into_an_uninterrupted_run(
     cfg = _resume_cfg("resume-unit-split")
     baseline = _resume_run(cfg, tmp_path / "baseline")
 
-    # The shares cut across arms, sizes and draws of one size.
+    # The shares cut across arms, clean sizes and draws of one size.
     shares = {
-        "a": "*/clean_regime1_*, sentiment/aug_regime2_n4_d1, */aug_*_n8_*",
-        "b": "*/clean_regime2_*,*/aug_regime2_n4_d0",
+        "a": "*/clean_regime1_n4, */clean_regime2_n8, "
+        "sentiment/aug_regime2_n4_d1, */aug_*_n8_*",
+        "b": "*/clean_regime1_n8,*/clean_regime2_n4,*/aug_regime2_n4_d0",
     }
     units: dict[str, Path] = {}
     for name, patterns in shares.items():
@@ -3913,6 +3914,18 @@ def test_unit_filter_rejects_patterns_that_match_nothing(
         i3._selected_units(i3.TASKS)
     monkeypatch.setenv(i3.UNIT_FILTER_ENV, "utility/clean_regime1_n64")
     assert i3._selected_units(i3.TASKS) == {"utility/clean_regime1_n64"}
+
+
+@pytest.mark.parametrize("stage", ["prepare", "pilot", "analysis"])
+def test_unit_filter_is_refused_outside_the_fit_stage(
+    stage: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv(i3.UNIT_FILTER_ENV, "sentiment/clean_*")
+    cfg = i3.Config(stage=stage)
+    run_dir = RunDir.create(cfg, out_root=tmp_path)
+    with pytest.raises(ValueError, match=f"{i3.UNIT_FILTER_ENV}.*{stage}"):
+        i3.run(cfg, run_dir)
+    assert not (run_dir.path / "run_log.json").exists()
 
 
 def test_fit_resumes_intra_task_after_lodo_crash_without_refitting_draws(

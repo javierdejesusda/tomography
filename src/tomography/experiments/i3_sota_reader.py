@@ -141,7 +141,10 @@ MAX_AUG_CACHE_ENV = "TOMOGRAPHY_I3_MAX_AUG_CACHE_BYTES"
 # leaves the run unfinished. To finish, copy every `resume/units` tree into
 # one of the directories and rerun the same command there without a filter.
 # Use one thread count (`OMP_NUM_THREADS`) for every process: it changes the
-# last bits of CPU factorizations, and no unit marker records it.
+# last bits of CPU factorizations, and no unit marker records it. Each process
+# computes its own `controls` unit and a copy keeps one of them, so compare
+# them first: unequal controls show that the forward passes of the hosts
+# differ, but equal ones say nothing about the CPU fits.
 UNIT_FILTER_ENV = "TOMOGRAPHY_I3_UNITS"
 ANALYSIS_RESAMPLES = srs.N_RESAMPLES
 NEURAL_EPOCHS: int | None = None
@@ -5700,6 +5703,10 @@ def _guard(config: Config, run_dir: RunDir) -> str | None:
         raise ValueError(
             f"I3 runs stage {config.stage} on {list(allowed)} only (sections "
             f"2.1 and 10), got {config.model!r}"
+        )
+    if config.stage != "fit" and os.environ.get(UNIT_FILTER_ENV, "").strip():
+        raise ValueError(
+            f"{UNIT_FILTER_ENV} applies to stage fit only, got {config.stage}"
         )
     gpu = config.stage in ("pilot", "fit")
     if gpu and not config.go.strip():
