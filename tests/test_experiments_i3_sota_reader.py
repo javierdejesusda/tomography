@@ -4448,6 +4448,51 @@ def test_extraction_without_controls_skips_the_lm_head(
         handle.remove()
 
 
+def test_pool_extraction_skips_the_lm_head(
+    tiny_qwen3_long: LoadedModel,
+) -> None:
+    rendered = [
+        i3.render(
+            "truth_universal", i3.Condition("test"), ex, ChatFormat("plain")
+        )
+        for ex in _synthetic_truth_atomic(n_per_topic=2)[:3]
+    ]
+    calls: list[int] = []
+    handle = _lm_head_calls(tiny_qwen3_long, calls)
+    try:
+        i3.extract_pool_last_tokens(
+            tiny_qwen3_long, rendered, task="truth_universal", batch_size=2
+        )
+    finally:
+        handle.remove()
+    assert calls == []
+
+
+def test_in_memory_extraction_never_joins_a_second_copy(
+    tiny_qwen3_long: LoadedModel, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rendered = [
+        i3.render(
+            "truth_universal", i3.Condition("test"), ex, ChatFormat("plain")
+        )
+        for ex in _synthetic_truth_atomic(n_per_topic=2)[:5]
+    ]
+    joined: list[int] = []
+    real = np.concatenate
+
+    def spy(*args: Any, **kwargs: Any) -> Any:
+        out = real(*args, **kwargs)
+        joined.append(out.nbytes)
+        return out
+
+    monkeypatch.setattr(np, "concatenate", spy)
+    ext = i3.extract_prompts(
+        tiny_qwen3_long, rendered, task="truth_universal", batch_size=2
+    )
+    assert ext.full_data.dtype == np.float32
+    assert ext.full_data.nbytes not in joined
+
+
 def test_stream_score_condition_groups_dmlt_and_skips_unused_controls(
     tiny_qwen3_long: LoadedModel, monkeypatch: pytest.MonkeyPatch
 ) -> None:

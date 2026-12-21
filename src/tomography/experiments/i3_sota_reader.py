@@ -34,6 +34,7 @@ import gc
 import hashlib
 import io
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -1887,28 +1888,23 @@ def extract_prompts(
         if layers is None
         else tuple(layers)
     )
-    pos_id, neg_id = _verbalizer_token_ids(loaded) if controls else (-1, -1)
+    verbalizers = _verbalizer_token_ids(loaded) if controls else None
 
+    total_tokens = _count_rendered_tokens(loaded, rendered)
+    shape = (len(layer_ids), total_tokens, loaded.d_model)
     full_mm: np.memmap[Any, np.dtype[np.float32]] | None = None
-    total_tokens = 0
     if cache_path is not None:
-        total_tokens = _count_rendered_tokens(loaded, rendered)
-        required_bytes = (
-            len(layer_ids)
-            * total_tokens
-            * loaded.d_model
-            * np.dtype(np.float32).itemsize
+        _check_disk_space(
+            cache_path, math.prod(shape) * np.dtype(np.float32).itemsize
         )
-        _check_disk_space(cache_path, required_bytes)
         cache_path.parent.mkdir(parents=True, exist_ok=True)
         full_mm = np.memmap(
-            cache_path,
-            dtype=np.float32,
-            mode="w+",
-            shape=(len(layer_ids), total_tokens, loaded.d_model),
+            cache_path, dtype=np.float32, mode="w+", shape=shape
         )
+    full_data: NDArray[np.float32] = (
+        np.empty(shape, dtype=np.float32) if full_mm is None else full_mm
+    )
 
-    chunks: list[NDArray[np.float32]] = []
     lengths_list: list[int] = []
     stim_bounds: list[tuple[int, int]] = []
     zs_scores = np.empty(len(rendered), dtype=np.float64)
@@ -1939,7 +1935,6 @@ def extract_prompts(
                     position_ids=encoded.position_ids.to(loaded.device),
                     use_cache=False,
                 )
-                logits = output.logits if controls else None
                 for row, length in enumerate(encoded.lengths):
                     tok_sel = _select_tokens(
                         "response", row, encoded, row, spans
@@ -1952,9 +1947,12 @@ def extract_prompts(
                         )
                     stim_bounds.append((t_start, t_end))
                     lengths_list.append(int(length))
-                    if logits is None:
+                    if verbalizers is None:
                         continue
-                    last_logits = logits[row, length - 1].to(torch.float64)
+                    pos_id, neg_id = verbalizers
+                    last_logits = output.logits[row, length - 1].to(
+                        torch.float64
+                    )
                     log_probs = torch.log_softmax(last_logits, dim=-1)
                     probs = torch.exp(log_probs)
                     ent = float(-(probs * log_probs).sum().item())
@@ -1962,42 +1960,28 @@ def extract_prompts(
                     zs_scores[first + row] = zs
                     entropies[first + row] = max(0.0, ent)
 
-                if full_mm is not None:
-                    for l_pos, layer in enumerate(layer_ids):
-                        act = captured[layer].float().detach().cpu().numpy()
-                        cur = tok_cursor
-                        for row, length in enumerate(encoded.lengths):
-                            ln = int(length)
-                            full_mm[l_pos, cur : cur + ln, :] = act[row, :ln, :]
-                            cur += ln
-                    tok_cursor += sum(int(ln) for ln in encoded.lengths)
-                else:
-                    stacked = torch.stack(
-                        [captured[layer].float() for layer in layer_ids], dim=0
-                    )
+                for l_pos, layer in enumerate(layer_ids):
+                    act = captured[layer].float().detach().cpu().numpy()
+                    cur = tok_cursor
                     for row, length in enumerate(encoded.lengths):
-                        chunks.append(
-                            stacked[:, row, :length, :].detach().cpu().numpy()
-                        )
+                        ln = int(length)
+                        full_data[l_pos, cur : cur + ln, :] = act[row, :ln, :]
+                        cur += ln
+                tok_cursor += sum(int(ln) for ln in encoded.lengths)
 
         offsets = np.zeros(len(rendered) + 1, dtype=np.int64)
         np.cumsum(lengths_list, out=offsets[1:])
-        if full_mm is not None:
-            if tok_cursor != total_tokens:
-                raise RuntimeError(
-                    f"token count mismatch: wrote {tok_cursor}, expected "
-                    f"{total_tokens}"
-                )
-            full_mm.flush()
-            full_data: NDArray[np.float32] = full_mm
-        else:
-            full_data = np.concatenate(chunks, axis=1).astype(
-                np.float32, copy=False
+        if tok_cursor != total_tokens:
+            raise RuntimeError(
+                f"token count mismatch: wrote {tok_cursor}, expected "
+                f"{total_tokens}"
             )
+        if full_mm is not None:
+            full_mm.flush()
     except Exception:
         if full_mm is not None:
             _close_memmap(full_mm)
-            del full_mm
+            del full_mm, full_data
             if cache_path is not None:
                 gc.collect()
                 cache_path.unlink(missing_ok=True)
@@ -2085,7 +2069,7 @@ def extract_pool_last_tokens(
             torch.inference_mode(),
             capture_residuals(loaded, layer_ids) as captured,
         ):
-            loaded.model(
+            loaded.decoder(
                 input_ids=encoded.input_ids.to(loaded.device),
                 attention_mask=encoded.attention_mask.to(loaded.device),
                 position_ids=encoded.position_ids.to(loaded.device),
