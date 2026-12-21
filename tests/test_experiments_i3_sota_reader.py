@@ -4520,6 +4520,43 @@ def test_extraction_without_controls_skips_the_lm_head(
         handle.remove()
 
 
+@pytest.mark.parametrize("controls", [True, False])
+def test_failed_extraction_removes_its_memmap_file(
+    tiny_qwen3_long: LoadedModel, tmp_path: Path, controls: bool
+) -> None:
+    rendered = [
+        i3.render(
+            "truth_universal", i3.Condition("test"), ex, ChatFormat("plain")
+        )
+        for ex in _synthetic_truth_atomic(n_per_topic=2)[:5]
+    ]
+    cache = tmp_path / "cache" / "full.dat"
+    file_seen: list[bool] = []
+
+    def fail_on_second_batch(*_: Any) -> None:
+        file_seen.append(cache.exists())
+        if len(file_seen) == 2:
+            raise RuntimeError("forward failed")
+
+    handle = tiny_qwen3_long.decoder.register_forward_pre_hook(
+        fail_on_second_batch
+    )
+    try:
+        with pytest.raises(RuntimeError, match="forward failed"):
+            i3.extract_prompts(
+                tiny_qwen3_long,
+                rendered,
+                task="truth_universal",
+                batch_size=2,
+                cache_path=cache,
+                controls=controls,
+            )
+    finally:
+        handle.remove()
+    assert file_seen == [True, True]
+    assert list(cache.parent.iterdir()) == []
+
+
 def test_pool_extraction_skips_the_lm_head(
     tiny_qwen3_long: LoadedModel,
 ) -> None:
