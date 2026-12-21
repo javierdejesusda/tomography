@@ -29,6 +29,7 @@ from dataclasses import dataclass
 from dataclasses import replace
 import datetime
 import errno
+from fnmatch import fnmatchcase
 from functools import partial
 import gc
 import hashlib
@@ -134,6 +135,12 @@ MAX_AUG_CACHE_BYTES: int | None = None
 # with two runs on one host; larger draws then run layer-sharded, as on
 # a small disk. Each draw's `aug_cache_mode` record keeps the budget used.
 MAX_AUG_CACHE_ENV = "TOMOGRAPHY_I3_MAX_AUG_CACHE_BYTES"
+# Splits one fit across processes: comma-separated shell patterns over
+# `<task>/<unit>`, e.g. "*/clean_*" and "*/aug_*". Each process needs its own
+# run directory, stops with `PartialFitError` once its units are saved, and
+# leaves the run unfinished. To finish, copy every `resume/units` tree into
+# one of the directories and rerun the same command there without a filter.
+UNIT_FILTER_ENV = "TOMOGRAPHY_I3_UNITS"
 ANALYSIS_RESAMPLES = srs.N_RESAMPLES
 NEURAL_EPOCHS: int | None = None
 MLP_EPOCHS_ABLATION = tr.MLP_EPOCHS
@@ -386,6 +393,10 @@ class PreregisteredStopError(RuntimeError):
         """Stores the structured deviation record."""
         super().__init__(str(record["message"]))
         self.record = dict(record)
+
+
+class PartialFitError(RuntimeError):
+    """Raised when a unit-filtered fit saved its share of the units."""
 
 
 def _stop(
@@ -4743,6 +4754,36 @@ def _aug_unit_name(size: int, draw_idx: int) -> str:
     return f"aug_regime2_n{size}_d{draw_idx}"
 
 
+def _selected_units(tasks: Sequence[TaskName]) -> frozenset[str] | None:
+    """Returns the `<task>/<unit>` names this process fits, or None for all.
+
+    Args:
+        tasks: Tasks of this run.
+
+    Returns:
+        The units matched by `UNIT_FILTER_ENV`, or None when it is unset.
+
+    Raises:
+        ValueError: If a pattern matches no unit.
+    """
+    raw = os.environ.get(UNIT_FILTER_ENV, "").strip()
+    if not raw:
+        return None
+    names = []
+    for task in tasks:
+        for size, n_draws in DRAW_SIZES[task]:
+            units = [_clean_unit_name(regime, size) for regime in REGIMES]
+            units += [_aug_unit_name(size, idx) for idx in range(n_draws)]
+            names += [f"{task}/{unit}" for unit in units]
+    selected: set[str] = set()
+    for pattern in (part.strip() for part in raw.split(",")):
+        hits = [name for name in names if fnmatchcase(name, pattern)]
+        if not hits:
+            raise ValueError(f"{UNIT_FILTER_ENV} matches no unit: {pattern!r}")
+        selected.update(hits)
+    return frozenset(selected)
+
+
 def _write_unit_checkpoint(
     run_dir: RunDir,
     task: str,
@@ -6088,6 +6129,9 @@ def _fit_stage(run_dir: RunDir, config: Config, cuda: str | None) -> None:
     task and unit marker is checked against the commit, config and device
     before the model loads, so a mismatch stops the fit at once.
 
+    With `UNIT_FILTER_ENV` set, only the matching units are fitted and no task
+    is assembled, so several processes can share the units of one run.
+
     Args:
         run_dir: The run directory.
         config: The I3 configuration.
@@ -6096,6 +6140,7 @@ def _fit_stage(run_dir: RunDir, config: Config, cuda: str | None) -> None:
     Raises:
         ValueError: If a marker comes from another commit, config or device,
             or a stage setting is invalid.
+        PartialFitError: If a unit filter is set, once its units are saved.
     """
     t_start = time.perf_counter()
     marker_device = cuda or "cpu"
@@ -6122,6 +6167,7 @@ def _fit_stage(run_dir: RunDir, config: Config, cuda: str | None) -> None:
         device = "cuda" if torch.cuda.is_available() else "cpu"
     run_dir.update_meta(fit_device=device)
     tasks: tuple[TaskName, ...] = (PILOT_TASK,) if is_pilot else TASKS
+    selected_units = None if is_pilot else _selected_units(tasks)
     markers = _load_task_markers(run_dir, tasks, device=marker_device)
     unit_markers = _load_unit_markers(run_dir, tasks, device=marker_device)
 
@@ -6302,17 +6348,25 @@ def _fit_stage(run_dir: RunDir, config: Config, cuda: str | None) -> None:
                     n_ep=len(ep_conds),
                 )
 
+            def _is_selected(unit: str, _task: str = task) -> bool:
+                return (
+                    selected_units is None
+                    or f"{_task}/{unit}" in selected_units
+                )
+
             missing_r1_clean = [
                 sz
                 for sz in t_draws
                 if "regime1" in active_regimes
                 and ("regime1", sz) not in intact_clean
+                and _is_selected(_clean_unit_name("regime1", sz))
             ]
             missing_r2_clean = [
                 sz
                 for sz in t_draws
                 if "regime2" in active_regimes
                 and ("regime2", sz) not in intact_clean
+                and _is_selected(_clean_unit_name("regime2", sz))
             ]
             missing_aug = (
                 [
@@ -6320,6 +6374,7 @@ def _fit_stage(run_dir: RunDir, config: Config, cuda: str | None) -> None:
                     for sz, per in t_draws.items()
                     for di in range(len(per))
                     if (sz, di) not in intact_aug
+                    and _is_selected(_aug_unit_name(sz, di))
                 ]
                 if (not is_pilot and AUG_READERS)
                 else []
@@ -6541,10 +6596,13 @@ def _fit_stage(run_dir: RunDir, config: Config, cuda: str | None) -> None:
                                     regime
                                 )
 
+                                missing_clean = (
+                                    missing_r1_clean
+                                    if regime == "regime1"
+                                    else missing_r2_clean
+                                )
                                 for size, per_size in t_draws.items():
-                                    if not is_pilot and (
-                                        (regime, size) in intact_clean
-                                    ):
+                                    if size not in missing_clean:
                                         continue
                                     n_draws = len(per_size)
                                     sel_buf_u: dict[
@@ -7028,7 +7086,7 @@ def _fit_stage(run_dir: RunDir, config: Config, cuda: str | None) -> None:
                                     for draw_idx, draw_pairs in enumerate(
                                         per_size
                                     ):
-                                        if (size, draw_idx) in intact_aug:
+                                        if (size, draw_idx) not in missing_aug:
                                             continue
                                         uids = [
                                             u
@@ -7459,6 +7517,9 @@ def _fit_stage(run_dir: RunDir, config: Config, cuda: str | None) -> None:
                 )
                 continue
 
+            if selected_units is not None:
+                continue
+
             # Fallback when all draw units are intact and only controls lack.
             if controls_marker is None:
                 sel_zs_fb, sel_ent_fb = _extract_selection_controls(
@@ -7572,6 +7633,12 @@ def _fit_stage(run_dir: RunDir, config: Config, cuda: str | None) -> None:
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
 
+    if selected_units is not None:
+        raise PartialFitError(
+            f"saved the units of the unit filter ({UNIT_FILTER_ENV}) in "
+            f"{run_dir.path}; merge every share there and rerun without the "
+            "filter to finish"
+        )
     timings["total_s"] = time.perf_counter() - t_start
     run_dir.write_json("checks", checks)
     run_dir.write_json("ood_anchors", ood_summary)

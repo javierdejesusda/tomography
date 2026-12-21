@@ -3843,6 +3843,78 @@ def test_fit_resumes_intra_task_across_clean_and_aug_draws_bit_identically(
     _assert_same_key_order(baseline.path, resumed.path)
 
 
+def test_fit_split_by_unit_filter_merges_into_an_uninterrupted_run(
+    tiny_qwen3_long: LoadedModel,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _patch_fast_unit_resume(
+        tiny_qwen3_long,
+        monkeypatch,
+        tasks=("sentiment", "truth_universal"),
+        draw_sizes={
+            "sentiment": ((4, 2), (8, 1)),
+            "truth_universal": ((4, 1), (8, 1)),
+        },
+    )
+    cfg = _resume_cfg("resume-unit-split")
+    baseline = _resume_run(cfg, tmp_path / "baseline")
+
+    # The shares cut across arms, sizes and draws of one size.
+    shares = {
+        "a": "*/clean_regime1_*, sentiment/aug_regime2_n4_d1, */aug_*_n8_*",
+        "b": "*/clean_regime2_*,*/aug_regime2_n4_d0",
+    }
+    units: dict[str, Path] = {}
+    for name, patterns in shares.items():
+        with monkeypatch.context() as patch:
+            patch.setenv(i3.UNIT_FILTER_ENV, patterns)
+            with pytest.raises(i3.PartialFitError, match="unit filter"):
+                _resume_run(cfg, tmp_path / name)
+        path = RunDir.path_for(cfg, out_root=tmp_path / name)
+        assert RunDir.open(path).meta.get("finished_at") is None
+        assert not list(path.glob("scores*"))
+        assert not list((path / "resume").glob("task_*.json"))
+        units[name] = path / "resume" / "units"
+    fitted = {
+        name: {
+            f"{p.parent.name}/{p.stem}"
+            for p in root.glob("*/*.json")
+            if p.stem != "controls"
+        }
+        for name, root in units.items()
+    }
+    assert fitted["a"].isdisjoint(fitted["b"])
+    assert "sentiment/aug_regime2_n4_d1" in fitted["a"]
+    assert "sentiment/aug_regime2_n4_d0" in fitted["b"]
+    assert len(fitted["a"] | fitted["b"]) == 13
+
+    shutil.copytree(units["b"], units["a"], dirs_exist_ok=True)
+    with monkeypatch.context() as patch:
+
+        def no_fit(**_: Any) -> Any:
+            raise AssertionError("a merged run must not refit any unit")
+
+        patch.setattr(i3, "_fit_comparator_suite", no_fit)
+        merged = _resume_run(cfg, tmp_path / "a")
+
+    assert not units["a"].exists()
+    _assert_same_outputs(baseline.path, merged.path)
+    _assert_same_key_order(baseline.path, merged.path)
+
+
+def test_unit_filter_rejects_patterns_that_match_nothing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv(i3.UNIT_FILTER_ENV, raising=False)
+    assert i3._selected_units(i3.TASKS) is None
+    monkeypatch.setenv(i3.UNIT_FILTER_ENV, "sentiment/aug_*, sentiment/agu_*")
+    with pytest.raises(ValueError, match="agu_"):
+        i3._selected_units(i3.TASKS)
+    monkeypatch.setenv(i3.UNIT_FILTER_ENV, "utility/clean_regime1_n64")
+    assert i3._selected_units(i3.TASKS) == {"utility/clean_regime1_n64"}
+
+
 def test_fit_resumes_intra_task_after_lodo_crash_without_refitting_draws(
     tiny_qwen3_long: LoadedModel,
     tmp_path: Path,
