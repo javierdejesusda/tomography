@@ -1,3 +1,4 @@
+from collections import Counter
 from collections.abc import Callable
 from collections.abc import Sequence
 from pathlib import Path
@@ -2645,6 +2646,56 @@ def test_epoch_chunk_cache_host_tier_skips_chunks_without_plus_zero_padding(
     assert cache.host_used_bytes == 0
 
 
+def test_epoch_chunk_cache_host_tier_checks_each_chunk_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    mask = torch.tensor([[True, True, False], [True, False, False]])
+    lengths = torch.tensor([2, 1], dtype=torch.int64)
+    base = torch.randn((2, 3, 4), generator=torch.Generator().manual_seed(5))
+    good = base.masked_fill(~mask.unsqueeze(-1), 0.0)
+    bad_pad = good.clone()
+    bad_pad[1, 2, :] = 1.0
+    chunks = {
+        (0, 2): good,
+        (2, 4): bad_pad,
+        (4, 6): good + 1.0 * mask[..., None],
+    }
+    loads: Counter[tuple[int, int]] = Counter()
+
+    def loader(start: int, end: int) -> sota_comparators.ChunkTensors:
+        loads[(start, end)] += 1
+        return chunks[(start, end)].clone(), mask.clone(), lengths.clone()
+
+    scans = 0
+    orig_scan = sota_comparators._plus_zero_padded
+
+    def counting_scan(x: torch.Tensor, m: torch.Tensor) -> bool:
+        nonlocal scans
+        scans += 1
+        return orig_scan(x, m)
+
+    monkeypatch.setattr(sota_comparators, "_plus_zero_padded", counting_scan)
+    # Room for the first chunk only: the third passes the "tier full" check
+    # but not the size check.
+    one_chunk = _host_tier_bytes((good, mask, lengths))
+    cache = sota_comparators._EpochChunkCache(
+        loader, budget=0, host_budget=one_chunk + 1
+    )
+    epochs = 4
+    for _ in range(epochs):
+        for key, want in chunks.items():
+            got_x, got_m, got_l = cache(*key)
+            assert torch.equal(got_x.view(torch.uint8), want.view(torch.uint8))
+            assert torch.equal(got_m, mask)
+            assert torch.equal(got_l, lengths)
+    assert loads == {(0, 2): 1, (2, 4): epochs, (4, 6): epochs}
+    assert cache.host_used_bytes == one_chunk
+    # A chunk the tier refuses once is refused for good (the loader is
+    # deterministic and the tier never frees bytes), so it is never
+    # scanned again.
+    assert scans == len(chunks)
+
+
 def test_epoch_chunk_cache_host_tier_respects_budget_after_device_tier(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -2763,9 +2814,11 @@ def test_ram_limit_bytes_takes_the_lower_of_physical_ram_and_cgroup_limit(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     v2 = tmp_path / "memory.max"
-    v1 = tmp_path / "memory.limit_in_bytes"
+    v1 = tmp_path / "memory" / "memory.limit_in_bytes"
+    v1.parent.mkdir()
+    monkeypatch.setattr(sota_comparators, "_CGROUP_ROOT", tmp_path)
     monkeypatch.setattr(
-        sota_comparators, "_CGROUP_MEMORY_LIMIT_FILES", (v2, v1)
+        sota_comparators, "_PROC_SELF_CGROUP", tmp_path / "missing"
     )
     host = 251 * _GIB
     monkeypatch.setattr(sota_comparators, "_physical_ram_bytes", lambda: host)
@@ -2785,6 +2838,42 @@ def test_ram_limit_bytes_takes_the_lower_of_physical_ram_and_cgroup_limit(
     assert sota_comparators._ram_limit_bytes() is None
     v1.write_text(f"{48 * _GIB}\n")
     assert sota_comparators._ram_limit_bytes() == 48 * _GIB
+
+
+def test_cgroup_limit_includes_the_process_cgroup_and_its_ancestors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "cgroup"
+    proc = tmp_path / "self_cgroup"
+    monkeypatch.setattr(sota_comparators, "_CGROUP_ROOT", root)
+    monkeypatch.setattr(sota_comparators, "_PROC_SELF_CGROUP", proc)
+    host = 251 * _GIB
+    monkeypatch.setattr(sota_comparators, "_physical_ram_bytes", lambda: host)
+    # cgroup v2 without a cgroup namespace (a systemd session or a job
+    # slice): the limit sits on the process's cgroup or an ancestor.
+    proc.write_text("0::/user.slice/user-1000.slice/session-7.scope\n")
+    session = root / "user.slice" / "user-1000.slice" / "session-7.scope"
+    session.mkdir(parents=True)
+    (session / "memory.max").write_text("max\n")
+    assert sota_comparators._ram_limit_bytes() == host
+    (root / "user.slice" / "memory.max").write_text(f"{64 * _GIB}\n")
+    assert sota_comparators._ram_limit_bytes() == 64 * _GIB
+    (session / "memory.max").write_text(f"{32 * _GIB}\n")
+    assert sota_comparators._ram_limit_bytes() == 32 * _GIB
+    # cgroup v1: the memory controller's own hierarchy.
+    proc.write_text("12:pids:/slurm/job_9\n7:cpuset,memory:/slurm/job_9\n")
+    job = root / "memory" / "slurm" / "job_9"
+    job.mkdir(parents=True)
+    (job / "memory.limit_in_bytes").write_text(f"{16 * _GIB}\n")
+    assert sota_comparators._ram_limit_bytes() == 16 * _GIB
+    # A path outside the cgroup namespace is never followed.
+    escaped = tmp_path / "outside"
+    escaped.mkdir()
+    (escaped / "memory.max").write_text(f"{1 * _GIB}\n")
+    proc.write_text("0::/../outside\n")
+    assert sota_comparators._ram_limit_bytes() == host
+    proc.write_bytes(b"\xff\xfe")
+    assert sota_comparators._ram_limit_bytes() == host
 
 
 @pytest.mark.parametrize(

@@ -122,10 +122,12 @@ PROBE_HOST_CACHE_BYTES: int | None = None
 PROBE_HOST_CACHE_RAM_FRACTION = 0.4
 PROBE_HOST_CACHE_MAX_BYTES = 32 * 1024**3
 PROBE_HOST_CACHE_ENV = "TOMOGRAPHY_PROBE_HOST_CACHE_BYTES"
-_CGROUP_MEMORY_LIMIT_FILES = (
-    Path("/sys/fs/cgroup/memory.max"),
-    Path("/sys/fs/cgroup/memory/memory.limit_in_bytes"),
-)
+# The cgroup mount and this process's cgroup membership. A container with its
+# own cgroup namespace sees its limit at the mount root; a process without one
+# (a systemd session or a batch job's slice) has it on its own cgroup or an
+# ancestor, so the limit files of every level count.
+_CGROUP_ROOT = Path("/sys/fs/cgroup")
+_PROC_SELF_CGROUP = Path("/proc/self/cgroup")
 
 
 @dataclass(frozen=True, eq=False)
@@ -416,10 +418,45 @@ def _physical_ram_bytes() -> int | None:
     return int(pages) * int(page_size)
 
 
+def _cgroup_memory_limit_files() -> list[Path]:
+    """Lists the memory limit files of this process's cgroups.
+
+    Returns:
+        The v2 and v1 files at the mount root, then those of the process's
+        own cgroup and each ancestor named in `_PROC_SELF_CGROUP`. Paths
+        that leave the cgroup namespace (`..`) are skipped.
+    """
+    v1_root = _CGROUP_ROOT / "memory"
+    files = [_CGROUP_ROOT / "memory.max", v1_root / "memory.limit_in_bytes"]
+    try:
+        lines = _PROC_SELF_CGROUP.read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeDecodeError):
+        return files
+    for line in lines:
+        parts = line.split(":", 2)
+        if len(parts) != 3:
+            continue
+        _, controllers, rel = parts
+        if not controllers:
+            base, name = _CGROUP_ROOT, "memory.max"
+        elif "memory" in controllers.split(","):
+            base, name = v1_root, "memory.limit_in_bytes"
+        else:
+            continue
+        segs = [seg for seg in rel.split("/") if seg]
+        if ".." in segs:
+            continue
+        files.extend(
+            base.joinpath(*segs[:depth]) / name
+            for depth in range(len(segs), 0, -1)
+        )
+    return files
+
+
 def _cgroup_memory_limit_bytes() -> int | None:
     """Returns the tightest cgroup memory limit in bytes, or None if unset."""
     limits: list[int] = []
-    for path in _CGROUP_MEMORY_LIMIT_FILES:
+    for path in _cgroup_memory_limit_files():
         try:
             raw = path.read_text(encoding="ascii").strip()
         except (OSError, UnicodeDecodeError):
@@ -564,6 +601,10 @@ class _EpochChunkCache:
         self._used = 0
         self._host_used = 0
         self._chunks: dict[tuple[int, int], ChunkTensors] = {}
+        # Chunks the host tier refused. The loader is deterministic and the
+        # tier never frees bytes, so a refusal is final and the chunk is not
+        # scanned again.
+        self._host_refused: set[tuple[int, int]] = set()
         self._host: dict[
             tuple[int, int],
             tuple[
@@ -593,13 +634,15 @@ class _EpochChunkCache:
 
     def _store_host(self, key: tuple[int, int], chunk: ChunkTensors) -> None:
         x, mask, lengths = chunk
-        if self._host_used >= self._host_budget:
+        if self._host_used >= self._host_budget or key in self._host_refused:
             return
         if not _plus_zero_padded(x, mask):
+            self._host_refused.add(key)
             return
         rows = x[mask]
         n_bytes = int(rows.nbytes + mask.nbytes + lengths.nbytes)
         if self._host_used + n_bytes > self._host_budget:
+            self._host_refused.add(key)
             return
         self._host[key] = (
             rows.detach().cpu().contiguous(),
