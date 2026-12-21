@@ -5,6 +5,7 @@ from collections.abc import Callable
 from collections.abc import Mapping
 from collections.abc import Sequence
 import copy
+import dataclasses
 import errno
 import gc
 import json
@@ -1037,6 +1038,7 @@ def test_fit_stage_streaming_cleanup_and_pilot_clean_only(
         layers: Sequence[int] | None = None,
         batch_size: int = 8,
         cache_path: Path | None = None,
+        controls: bool = True,
     ) -> i3.ExtractedPrompts:
         extract_calls.append((len(rendered), cache_path))
         return orig_extract(
@@ -1046,6 +1048,7 @@ def test_fit_stage_streaming_cleanup_and_pilot_clean_only(
             layers=layers,
             batch_size=batch_size,
             cache_path=cache_path,
+            controls=controls,
         )
 
     def spy_pool(
@@ -1208,6 +1211,7 @@ def test_fit_stage_phase_split_disk_footprint_and_mmap_tracking(
         layers: Sequence[int] | None = None,
         batch_size: int = 8,
         cache_path: Path | None = None,
+        controls: bool = True,
     ) -> i3.ExtractedPrompts:
         if cache_path is not None:
             seen_cache_names.append(cache_path.name)
@@ -1220,6 +1224,7 @@ def test_fit_stage_phase_split_disk_footprint_and_mmap_tracking(
             layers=layers,
             batch_size=batch_size,
             cache_path=cache_path,
+            controls=controls,
         )
 
     def spy_fit_suite(**kwargs: Any) -> Any:
@@ -1464,6 +1469,7 @@ def test_fit_stage_sharded_aug_suite_matches_monolithic_all_readers(
             layers: Sequence[int] | None = None,
             batch_size: int = 8,
             cache_path: Path | None = None,
+            controls: bool = True,
         ) -> i3.ExtractedPrompts:
             if cache_path is not None:
                 active = sorted(p.name for p in scratch_root.rglob("*.dat"))
@@ -1481,6 +1487,7 @@ def test_fit_stage_sharded_aug_suite_matches_monolithic_all_readers(
                 layers=layers,
                 batch_size=batch_size,
                 cache_path=cache_path,
+                controls=controls,
             )
 
         monkeypatch.setattr(i3, "MAX_AUG_CACHE_BYTES", max_aug_bytes)
@@ -1689,6 +1696,7 @@ def test_sharded_aug_suite_subsets_and_stream_loader_caching(
             layers: Sequence[int] | None = None,
             batch_size: int = 8,
             cache_path: Path | None = None,
+            controls: bool = True,
         ) -> i3.ExtractedPrompts:
             if cache_path is not None:
                 seen.append(cache_path.name)
@@ -1699,6 +1707,7 @@ def test_sharded_aug_suite_subsets_and_stream_loader_caching(
                 layers=layers,
                 batch_size=batch_size,
                 cache_path=cache_path,
+                controls=controls,
             )
 
         monkeypatch.setattr(i3, "AUG_READERS", aug_readers)
@@ -1852,6 +1861,7 @@ def test_fit_stage_fail_fast_validation_and_aug_cache_telemetry(
         layers: Sequence[int] | None = None,
         batch_size: int = 8,
         cache_path: Path | None = None,
+        controls: bool = True,
     ) -> i3.ExtractedPrompts:
         if cache_path is not None and cache_path.name.startswith("tr_aug_"):
             shard_extract_calls.append(cache_path.name)
@@ -1862,6 +1872,7 @@ def test_fit_stage_fail_fast_validation_and_aug_cache_telemetry(
             layers=layers,
             batch_size=batch_size,
             cache_path=cache_path,
+            controls=controls,
         )
 
     monkeypatch.setattr(i3, "extract_prompts", spy_extract_failfast)
@@ -4328,3 +4339,202 @@ def test_max_aug_cache_env_cap_shards_the_aug_draw(
     assert modes
     assert all(m["mode"] == "sharded" for m in modes)
     assert all(m["budget_bytes"] == 1 for m in modes)
+
+
+def _dmlt_suite_fits(seed: int) -> tuple[TokenSequences, list[Any]]:
+    """Fits three small DMLT variants and returns them with their inputs."""
+    inp = _synthetic_dmlt_inputs(1, seed=seed)
+    suite = dmlt.fit_dmlt_orth_suite(
+        inp["train_seqs"],
+        inp["labels"],
+        inp["pairs"],
+        inp["raw_texts"],
+        inp["select_seqs"],
+        inp["select_labels"],
+        ablations={"none": 0, "paired": 3},
+        n_sel_conditions=2,
+        pool_high=inp["pool_high"],
+        pool_low=inp["pool_low"],
+        candidate_ranks=(0, 3),
+        n_folds=2,
+    )
+    assert suite.guarded is not None
+    return inp["select_seqs"], [suite.guarded, *suite.ablations.values()]
+
+
+def test_dmlt_scorer_group_shares_one_conversion_per_token_chunk(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    base, fits = _dmlt_suite_fits(seed=61)
+    # More than one 64-item chunk, the last one partial.
+    seqs = TokenSequences.from_lists(
+        [
+            base.data[:, base.offsets[i] : base.offsets[i + 1], :]
+            for i in [*range(base.n_items)] * 5
+        ]
+    )
+    assert seqs.n_items % 64 != 0
+    scorers = [i3._make_dmlt_scorer(fit) for fit in fits]
+    refs = [fit.score_sequences(seqs, chunk_items=64) for fit in fits]
+    for scorer, ref in zip(scorers, refs, strict=True):
+        assert np.array_equal(scorer(seqs), ref)
+
+    loads: list[int] = []
+    real_load = dmlt.Float64Scratch.load
+
+    def spy_load(self: Any, data: Any, layer: int, selector: Any) -> Any:
+        loads.append(layer)
+        return real_load(self, data, layer, selector)
+
+    monkeypatch.setattr(dmlt.Float64Scratch, "load", spy_load)
+    got = i3._score_dmlt_group(scorers, seqs)
+
+    assert len(got) == len(refs)
+    for vec, ref in zip(got, refs, strict=True):
+        assert np.array_equal(vec, ref)
+    n_chunks = -(-seqs.n_items // 64)
+    assert loads == [
+        layer for layer in range(seqs.n_layers) for _ in range(n_chunks)
+    ]
+
+
+def test_dmlt_scorer_group_rejects_mixed_windows() -> None:
+    seqs, fits = _dmlt_suite_fits(seed=62)
+    scorer = i3._make_dmlt_scorer(fits[0])
+    other = dataclasses.replace(scorer, window=scorer.window + 1)
+    with pytest.raises(ValueError, match="window"):
+        i3._score_dmlt_group([scorer, other], seqs)
+
+
+def _lm_head_calls(loaded: LoadedModel, calls: list[int]) -> Any:
+    """Counts forward passes through the LM head of `loaded`."""
+    head = loaded.model.get_output_embeddings()
+    return head.register_forward_hook(lambda *_: calls.append(1))
+
+
+def test_extraction_without_controls_skips_the_lm_head(
+    tiny_qwen3_long: LoadedModel, tmp_path: Path
+) -> None:
+    chat = ChatFormat("plain")
+    rendered = [
+        i3.render("truth_universal", i3.Condition("test"), ex, chat)
+        for ex in _synthetic_truth_atomic(n_per_topic=2)[:5]
+    ]
+    calls: list[int] = []
+    handle = _lm_head_calls(tiny_qwen3_long, calls)
+    try:
+        full = i3.extract_prompts(
+            tiny_qwen3_long, rendered, task="truth_universal", batch_size=2
+        )
+        assert len(calls) == 3
+        for cache in (None, tmp_path / "bare.dat"):
+            bare = i3.extract_prompts(
+                tiny_qwen3_long,
+                rendered,
+                task="truth_universal",
+                batch_size=2,
+                cache_path=cache,
+                controls=False,
+            )
+            assert bare.zero_shot_log_odds is None
+            assert bare.next_token_entropy is None
+            assert np.array_equal(bare.full_data, full.full_data)
+            assert np.array_equal(bare.offsets, full.offsets)
+            assert np.array_equal(bare.stim_ranges, full.stim_ranges)
+            assert bare.prompt_texts == full.prompt_texts
+            i3._close_memmap(bare.full_data)
+        assert len(calls) == 3
+    finally:
+        handle.remove()
+
+
+def test_stream_score_condition_groups_dmlt_and_skips_unused_controls(
+    tiny_qwen3_long: LoadedModel, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    chat = ChatFormat("plain")
+    rendered = [
+        i3.render("truth_universal", i3.Condition("test"), ex, chat)
+        for ex in _synthetic_truth_atomic(n_per_topic=2)[:5]
+    ]
+    n_layers, width = tiny_qwen3_long.n_layers, tiny_qwen3_long.d_model
+    rng = np.random.default_rng(3)
+
+    def scorer(scale: float) -> Any:
+        return i3._DmltScorer(
+            w_raw=scale * rng.standard_normal((n_layers, width)),
+            b_raw=rng.standard_normal(n_layers),
+            stacker=dmlt.ShrunkStackFit(
+                weights=rng.standard_normal(4 * n_layers),
+                bias=0.25,
+                lam=1.0,
+                prior=dmlt.shrunk_stack_prior(n_layers),
+                oof_mean=np.zeros(4 * n_layers),
+                oof_std=np.ones(4 * n_layers),
+            ),
+            window=3,
+        )
+
+    def last_norm(seqs: TokenSequences) -> np.ndarray:
+        return np.linalg.norm(seqs.last_tokens()[-1], axis=1)
+
+    def text_len(texts: Any) -> np.ndarray:
+        return np.array([len(t) for t in texts], dtype=np.float64)
+
+    def pred(regime: Any, reader: str, **fns: Any) -> Any:
+        return i3._FittedPredictor(
+            regime=regime, size=4, draw_idx=0, reader=reader, **fns
+        )
+
+    preds = [
+        pred("regime2", "a", seq_fn=scorer(1.0)),
+        pred("regime2", "norm", seq_fn=last_norm),
+        pred("regime1", "b", seq_fn=scorer(0.5)),
+        pred("regime2", "text", text_fn=text_len),
+        pred("regime2", "c", seq_fn=scorer(2.0)),
+        pred("regime1", "d", seq_fn=scorer(3.0)),
+    ]
+    ext = i3.extract_prompts(
+        tiny_qwen3_long, rendered, task="truth_universal", batch_size=2
+    )
+    seqs = {r: ext.sequences(r) for r in ("regime1", "regime2")}
+    refs = [
+        p.seq_fn(seqs[p.regime]) if p.seq_fn else p.text_fn(ext.prompt_texts)
+        for p in preds
+    ]
+    groups: list[int] = []
+    real_group = i3._score_dmlt_group
+
+    def spy_group(scorers: Any, chunk: Any) -> Any:
+        groups.append(len(scorers))
+        return real_group(scorers, chunk)
+
+    monkeypatch.setattr(i3, "_score_dmlt_group", spy_group)
+    calls: list[int] = []
+    handle = _lm_head_calls(tiny_qwen3_long, calls)
+    try:
+        for need_ctrl in (False, True):
+            calls.clear()
+            groups.clear()
+            scores, zs, ent, _ = i3._stream_score_condition(
+                tiny_qwen3_long,
+                rendered,
+                preds,
+                task="truth_universal",
+                batch_size=2,
+                need_r1=True,
+                need_ctrl=need_ctrl,
+                need_last=False,
+            )
+            for p, got, ref in zip(preds, scores, refs, strict=True):
+                assert np.array_equal(got, ref), p.reader
+            assert groups == [2, 2]
+            if need_ctrl:
+                assert len(calls) == 3
+                assert np.array_equal(zs, ext.zero_shot_log_odds)
+                assert np.array_equal(ent, ext.next_token_entropy)
+            else:
+                assert not calls
+                assert zs is None
+                assert ent is None
+    finally:
+        handle.remove()

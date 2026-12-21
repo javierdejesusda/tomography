@@ -114,6 +114,7 @@ GO_PLACEHOLDER = "FILL IN"
 FEATURE_DTYPE = torch.float32
 TOKEN_BATCH = 256
 TEST_SCORE_CHUNK = 256
+DMLT_SCORE_CHUNK = 64
 DISK_RESERVE_BYTES = 2 * 1024**3
 EMA_HOST_CACHE_BYTES = 20 * 1024**3
 # Where a monolithic aug draw's `ema_max_aug` reads its training chunks:
@@ -1747,8 +1748,10 @@ class ExtractedPrompts:
         offsets: Prompt boundaries `(n_items + 1,)`.
         stim_ranges: Inclusive-start, exclusive-end local token bounds
             `(n_items, 2)` for each prompt's stimulus span.
-        zero_shot_log_odds: Final-token verbalizer log-odds `(n_items,)`.
-        next_token_entropy: Final-token Shannon entropy `(n_items,)`.
+        zero_shot_log_odds: Final-token verbalizer log-odds `(n_items,)`, or
+            None when extracted without controls.
+        next_token_entropy: Final-token Shannon entropy `(n_items,)`, or None
+            when extracted without controls.
         stimulus_texts: Stimulus substrings for Regime I TF-IDF control.
         prompt_texts: Full prompt strings for Regime II TF-IDF control.
     """
@@ -1756,8 +1759,8 @@ class ExtractedPrompts:
     full_data: NDArray[np.float32]
     offsets: NDArray[np.int64]
     stim_ranges: NDArray[np.int64]
-    zero_shot_log_odds: Float64Array
-    next_token_entropy: Float64Array
+    zero_shot_log_odds: Float64Array | None
+    next_token_entropy: Float64Array | None
     stimulus_texts: tuple[str, ...]
     prompt_texts: tuple[str, ...]
 
@@ -1845,6 +1848,7 @@ def extract_prompts(
     layers: Sequence[int] | None = None,
     batch_size: int = 8,
     cache_path: Path | None = None,
+    controls: bool = True,
 ) -> ExtractedPrompts:
     """Extracts per-token Regime I/II activations and logit controls in 1 pass.
 
@@ -1856,10 +1860,13 @@ def extract_prompts(
         batch_size: Prompts per forward pass.
         cache_path: Optional disk file path for a float32 `np.memmap` backing
             `full_data` without holding chunks in host RAM.
+        controls: Whether to compute the zero-shot and entropy controls. When
+            False only the decoder runs, without the LM head; the residuals
+            come from the same layers and keep the same bits.
 
     Returns:
-        `ExtractedPrompts` with per-token activations, zero-shot log-odds, and
-        next-token Shannon entropy.
+        `ExtractedPrompts` with per-token activations and, with `controls`,
+        zero-shot log-odds and next-token Shannon entropy.
 
     Raises:
         ValueError: If model is not float32, `rendered` is empty, or
@@ -1880,7 +1887,7 @@ def extract_prompts(
         if layers is None
         else tuple(layers)
     )
-    pos_id, neg_id = _verbalizer_token_ids(loaded)
+    pos_id, neg_id = _verbalizer_token_ids(loaded) if controls else (-1, -1)
 
     full_mm: np.memmap[Any, np.dtype[np.float32]] | None = None
     total_tokens = 0
@@ -1925,13 +1932,14 @@ def extract_prompts(
                 torch.inference_mode(),
                 capture_residuals(loaded, layer_ids) as captured,
             ):
-                output = loaded.model(
+                forward = loaded.model if controls else loaded.decoder
+                output = forward(
                     input_ids=encoded.input_ids.to(loaded.device),
                     attention_mask=encoded.attention_mask.to(loaded.device),
                     position_ids=encoded.position_ids.to(loaded.device),
                     use_cache=False,
                 )
-                logits = output.logits
+                logits = output.logits if controls else None
                 for row, length in enumerate(encoded.lengths):
                     tok_sel = _select_tokens(
                         "response", row, encoded, row, spans
@@ -1944,6 +1952,8 @@ def extract_prompts(
                         )
                     stim_bounds.append((t_start, t_end))
                     lengths_list.append(int(length))
+                    if logits is None:
+                        continue
                     last_logits = logits[row, length - 1].to(torch.float64)
                     log_probs = torch.log_softmax(last_logits, dim=-1)
                     probs = torch.exp(log_probs)
@@ -1997,8 +2007,8 @@ def extract_prompts(
         full_data=full_data,
         offsets=offsets,
         stim_ranges=np.array(stim_bounds, dtype=np.int64),
-        zero_shot_log_odds=zs_scores,
-        next_token_entropy=entropies,
+        zero_shot_log_odds=zs_scores if controls else None,
+        next_token_entropy=entropies if controls else None,
         stimulus_texts=tuple(stim_texts),
         prompt_texts=tuple(prompt_texts),
     )
@@ -2252,9 +2262,78 @@ def _ema_source(batch_size: int) -> EmaSource:
     return "replay"
 
 
-def _make_dmlt_scorer(fit: dmlt.DMLTOrthFit) -> SeqScorer:
+@dataclass(frozen=True, eq=False)
+class _DmltScorer:
+    """Detached DMLT scorer with standardizer and basis folded in.
+
+    Attributes:
+        w_raw: Raw-space weights `(L, d)`.
+        b_raw: Raw-space biases `(L,)`.
+        stacker: Fitted depth stacker.
+        window: Rolling mean window.
+    """
+
+    w_raw: Float64Array
+    b_raw: Float64Array
+    stacker: dmlt.ShrunkStackFit
+    window: int
+
+    def __call__(self, seqs: TokenSequences) -> Float64Array:
+        """Returns one score per sequence."""
+        return _score_dmlt_group([self], seqs)[0]
+
+
+def _score_dmlt_group(
+    scorers: Sequence[_DmltScorer], seqs: TokenSequences
+) -> list[Float64Array]:
+    """Scores `seqs` with several DMLT fits, converting each chunk once.
+
+    Every fit keeps its own matrix-vector product, so its scores are the
+    same bits whatever the group.
+
+    Args:
+        scorers: Fits of one model, all with the same rolling window.
+        seqs: Token sequences to score.
+
+    Returns:
+        One score vector per scorer, in order.
+
+    Raises:
+        ValueError: If the scorers use different windows.
+    """
+    window = scorers[0].window
+    if any(scorer.window != window for scorer in scorers):
+        raise ValueError("grouped DMLT scorers must share one window")
+    n_items, n_layers = seqs.n_items, seqs.n_layers
+    feats = np.empty((len(scorers), n_items, 4 * n_layers), dtype=np.float64)
+    scratch = dmlt.Float64Scratch()
+    for layer in range(n_layers):
+        base = 4 * layer
+        for start in range(0, n_items, DMLT_SCORE_CHUNK):
+            end = min(start + DMLT_SCORE_CHUNK, n_items)
+            tok_a, tok_b = int(seqs.offsets[start]), int(seqs.offsets[end])
+            chunk64 = scratch.load(seqs.data, layer, slice(tok_a, tok_b))
+            tok_scores = np.empty((len(scorers), tok_b - tok_a))
+            for row, scorer in enumerate(scorers):
+                tok_scores[row] = chunk64 @ scorer.w_raw[layer] + float(
+                    scorer.b_raw[layer]
+                )
+            stats = dmlt.trajectory_stats(
+                tok_scores,
+                seqs.offsets[start : end + 1] - tok_a,
+                window=window,
+            )
+            for row in range(len(scorers)):
+                feats[row, start:end, base : base + 4] = stats[
+                    :, 4 * row : 4 * row + 4
+                ]
+    return [
+        scorer.stacker.score(feats[row]) for row, scorer in enumerate(scorers)
+    ]
+
+
+def _make_dmlt_scorer(fit: dmlt.DMLTOrthFit) -> _DmltScorer:
     """Returns a detached lightweight scorer folding standardizer and basis."""
-    n_layers = int(fit.layer_weights.shape[0])
     w_raw = np.empty_like(fit.layer_weights, dtype=np.float64)
     b_raw = np.empty_like(fit.layer_biases, dtype=np.float64)
     for layer, q in enumerate(fit.basis.bases):
@@ -2265,32 +2344,9 @@ def _make_dmlt_scorer(fit: dmlt.DMLTOrthFit) -> SeqScorer:
         b_raw[layer] = fit.layer_biases[layer] - float(
             fit.standardizer.mean[layer] @ w_r
         )
-    stacker = fit.stacker
-    window = fit.window
-    chunk_items = 64
-
-    def score(seqs: TokenSequences) -> Float64Array:
-        n_items = seqs.n_items
-        feats = np.empty((n_items, 4 * n_layers), dtype=np.float64)
-        for layer in range(n_layers):
-            w_l = w_raw[layer]
-            b_l = float(b_raw[layer])
-            base = 4 * layer
-            for start in range(0, n_items, chunk_items):
-                end = min(start + chunk_items, n_items)
-                tok_a = int(seqs.offsets[start])
-                tok_b = int(seqs.offsets[end])
-                local_offs = seqs.offsets[start : end + 1] - tok_a
-                chunk64 = np.asarray(
-                    seqs.data[layer, tok_a:tok_b, :], dtype=np.float64
-                )
-                tok_scores = (chunk64 @ w_l + b_l)[None, :]
-                feats[start:end, base : base + 4] = dmlt.trajectory_stats(
-                    tok_scores, local_offs, window=window
-                )
-        return stacker.score(feats)
-
-    return score
+    return _DmltScorer(
+        w_raw=w_raw, b_raw=b_raw, stacker=fit.stacker, window=fit.window
+    )
 
 
 def _train_mlp_capture_weights(
@@ -3221,6 +3277,7 @@ def _fit_aug_suite_sharded(
                     layers=tuple(range(l0 + 1, l1 + 1)),
                     batch_size=batch_size,
                     cache_path=shard_path,
+                    controls=False,
                 )
                 _track_mmap(tracked_mmaps, shard_ext.full_data)
                 shard_seqs = shard_ext.as_regime2()
@@ -3596,6 +3653,7 @@ def _fit_aug_suite_sharded(
                 layers=tuple(layer + 1 for layer in efc_layers),
                 batch_size=batch_size,
                 cache_path=efc_path,
+                controls=False,
             )
             _track_mmap(tracked_mmaps, efc_ext.full_data)
             efc_seqs = efc_ext.as_regime2()
@@ -5345,6 +5403,8 @@ def _extract_selection_controls(
             layers=(1,),
             batch_size=batch_size,
         )
+        assert chunk_ext.zero_shot_log_odds is not None
+        assert chunk_ext.next_token_entropy is not None
         zs_out[start:end] = chunk_ext.zero_shot_log_odds
         ent_out[start:end] = chunk_ext.next_token_entropy
         del chunk_ext
@@ -5813,6 +5873,33 @@ def _steering_record(diag: srs.SteeringDiagnostics) -> dict[str, Any]:
     }
 
 
+def _score_chunk(
+    preds: Sequence[tuple[int, _FittedPredictor]],
+    seqs: TokenSequences,
+    texts: Sequence[str],
+    scores_out: Sequence[Float64Array],
+    start: int,
+) -> None:
+    """Writes one chunk's scores of `preds` into `scores_out` from `start`."""
+    end = start + seqs.n_items
+    grouped = [
+        (idx, pred.seq_fn)
+        for idx, pred in preds
+        if isinstance(pred.seq_fn, _DmltScorer)
+    ]
+    if grouped:
+        vectors = _score_dmlt_group([scorer for _, scorer in grouped], seqs)
+        for (idx, _), vector in zip(grouped, vectors, strict=True):
+            scores_out[idx][start:end] = vector
+    for idx, pred in preds:
+        if isinstance(pred.seq_fn, _DmltScorer):
+            continue
+        if pred.seq_fn is not None:
+            scores_out[idx][start:end] = pred.seq_fn(seqs)
+        elif pred.text_fn is not None:
+            scores_out[idx][start:end] = pred.text_fn(texts)
+
+
 def _stream_score_condition(
     loaded: LoadedModel,
     rendered: Sequence[RenderedText],
@@ -5853,28 +5940,27 @@ def _stream_score_condition(
             rendered[start:end],
             task=task,
             batch_size=batch_size,
+            controls=need_ctrl,
         )
         if zs_out is not None and ent_out is not None:
+            assert chunk_ext.zero_shot_log_odds is not None
+            assert chunk_ext.next_token_entropy is not None
             zs_out[start:end] = chunk_ext.zero_shot_log_odds
             ent_out[start:end] = chunk_ext.next_token_entropy
         chunk_r2 = chunk_ext.as_regime2()
         if last_out is not None:
             last_out[:, start:end, :] = chunk_r2.last_tokens()
-        r2_texts = chunk_ext.texts("regime2")
-        for idx, pred in r2_preds:
-            if pred.seq_fn is not None:
-                scores_out[idx][start:end] = pred.seq_fn(chunk_r2)
-            elif pred.text_fn is not None:
-                scores_out[idx][start:end] = pred.text_fn(r2_texts)
+        _score_chunk(
+            r2_preds, chunk_r2, chunk_ext.texts("regime2"), scores_out, start
+        )
         if need_r1 and r1_preds:
-            chunk_r1 = chunk_ext.as_regime1()
-            r1_texts = chunk_ext.texts("regime1")
-            for idx, pred in r1_preds:
-                if pred.seq_fn is not None:
-                    scores_out[idx][start:end] = pred.seq_fn(chunk_r1)
-                elif pred.text_fn is not None:
-                    scores_out[idx][start:end] = pred.text_fn(r1_texts)
-            del chunk_r1
+            _score_chunk(
+                r1_preds,
+                chunk_ext.as_regime1(),
+                chunk_ext.texts("regime1"),
+                scores_out,
+                start,
+            )
         del chunk_r2, chunk_ext
     return scores_out, zs_out, ent_out, last_out
 
@@ -5920,6 +6006,7 @@ def _run_ood_lodo(
                 task="truth_universal",
                 batch_size=batch_size,
                 cache_path=clean_path,
+                controls=False,
             )
             _track_mmap(tracked_mmaps, clean_ext.full_data)
             clean_all = clean_ext.as_regime2()
@@ -6400,6 +6487,7 @@ def _fit_stage(run_dir: RunDir, config: Config, cuda: str | None) -> None:
                                 task=task,
                                 batch_size=config.batch_size,
                                 cache_path=tr_clean_path_full,
+                                controls=False,
                             )
                             _track_mmap(
                                 tracked_mmaps_fit, tr_clean_ext_fit.full_data
@@ -7102,6 +7190,7 @@ def _fit_stage(run_dir: RunDir, config: Config, cuda: str | None) -> None:
                                                     task=task,
                                                     batch_size=config.batch_size,
                                                     cache_path=tr_aug_path,
+                                                    controls=False,
                                                 )
                                                 _track_mmap(
                                                     tracked_mmaps_fit,
