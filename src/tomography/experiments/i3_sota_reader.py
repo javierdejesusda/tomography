@@ -140,6 +140,8 @@ MAX_AUG_CACHE_ENV = "TOMOGRAPHY_I3_MAX_AUG_CACHE_BYTES"
 # run directory, stops with `PartialFitError` once its units are saved, and
 # leaves the run unfinished. To finish, copy every `resume/units` tree into
 # one of the directories and rerun the same command there without a filter.
+# Use one thread count (`OMP_NUM_THREADS`) for every process: it changes the
+# last bits of CPU factorizations, and no unit marker records it.
 UNIT_FILTER_ENV = "TOMOGRAPHY_I3_UNITS"
 ANALYSIS_RESAMPLES = srs.N_RESAMPLES
 NEURAL_EPOCHS: int | None = None

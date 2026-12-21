@@ -1330,7 +1330,10 @@ Deviations: none at the time of writing.
     makes a process fit only the matching units in its own run directory. Such
     a run ends with an error and has no `finished_at`, on purpose. Copying the
     `resume/units` trees into one directory and rerunning there without the
-    filter finishes the fit.
+    filter finishes the fit. All shares must run with one CPU thread count
+    (`OMP_NUM_THREADS`): on the `dev` box a float64 SVD, solve, `eigh`, and
+    Cholesky changed their last bits with the thread count and repeated them
+    at a fixed one. Unit markers do not record it.
   - `f41d1902`: test for the removal of the scratch file when an extraction
     fails.
   - No analysis-plan, model, prompt, split, draw, hyperparameter, dtype,
