@@ -29,11 +29,13 @@ from dataclasses import dataclass
 from dataclasses import replace
 import datetime
 import errno
+from fnmatch import fnmatchcase
 from functools import partial
 import gc
 import hashlib
 import io
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -114,6 +116,7 @@ GO_PLACEHOLDER = "FILL IN"
 FEATURE_DTYPE = torch.float32
 TOKEN_BATCH = 256
 TEST_SCORE_CHUNK = 256
+DMLT_SCORE_CHUNK = 64
 DISK_RESERVE_BYTES = 2 * 1024**3
 EMA_HOST_CACHE_BYTES = 20 * 1024**3
 # Where a monolithic aug draw's `ema_max_aug` reads its training chunks:
@@ -132,6 +135,17 @@ MAX_AUG_CACHE_BYTES: int | None = None
 # with two runs on one host; larger draws then run layer-sharded, as on
 # a small disk. Each draw's `aug_cache_mode` record keeps the budget used.
 MAX_AUG_CACHE_ENV = "TOMOGRAPHY_I3_MAX_AUG_CACHE_BYTES"
+# Splits one fit across processes: comma-separated shell patterns over
+# `<task>/<unit>`, e.g. "*/clean_*" and "*/aug_*". Each process needs its own
+# run directory, stops with `PartialFitError` once its units are saved, and
+# leaves the run unfinished. To finish, copy every `resume/units` tree into
+# one of the directories and rerun the same command there without a filter.
+# Use one thread count (`OMP_NUM_THREADS`) for every process: it changes the
+# last bits of CPU factorizations, and no unit marker records it. Each process
+# computes its own `controls` unit and a copy keeps one of them, so compare
+# them first: unequal controls show that the forward passes of the hosts
+# differ, but equal ones say nothing about the CPU fits.
+UNIT_FILTER_ENV = "TOMOGRAPHY_I3_UNITS"
 ANALYSIS_RESAMPLES = srs.N_RESAMPLES
 NEURAL_EPOCHS: int | None = None
 MLP_EPOCHS_ABLATION = tr.MLP_EPOCHS
@@ -384,6 +398,10 @@ class PreregisteredStopError(RuntimeError):
         """Stores the structured deviation record."""
         super().__init__(str(record["message"]))
         self.record = dict(record)
+
+
+class PartialFitError(RuntimeError):
+    """Raised when a unit-filtered fit saved its share of the units."""
 
 
 def _stop(
@@ -1747,8 +1765,10 @@ class ExtractedPrompts:
         offsets: Prompt boundaries `(n_items + 1,)`.
         stim_ranges: Inclusive-start, exclusive-end local token bounds
             `(n_items, 2)` for each prompt's stimulus span.
-        zero_shot_log_odds: Final-token verbalizer log-odds `(n_items,)`.
-        next_token_entropy: Final-token Shannon entropy `(n_items,)`.
+        zero_shot_log_odds: Final-token verbalizer log-odds `(n_items,)`, or
+            None when extracted without controls.
+        next_token_entropy: Final-token Shannon entropy `(n_items,)`, or None
+            when extracted without controls.
         stimulus_texts: Stimulus substrings for Regime I TF-IDF control.
         prompt_texts: Full prompt strings for Regime II TF-IDF control.
     """
@@ -1756,8 +1776,8 @@ class ExtractedPrompts:
     full_data: NDArray[np.float32]
     offsets: NDArray[np.int64]
     stim_ranges: NDArray[np.int64]
-    zero_shot_log_odds: Float64Array
-    next_token_entropy: Float64Array
+    zero_shot_log_odds: Float64Array | None
+    next_token_entropy: Float64Array | None
     stimulus_texts: tuple[str, ...]
     prompt_texts: tuple[str, ...]
 
@@ -1845,6 +1865,7 @@ def extract_prompts(
     layers: Sequence[int] | None = None,
     batch_size: int = 8,
     cache_path: Path | None = None,
+    controls: bool = True,
 ) -> ExtractedPrompts:
     """Extracts per-token Regime I/II activations and logit controls in 1 pass.
 
@@ -1856,10 +1877,13 @@ def extract_prompts(
         batch_size: Prompts per forward pass.
         cache_path: Optional disk file path for a float32 `np.memmap` backing
             `full_data` without holding chunks in host RAM.
+        controls: Whether to compute the zero-shot and entropy controls. When
+            False only the decoder runs, without the LM head; the residuals
+            come from the same layers and keep the same bits.
 
     Returns:
-        `ExtractedPrompts` with per-token activations, zero-shot log-odds, and
-        next-token Shannon entropy.
+        `ExtractedPrompts` with per-token activations and, with `controls`,
+        zero-shot log-odds and next-token Shannon entropy.
 
     Raises:
         ValueError: If model is not float32, `rendered` is empty, or
@@ -1880,28 +1904,23 @@ def extract_prompts(
         if layers is None
         else tuple(layers)
     )
-    pos_id, neg_id = _verbalizer_token_ids(loaded)
+    verbalizers = _verbalizer_token_ids(loaded) if controls else None
 
+    total_tokens = _count_rendered_tokens(loaded, rendered)
+    shape = (len(layer_ids), total_tokens, loaded.d_model)
     full_mm: np.memmap[Any, np.dtype[np.float32]] | None = None
-    total_tokens = 0
     if cache_path is not None:
-        total_tokens = _count_rendered_tokens(loaded, rendered)
-        required_bytes = (
-            len(layer_ids)
-            * total_tokens
-            * loaded.d_model
-            * np.dtype(np.float32).itemsize
+        _check_disk_space(
+            cache_path, math.prod(shape) * np.dtype(np.float32).itemsize
         )
-        _check_disk_space(cache_path, required_bytes)
         cache_path.parent.mkdir(parents=True, exist_ok=True)
         full_mm = np.memmap(
-            cache_path,
-            dtype=np.float32,
-            mode="w+",
-            shape=(len(layer_ids), total_tokens, loaded.d_model),
+            cache_path, dtype=np.float32, mode="w+", shape=shape
         )
+    full_data: NDArray[np.float32] = (
+        np.empty(shape, dtype=np.float32) if full_mm is None else full_mm
+    )
 
-    chunks: list[NDArray[np.float32]] = []
     lengths_list: list[int] = []
     stim_bounds: list[tuple[int, int]] = []
     zs_scores = np.empty(len(rendered), dtype=np.float64)
@@ -1925,13 +1944,13 @@ def extract_prompts(
                 torch.inference_mode(),
                 capture_residuals(loaded, layer_ids) as captured,
             ):
-                output = loaded.model(
+                forward = loaded.model if controls else loaded.decoder
+                output = forward(
                     input_ids=encoded.input_ids.to(loaded.device),
                     attention_mask=encoded.attention_mask.to(loaded.device),
                     position_ids=encoded.position_ids.to(loaded.device),
                     use_cache=False,
                 )
-                logits = output.logits
                 for row, length in enumerate(encoded.lengths):
                     tok_sel = _select_tokens(
                         "response", row, encoded, row, spans
@@ -1944,7 +1963,12 @@ def extract_prompts(
                         )
                     stim_bounds.append((t_start, t_end))
                     lengths_list.append(int(length))
-                    last_logits = logits[row, length - 1].to(torch.float64)
+                    if verbalizers is None:
+                        continue
+                    pos_id, neg_id = verbalizers
+                    last_logits = output.logits[row, length - 1].to(
+                        torch.float64
+                    )
                     log_probs = torch.log_softmax(last_logits, dim=-1)
                     probs = torch.exp(log_probs)
                     ent = float(-(probs * log_probs).sum().item())
@@ -1952,42 +1976,28 @@ def extract_prompts(
                     zs_scores[first + row] = zs
                     entropies[first + row] = max(0.0, ent)
 
-                if full_mm is not None:
-                    for l_pos, layer in enumerate(layer_ids):
-                        act = captured[layer].float().detach().cpu().numpy()
-                        cur = tok_cursor
-                        for row, length in enumerate(encoded.lengths):
-                            ln = int(length)
-                            full_mm[l_pos, cur : cur + ln, :] = act[row, :ln, :]
-                            cur += ln
-                    tok_cursor += sum(int(ln) for ln in encoded.lengths)
-                else:
-                    stacked = torch.stack(
-                        [captured[layer].float() for layer in layer_ids], dim=0
-                    )
+                for l_pos, layer in enumerate(layer_ids):
+                    act = captured[layer].float().detach().cpu().numpy()
+                    cur = tok_cursor
                     for row, length in enumerate(encoded.lengths):
-                        chunks.append(
-                            stacked[:, row, :length, :].detach().cpu().numpy()
-                        )
+                        ln = int(length)
+                        full_data[l_pos, cur : cur + ln, :] = act[row, :ln, :]
+                        cur += ln
+                tok_cursor += sum(int(ln) for ln in encoded.lengths)
 
         offsets = np.zeros(len(rendered) + 1, dtype=np.int64)
         np.cumsum(lengths_list, out=offsets[1:])
-        if full_mm is not None:
-            if tok_cursor != total_tokens:
-                raise RuntimeError(
-                    f"token count mismatch: wrote {tok_cursor}, expected "
-                    f"{total_tokens}"
-                )
-            full_mm.flush()
-            full_data: NDArray[np.float32] = full_mm
-        else:
-            full_data = np.concatenate(chunks, axis=1).astype(
-                np.float32, copy=False
+        if tok_cursor != total_tokens:
+            raise RuntimeError(
+                f"token count mismatch: wrote {tok_cursor}, expected "
+                f"{total_tokens}"
             )
+        if full_mm is not None:
+            full_mm.flush()
     except Exception:
         if full_mm is not None:
             _close_memmap(full_mm)
-            del full_mm
+            del full_mm, full_data
             if cache_path is not None:
                 gc.collect()
                 cache_path.unlink(missing_ok=True)
@@ -1997,8 +2007,8 @@ def extract_prompts(
         full_data=full_data,
         offsets=offsets,
         stim_ranges=np.array(stim_bounds, dtype=np.int64),
-        zero_shot_log_odds=zs_scores,
-        next_token_entropy=entropies,
+        zero_shot_log_odds=zs_scores if controls else None,
+        next_token_entropy=entropies if controls else None,
         stimulus_texts=tuple(stim_texts),
         prompt_texts=tuple(prompt_texts),
     )
@@ -2075,7 +2085,7 @@ def extract_pool_last_tokens(
             torch.inference_mode(),
             capture_residuals(loaded, layer_ids) as captured,
         ):
-            loaded.model(
+            loaded.decoder(
                 input_ids=encoded.input_ids.to(loaded.device),
                 attention_mask=encoded.attention_mask.to(loaded.device),
                 position_ids=encoded.position_ids.to(loaded.device),
@@ -2252,45 +2262,67 @@ def _ema_source(batch_size: int) -> EmaSource:
     return "replay"
 
 
-def _make_dmlt_scorer(fit: dmlt.DMLTOrthFit) -> SeqScorer:
+@dataclass(frozen=True, eq=False)
+class _DmltScorer:
+    """Detached DMLT scorer with standardizer and basis folded in.
+
+    Attributes:
+        w_raw: Raw-space weights `(L, d)`.
+        b_raw: Raw-space biases `(L,)`.
+        stacker: Fitted depth stacker.
+        window: Rolling mean window.
+    """
+
+    w_raw: Float64Array
+    b_raw: Float64Array
+    stacker: dmlt.ShrunkStackFit
+    window: int
+
+    def __call__(self, seqs: TokenSequences) -> Float64Array:
+        """Returns one score per sequence."""
+        return _score_dmlt_group([self], seqs)[0]
+
+
+def _score_dmlt_group(
+    scorers: Sequence[_DmltScorer], seqs: TokenSequences
+) -> list[Float64Array]:
+    """Scores `seqs` with several DMLT fits, converting each chunk once.
+
+    Every fit keeps its own matrix-vector product, so its scores are the
+    same bits whatever the group.
+
+    Args:
+        scorers: Fits of one model, all with the same rolling window.
+        seqs: Token sequences to score.
+
+    Returns:
+        One score vector per scorer, in order.
+
+    Raises:
+        ValueError: If the scorers use different windows.
+    """
+    window = scorers[0].window
+    if any(scorer.window != window for scorer in scorers):
+        raise ValueError("grouped DMLT scorers must share one window")
+    feats = dmlt.trajectory_features_multi(
+        seqs,
+        [(scorer.w_raw, scorer.b_raw) for scorer in scorers],
+        window=window,
+        chunk_items=DMLT_SCORE_CHUNK,
+    )
+    return [
+        scorer.stacker.score(feats[row]) for row, scorer in enumerate(scorers)
+    ]
+
+
+def _make_dmlt_scorer(fit: dmlt.DMLTOrthFit) -> _DmltScorer:
     """Returns a detached lightweight scorer folding standardizer and basis."""
-    n_layers = int(fit.layer_weights.shape[0])
-    w_raw = np.empty_like(fit.layer_weights, dtype=np.float64)
-    b_raw = np.empty_like(fit.layer_biases, dtype=np.float64)
-    for layer, q in enumerate(fit.basis.bases):
-        w_l = fit.layer_weights[layer]
-        w_perp = w_l - q @ (q.T @ w_l) if q.shape[1] > 0 else w_l
-        w_r = w_perp / fit.standardizer.rms[layer]
-        w_raw[layer] = w_r
-        b_raw[layer] = fit.layer_biases[layer] - float(
-            fit.standardizer.mean[layer] @ w_r
-        )
-    stacker = fit.stacker
-    window = fit.window
-    chunk_items = 64
-
-    def score(seqs: TokenSequences) -> Float64Array:
-        n_items = seqs.n_items
-        feats = np.empty((n_items, 4 * n_layers), dtype=np.float64)
-        for layer in range(n_layers):
-            w_l = w_raw[layer]
-            b_l = float(b_raw[layer])
-            base = 4 * layer
-            for start in range(0, n_items, chunk_items):
-                end = min(start + chunk_items, n_items)
-                tok_a = int(seqs.offsets[start])
-                tok_b = int(seqs.offsets[end])
-                local_offs = seqs.offsets[start : end + 1] - tok_a
-                chunk64 = np.asarray(
-                    seqs.data[layer, tok_a:tok_b, :], dtype=np.float64
-                )
-                tok_scores = (chunk64 @ w_l + b_l)[None, :]
-                feats[start:end, base : base + 4] = dmlt.trajectory_stats(
-                    tok_scores, local_offs, window=window
-                )
-        return stacker.score(feats)
-
-    return score
+    w_raw, b_raw = dmlt.fold_linear_weights(
+        fit.standardizer, fit.basis, fit.layer_weights, fit.layer_biases
+    )
+    return _DmltScorer(
+        w_raw=w_raw, b_raw=b_raw, stacker=fit.stacker, window=fit.window
+    )
 
 
 def _train_mlp_capture_weights(
@@ -3221,6 +3253,7 @@ def _fit_aug_suite_sharded(
                     layers=tuple(range(l0 + 1, l1 + 1)),
                     batch_size=batch_size,
                     cache_path=shard_path,
+                    controls=False,
                 )
                 _track_mmap(tracked_mmaps, shard_ext.full_data)
                 shard_seqs = shard_ext.as_regime2()
@@ -3596,6 +3629,7 @@ def _fit_aug_suite_sharded(
                 layers=tuple(layer + 1 for layer in efc_layers),
                 batch_size=batch_size,
                 cache_path=efc_path,
+                controls=False,
             )
             _track_mmap(tracked_mmaps, efc_ext.full_data)
             efc_seqs = efc_ext.as_regime2()
@@ -3957,51 +3991,54 @@ def _fit_comparator_suite(
             fold_seed=fold_seed,
         )
     dmlt_name = f"dmlt_orth{suffix}"
-    need_dmlt_any = bool(
-        dmlt_name in wanted
-        or (
-            suffix == ""
-            and (
-                {
-                    "dmlt_no_orth",
-                    "dmlt_qprd3",
-                    "dmlt_qhyb13",
-                    "dmlt_qpaired13",
-                    "layer_mix_qpaired",
-                    "hallutracer_qpaired",
-                }
-                & wanted
-            )
-        )
+    need_guarded = bool(
+        {dmlt_name, "layer_mix_qpaired", "hallutracer_qpaired"} & wanted
     )
-    need_folds = need_dmlt_any or (f"logistic_stack{suffix}" in wanted)
-    if need_folds:
+    wanted_ablations: set[str] = set()
+    if suffix == "":
+        wanted_ablations = wanted & {
+            "dmlt_no_orth",
+            "dmlt_qprd3",
+            "dmlt_qhyb13",
+            "dmlt_qpaired13",
+        }
+    need_dmlt = need_guarded or bool(wanted_ablations)
+    if need_dmlt or f"logistic_stack{suffix}" in wanted:
         shared.fold_standardizers()
     std = shared.standardizer()
     rms = std.rms
 
     try:
+        # The ablations share the token passes of the guarded fit, and the
+        # rank 0 and rank 13 ones are two of its candidates.
+        ablations: dict[str, int | dmlt.OrthogonalBasis] = {}
+        if "dmlt_no_orth" in wanted_ablations:
+            ablations["dmlt_no_orth"] = 0
+        if "dmlt_qprd3" in wanted_ablations:
+            ablations["dmlt_qprd3"] = dmlt.build_prd3_subspace(
+                pool_high, pool_low, rms
+            )
+        if "dmlt_qhyb13" in wanted_ablations:
+            ablations["dmlt_qhyb13"] = dmlt.build_hyb13_subspace(
+                pool_high, pool_low, pool_clean, rms
+            )
+        if "dmlt_qpaired13" in wanted_ablations:
+            ablations["dmlt_qpaired13"] = 13
         dmlt_fit: dmlt.DMLTOrthFit | None = None
-        if (
-            dmlt_name in wanted
-            or {
-                "layer_mix_qpaired",
-                "hallutracer_qpaired",
-            }
-            & wanted
-        ):
-            dmlt_fit = dmlt.fit_dmlt_orth(
+        if need_dmlt:
+            suite = dmlt.fit_dmlt_orth_suite(
                 train_seqs,
                 labels,
                 pairs,
                 raw_texts,
                 select_seqs,
                 select_labels,
+                ablations=ablations,
                 n_train_renderings=n_train_renderings,
                 n_sel_conditions=n_sel_conditions,
                 pool_high=pool_high,
                 pool_low=pool_low,
-                candidate_ranks=CANDIDATE_RANKS,
+                candidate_ranks=CANDIDATE_RANKS if need_guarded else (),
                 reports=reports,
                 lambdas=LAMBDAS,
                 stack_lambdas=STACK_LAMBDAS,
@@ -4010,106 +4047,23 @@ def _fit_comparator_suite(
                 device=device,
                 **shared.dmlt_kwargs(),
             )
-            if dmlt_name in wanted:
-                results[dmlt_name] = (
-                    dmlt_fit.select_scores,
-                    dmlt_fit.report_scores,
+            dmlt_fit = suite.guarded
+            dmlt_fits = dict(suite.ablations)
+            if dmlt_fit is not None and dmlt_name in wanted:
+                dmlt_fits = {dmlt_name: dmlt_fit, **dmlt_fits}
+            for name, fit in dmlt_fits.items():
+                results[name] = (
+                    fit.select_scores,
+                    fit.report_scores,
                     {
-                        "selected_rank": dmlt_fit.selected_rank,
-                        "stack_lambda": dmlt_fit.stacker.lam,
-                        "criterion": dmlt_fit.criterion,
+                        "selected_rank": fit.selected_rank,
+                        "stack_lambda": fit.stacker.lam,
+                        "criterion": fit.criterion,
                     },
                 )
-                directions[dmlt_name] = (dmlt_fit.steering_directions(), None)
-                predictors[dmlt_name] = (_make_dmlt_scorer(dmlt_fit), None)
-
-        if suffix == "" and "dmlt_no_orth" in wanted:
-            no_fit = dmlt.fit_dmlt_orth(
-                train_seqs,
-                labels,
-                pairs,
-                raw_texts,
-                select_seqs,
-                select_labels,
-                n_train_renderings=1,
-                n_sel_conditions=n_sel_conditions,
-                candidate_ranks=(0,),
-                reports=reports,
-                lambdas=LAMBDAS,
-                stack_lambdas=STACK_LAMBDAS,
-                n_folds=N_FOLDS,
-                fold_seed=fold_seed,
-                device=device,
-                **shared.dmlt_kwargs(),
-            )
-            results["dmlt_no_orth"] = (
-                no_fit.select_scores,
-                no_fit.report_scores,
-                {
-                    "selected_rank": 0,
-                    "stack_lambda": no_fit.stacker.lam,
-                    "criterion": no_fit.criterion,
-                },
-            )
-            directions["dmlt_no_orth"] = (no_fit.steering_directions(), None)
-            predictors["dmlt_no_orth"] = (_make_dmlt_scorer(no_fit), None)
-
-        if suffix == "":
-            ablation_bases: list[tuple[str, dmlt.OrthogonalBasis]] = []
-            if "dmlt_qprd3" in wanted:
-                ablation_bases.append(
-                    (
-                        "dmlt_qprd3",
-                        dmlt.build_prd3_subspace(pool_high, pool_low, rms),
-                    )
-                )
-            if "dmlt_qhyb13" in wanted:
-                ablation_bases.append(
-                    (
-                        "dmlt_qhyb13",
-                        dmlt.build_hyb13_subspace(
-                            pool_high, pool_low, pool_clean, rms
-                        ),
-                    )
-                )
-            if "dmlt_qpaired13" in wanted:
-                ablation_bases.append(
-                    (
-                        "dmlt_qpaired13",
-                        dmlt.build_paired_subspace(
-                            pool_high, pool_low, rms, max_rank=13
-                        ),
-                    )
-                )
-            for abl_name, abl_basis in ablation_bases:
-                abl_fit = dmlt.fit_dmlt_orth(
-                    train_seqs,
-                    labels,
-                    pairs,
-                    raw_texts,
-                    select_seqs,
-                    select_labels,
-                    n_train_renderings=1,
-                    n_sel_conditions=n_sel_conditions,
-                    fixed_basis=abl_basis,
-                    reports=reports,
-                    lambdas=LAMBDAS,
-                    stack_lambdas=STACK_LAMBDAS,
-                    n_folds=N_FOLDS,
-                    fold_seed=fold_seed,
-                    device=device,
-                    **shared.dmlt_kwargs(),
-                )
-                results[abl_name] = (
-                    abl_fit.select_scores,
-                    abl_fit.report_scores,
-                    {
-                        "selected_rank": abl_fit.selected_rank,
-                        "stack_lambda": abl_fit.stacker.lam,
-                        "criterion": abl_fit.criterion,
-                    },
-                )
-                predictors[abl_name] = (_make_dmlt_scorer(abl_fit), None)
+                if name in (dmlt_name, "dmlt_no_orth"):
+                    directions[name] = (fit.steering_directions(), None)
+                predictors[name] = (_make_dmlt_scorer(fit), None)
 
         qpaired_anchor: sc.AnchorLRResult | None = None
         if (
@@ -4805,6 +4759,36 @@ def _aug_unit_name(size: int, draw_idx: int) -> str:
     return f"aug_regime2_n{size}_d{draw_idx}"
 
 
+def _selected_units(tasks: Sequence[TaskName]) -> frozenset[str] | None:
+    """Returns the `<task>/<unit>` names this process fits, or None for all.
+
+    Args:
+        tasks: Tasks of this run.
+
+    Returns:
+        The units matched by `UNIT_FILTER_ENV`, or None when it is unset.
+
+    Raises:
+        ValueError: If a pattern matches no unit.
+    """
+    raw = os.environ.get(UNIT_FILTER_ENV, "").strip()
+    if not raw:
+        return None
+    names = []
+    for task in tasks:
+        for size, n_draws in DRAW_SIZES[task]:
+            units = [_clean_unit_name(regime, size) for regime in REGIMES]
+            units += [_aug_unit_name(size, idx) for idx in range(n_draws)]
+            names += [f"{task}/{unit}" for unit in units]
+    selected: set[str] = set()
+    for pattern in (part.strip() for part in raw.split(",")):
+        hits = [name for name in names if fnmatchcase(name, pattern)]
+        if not hits:
+            raise ValueError(f"{UNIT_FILTER_ENV} matches no unit: {pattern!r}")
+        selected.update(hits)
+    return frozenset(selected)
+
+
 def _write_unit_checkpoint(
     run_dir: RunDir,
     task: str,
@@ -5415,6 +5399,8 @@ def _extract_selection_controls(
             layers=(1,),
             batch_size=batch_size,
         )
+        assert chunk_ext.zero_shot_log_odds is not None
+        assert chunk_ext.next_token_entropy is not None
         zs_out[start:end] = chunk_ext.zero_shot_log_odds
         ent_out[start:end] = chunk_ext.next_token_entropy
         del chunk_ext
@@ -5718,6 +5704,10 @@ def _guard(config: Config, run_dir: RunDir) -> str | None:
             f"I3 runs stage {config.stage} on {list(allowed)} only (sections "
             f"2.1 and 10), got {config.model!r}"
         )
+    if config.stage != "fit" and os.environ.get(UNIT_FILTER_ENV, "").strip():
+        raise ValueError(
+            f"{UNIT_FILTER_ENV} applies to stage fit only, got {config.stage}"
+        )
     gpu = config.stage in ("pilot", "fit")
     if gpu and not config.go.strip():
         raise ValueError(
@@ -5883,6 +5873,33 @@ def _steering_record(diag: srs.SteeringDiagnostics) -> dict[str, Any]:
     }
 
 
+def _score_chunk(
+    preds: Sequence[tuple[int, _FittedPredictor]],
+    seqs: TokenSequences,
+    texts: Sequence[str],
+    scores_out: Sequence[Float64Array],
+    start: int,
+) -> None:
+    """Writes one chunk's scores of `preds` into `scores_out` from `start`."""
+    end = start + seqs.n_items
+    grouped = [
+        (idx, pred.seq_fn)
+        for idx, pred in preds
+        if isinstance(pred.seq_fn, _DmltScorer)
+    ]
+    if grouped:
+        vectors = _score_dmlt_group([scorer for _, scorer in grouped], seqs)
+        for (idx, _), vector in zip(grouped, vectors, strict=True):
+            scores_out[idx][start:end] = vector
+    for idx, pred in preds:
+        if isinstance(pred.seq_fn, _DmltScorer):
+            continue
+        if pred.seq_fn is not None:
+            scores_out[idx][start:end] = pred.seq_fn(seqs)
+        elif pred.text_fn is not None:
+            scores_out[idx][start:end] = pred.text_fn(texts)
+
+
 def _stream_score_condition(
     loaded: LoadedModel,
     rendered: Sequence[RenderedText],
@@ -5923,28 +5940,27 @@ def _stream_score_condition(
             rendered[start:end],
             task=task,
             batch_size=batch_size,
+            controls=need_ctrl,
         )
         if zs_out is not None and ent_out is not None:
+            assert chunk_ext.zero_shot_log_odds is not None
+            assert chunk_ext.next_token_entropy is not None
             zs_out[start:end] = chunk_ext.zero_shot_log_odds
             ent_out[start:end] = chunk_ext.next_token_entropy
         chunk_r2 = chunk_ext.as_regime2()
         if last_out is not None:
             last_out[:, start:end, :] = chunk_r2.last_tokens()
-        r2_texts = chunk_ext.texts("regime2")
-        for idx, pred in r2_preds:
-            if pred.seq_fn is not None:
-                scores_out[idx][start:end] = pred.seq_fn(chunk_r2)
-            elif pred.text_fn is not None:
-                scores_out[idx][start:end] = pred.text_fn(r2_texts)
+        _score_chunk(
+            r2_preds, chunk_r2, chunk_ext.texts("regime2"), scores_out, start
+        )
         if need_r1 and r1_preds:
-            chunk_r1 = chunk_ext.as_regime1()
-            r1_texts = chunk_ext.texts("regime1")
-            for idx, pred in r1_preds:
-                if pred.seq_fn is not None:
-                    scores_out[idx][start:end] = pred.seq_fn(chunk_r1)
-                elif pred.text_fn is not None:
-                    scores_out[idx][start:end] = pred.text_fn(r1_texts)
-            del chunk_r1
+            _score_chunk(
+                r1_preds,
+                chunk_ext.as_regime1(),
+                chunk_ext.texts("regime1"),
+                scores_out,
+                start,
+            )
         del chunk_r2, chunk_ext
     return scores_out, zs_out, ent_out, last_out
 
@@ -5990,6 +6006,7 @@ def _run_ood_lodo(
                 task="truth_universal",
                 batch_size=batch_size,
                 cache_path=clean_path,
+                controls=False,
             )
             _track_mmap(tracked_mmaps, clean_ext.full_data)
             clean_all = clean_ext.as_regime2()
@@ -6121,6 +6138,9 @@ def _fit_stage(run_dir: RunDir, config: Config, cuda: str | None) -> None:
     task and unit marker is checked against the commit, config and device
     before the model loads, so a mismatch stops the fit at once.
 
+    With `UNIT_FILTER_ENV` set, only the matching units are fitted and no task
+    is assembled, so several processes can share the units of one run.
+
     Args:
         run_dir: The run directory.
         config: The I3 configuration.
@@ -6129,6 +6149,7 @@ def _fit_stage(run_dir: RunDir, config: Config, cuda: str | None) -> None:
     Raises:
         ValueError: If a marker comes from another commit, config or device,
             or a stage setting is invalid.
+        PartialFitError: If a unit filter is set, once its units are saved.
     """
     t_start = time.perf_counter()
     marker_device = cuda or "cpu"
@@ -6155,6 +6176,7 @@ def _fit_stage(run_dir: RunDir, config: Config, cuda: str | None) -> None:
         device = "cuda" if torch.cuda.is_available() else "cpu"
     run_dir.update_meta(fit_device=device)
     tasks: tuple[TaskName, ...] = (PILOT_TASK,) if is_pilot else TASKS
+    selected_units = None if is_pilot else _selected_units(tasks)
     markers = _load_task_markers(run_dir, tasks, device=marker_device)
     unit_markers = _load_unit_markers(run_dir, tasks, device=marker_device)
 
@@ -6335,17 +6357,25 @@ def _fit_stage(run_dir: RunDir, config: Config, cuda: str | None) -> None:
                     n_ep=len(ep_conds),
                 )
 
+            def _is_selected(unit: str, _task: str = task) -> bool:
+                return (
+                    selected_units is None
+                    or f"{_task}/{unit}" in selected_units
+                )
+
             missing_r1_clean = [
                 sz
                 for sz in t_draws
                 if "regime1" in active_regimes
                 and ("regime1", sz) not in intact_clean
+                and _is_selected(_clean_unit_name("regime1", sz))
             ]
             missing_r2_clean = [
                 sz
                 for sz in t_draws
                 if "regime2" in active_regimes
                 and ("regime2", sz) not in intact_clean
+                and _is_selected(_clean_unit_name("regime2", sz))
             ]
             missing_aug = (
                 [
@@ -6353,6 +6383,7 @@ def _fit_stage(run_dir: RunDir, config: Config, cuda: str | None) -> None:
                     for sz, per in t_draws.items()
                     for di in range(len(per))
                     if (sz, di) not in intact_aug
+                    and _is_selected(_aug_unit_name(sz, di))
                 ]
                 if (not is_pilot and AUG_READERS)
                 else []
@@ -6470,6 +6501,7 @@ def _fit_stage(run_dir: RunDir, config: Config, cuda: str | None) -> None:
                                 task=task,
                                 batch_size=config.batch_size,
                                 cache_path=tr_clean_path_full,
+                                controls=False,
                             )
                             _track_mmap(
                                 tracked_mmaps_fit, tr_clean_ext_fit.full_data
@@ -6573,10 +6605,13 @@ def _fit_stage(run_dir: RunDir, config: Config, cuda: str | None) -> None:
                                     regime
                                 )
 
+                                missing_clean = (
+                                    missing_r1_clean
+                                    if regime == "regime1"
+                                    else missing_r2_clean
+                                )
                                 for size, per_size in t_draws.items():
-                                    if not is_pilot and (
-                                        (regime, size) in intact_clean
-                                    ):
+                                    if size not in missing_clean:
                                         continue
                                     n_draws = len(per_size)
                                     sel_buf_u: dict[
@@ -7060,7 +7095,7 @@ def _fit_stage(run_dir: RunDir, config: Config, cuda: str | None) -> None:
                                     for draw_idx, draw_pairs in enumerate(
                                         per_size
                                     ):
-                                        if (size, draw_idx) in intact_aug:
+                                        if (size, draw_idx) not in missing_aug:
                                             continue
                                         uids = [
                                             u
@@ -7172,6 +7207,7 @@ def _fit_stage(run_dir: RunDir, config: Config, cuda: str | None) -> None:
                                                     task=task,
                                                     batch_size=config.batch_size,
                                                     cache_path=tr_aug_path,
+                                                    controls=False,
                                                 )
                                                 _track_mmap(
                                                     tracked_mmaps_fit,
@@ -7490,6 +7526,9 @@ def _fit_stage(run_dir: RunDir, config: Config, cuda: str | None) -> None:
                 )
                 continue
 
+            if selected_units is not None:
+                continue
+
             # Fallback when all draw units are intact and only controls lack.
             if controls_marker is None:
                 sel_zs_fb, sel_ent_fb = _extract_selection_controls(
@@ -7603,6 +7642,12 @@ def _fit_stage(run_dir: RunDir, config: Config, cuda: str | None) -> None:
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
 
+    if selected_units is not None:
+        raise PartialFitError(
+            f"saved the units of the unit filter ({UNIT_FILTER_ENV}) in "
+            f"{run_dir.path}; merge every share there and rerun without the "
+            "filter to finish"
+        )
     timings["total_s"] = time.perf_counter() - t_start
     run_dir.write_json("checks", checks)
     run_dir.write_json("ood_anchors", ood_summary)
