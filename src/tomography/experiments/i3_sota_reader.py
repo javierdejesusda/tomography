@@ -23,6 +23,7 @@ from collections.abc import Iterable
 from collections.abc import Mapping
 from collections.abc import Sequence
 from contextlib import ExitStack
+from contextlib import nullcontext
 from contextlib import suppress
 from dataclasses import dataclass
 from dataclasses import replace
@@ -32,6 +33,7 @@ import gc
 import hashlib
 import io
 import json
+import os
 from pathlib import Path
 import re
 import shutil
@@ -113,6 +115,15 @@ TOKEN_BATCH = 256
 TEST_SCORE_CHUNK = 256
 DISK_RESERVE_BYTES = 2 * 1024**3
 EMA_HOST_CACHE_BYTES = 20 * 1024**3
+# Where a monolithic aug draw's `ema_max_aug` reads its training chunks:
+# "memmap" (default) re-reads the extracted memmap every epoch; "replay"
+# re-runs `loaded.decoder` on the same right-padded `batch_size` prompt
+# batches that extraction used (`_EmaStreamLoader`, as sharded draws
+# always do), which beats a disk slower than the GPU. Replay equals the
+# memmap bit for bit only where the decoder forward is deterministic: it
+# is tested on CPU, and a GPU type needs a parity check before use.
+EMA_SOURCE_ENV = "TOMOGRAPHY_I3_EMA_SOURCE"
+EmaSource = Literal["memmap", "replay"]
 _EMA_PINNED_MAX_ELEMS = (512 * 1024**2) // 4
 MAX_AUG_CACHE_BYTES: int | None = None
 ANALYSIS_RESAMPLES = srs.N_RESAMPLES
@@ -2192,6 +2203,35 @@ def _neural_epochs(default_epochs: int) -> int:
     return NEURAL_EPOCHS
 
 
+def _ema_source(batch_size: int) -> EmaSource:
+    """Returns the monolithic `ema_max_aug` chunk source set by the operator.
+
+    Args:
+        batch_size: Prompts per extraction forward pass.
+
+    Returns:
+        `"replay"` when `EMA_SOURCE_ENV` says so, else `"memmap"`.
+
+    Raises:
+        ValueError: If the variable holds another value, or replay is asked
+            for while `sc.EMA_CHUNK` is not a multiple of `batch_size` (the
+            replayed batches would then differ from the extracted ones).
+    """
+    raw = os.environ.get(EMA_SOURCE_ENV, "").strip()
+    if raw in ("", "memmap"):
+        return "memmap"
+    if raw != "replay":
+        raise ValueError(
+            f"{EMA_SOURCE_ENV} must be 'memmap' or 'replay', got {raw!r}"
+        )
+    if batch_size < 1 or sc.EMA_CHUNK % batch_size != 0:
+        raise ValueError(
+            f"{EMA_SOURCE_ENV}=replay needs EMA_CHUNK ({sc.EMA_CHUNK}) to be "
+            f"a multiple of batch_size, got {batch_size}"
+        )
+    return "replay"
+
+
 def _make_dmlt_scorer(fit: dmlt.DMLTOrthFit) -> SeqScorer:
     """Returns a detached lightweight scorer folding standardizer and basis."""
     n_layers = int(fit.layer_weights.shape[0])
@@ -3849,6 +3889,10 @@ def _fit_comparator_suite(
     fold_seed: int,
     device: str,
     shared: _ArmFitCache | None = None,
+    ema_train_loader: (
+        Callable[[int, int], tuple[torch.Tensor, torch.Tensor, torch.Tensor]]
+        | None
+    ) = None,
 ) -> tuple[
     dict[str, tuple[Float64Array, list[Float64Array], dict[str, Any]]],
     dict[str, tuple[Float64Array, LayerSpan]],
@@ -3858,7 +3902,9 @@ def _fit_comparator_suite(
 
     Every reader receives the standardizers (and DMLT token arrays) of
     `shared`, built here when None. The token arrays are released after the
-    last DMLT fit.
+    last DMLT fit. `ema_max` trains on `ema_train_loader` chunks when one is
+    given (unstandardized, as `sc.fit_ema_max` streams them), else on
+    `train_seqs`.
 
     Raises:
         ValueError: If the clean suite (`suffix == ""`) gets
@@ -4321,7 +4367,7 @@ def _fit_comparator_suite(
             _record_comp(
                 f"ema_max{suffix}",
                 sc.fit_ema_max(
-                    train_seqs,
+                    None if ema_train_loader is not None else train_seqs,
                     labels,
                     select_seqs,
                     select_labels,
@@ -4333,6 +4379,7 @@ def _fit_comparator_suite(
                     seed=seed,
                     device=device,
                     epochs=_neural_epochs(50),
+                    train_chunk_loader=ema_train_loader,
                 ),
             )
         if f"goodfire_rolling_max{suffix}" in wanted:
@@ -6074,8 +6121,9 @@ def _fit_stage(run_dir: RunDir, config: Config, cuda: str | None) -> None:
         raise ValueError(
             f"MAX_AUG_CACHE_BYTES must be >= 0, got {MAX_AUG_CACHE_BYTES}"
         )
-    # Fails fast on a malformed operator override, before any model loads.
+    # Fails fast on malformed operator overrides, before any model loads.
     sc.host_cache_budget()
+    ema_source = _ema_source(config.batch_size)
     if not is_pilot:
         unknown_aug = sorted(set(AUG_READERS) - _KNOWN_AUG_READERS)
         if unknown_aug:
@@ -7075,6 +7123,7 @@ def _fit_stage(run_dir: RunDir, config: Config, cuda: str | None) -> None:
                                                 "budget_bytes": int(
                                                     budget_bytes
                                                 ),
+                                                "ema_source": ema_source,
                                             }
                                             tr_aug_path = (
                                                 tmp_dir / "tr_aug_draw.dat"
@@ -7103,36 +7152,48 @@ def _fit_stage(run_dir: RunDir, config: Config, cuda: str | None) -> None:
                                                 tr_aug_texts = tr_aug_ext.texts(
                                                     regime
                                                 )
-                                                (
-                                                    aug_res,
-                                                    _,
-                                                    aug_preds,
-                                                ) = _fit_comparator_suite(
-                                                    train_seqs=tr_aug_seqs,
-                                                    train_texts=tr_aug_texts,
-                                                    labels=y_tr,
-                                                    pairs=p_tr,
-                                                    raw_texts=raw_tr,
-                                                    select_seqs=sel_seqs,
-                                                    select_texts=sel_texts,
-                                                    select_labels=sel_labels,
-                                                    n_train_renderings=len(
-                                                        tr_conds
-                                                    ),
-                                                    n_sel_conditions=len(
-                                                        sel_conds
-                                                    ),
-                                                    reports=(),
-                                                    report_texts=(),
-                                                    pool_high=pool_high,
-                                                    pool_low=pool_low,
-                                                    pool_clean=pool_clean,
-                                                    readers=AUG_READERS,
-                                                    suffix="_aug",
-                                                    seed=d_seed + 17,
-                                                    fold_seed=f_seed,
-                                                    device=device,
+                                                ema_cm = (
+                                                    _make_ema_stream_loader(
+                                                        loaded,
+                                                        rendered_aug,
+                                                        batch_size=config.batch_size,
+                                                        host_cache_bytes=EMA_HOST_CACHE_BYTES,
+                                                    )
+                                                    if ema_source == "replay"
+                                                    else nullcontext(None)
                                                 )
+                                                with ema_cm as ema_loader:
+                                                    (
+                                                        aug_res,
+                                                        _,
+                                                        aug_preds,
+                                                    ) = _fit_comparator_suite(
+                                                        train_seqs=tr_aug_seqs,
+                                                        train_texts=tr_aug_texts,
+                                                        labels=y_tr,
+                                                        pairs=p_tr,
+                                                        raw_texts=raw_tr,
+                                                        select_seqs=sel_seqs,
+                                                        select_texts=sel_texts,
+                                                        select_labels=sel_labels,
+                                                        n_train_renderings=len(
+                                                            tr_conds
+                                                        ),
+                                                        n_sel_conditions=len(
+                                                            sel_conds
+                                                        ),
+                                                        reports=(),
+                                                        report_texts=(),
+                                                        pool_high=pool_high,
+                                                        pool_low=pool_low,
+                                                        pool_clean=pool_clean,
+                                                        readers=AUG_READERS,
+                                                        suffix="_aug",
+                                                        seed=d_seed + 17,
+                                                        fold_seed=f_seed,
+                                                        device=device,
+                                                        ema_train_loader=ema_loader,
+                                                    )
                                             finally:
                                                 tr_aug_seqs = None
                                                 if tr_aug_ext is not None:
@@ -7167,6 +7228,7 @@ def _fit_stage(run_dir: RunDir, config: Config, cuda: str | None) -> None:
                                                 "budget_bytes": int(
                                                     budget_bytes
                                                 ),
+                                                "ema_source": "replay",
                                             }
                                             (
                                                 aug_res,

@@ -2348,15 +2348,15 @@ _VOLATILE_KEYS = frozenset(
 )
 
 
-def _strip_volatile(value: Any) -> Any:
+def _strip_volatile(value: Any, ignore: frozenset[str] = frozenset()) -> Any:
     if isinstance(value, dict):
         return {
-            key: _strip_volatile(item)
+            key: _strip_volatile(item, ignore)
             for key, item in value.items()
-            if key not in _VOLATILE_KEYS
+            if key not in _VOLATILE_KEYS and key not in ignore
         }
     if isinstance(value, list):
-        return [_strip_volatile(item) for item in value]
+        return [_strip_volatile(item, ignore) for item in value]
     return value
 
 
@@ -2368,7 +2368,9 @@ def _output_files(run_path: Path) -> list[Path]:
     )
 
 
-def _assert_same_outputs(expected: Path, actual: Path) -> tuple[int, int]:
+def _assert_same_outputs(
+    expected: Path, actual: Path, ignore: frozenset[str] = frozenset()
+) -> tuple[int, int]:
     files = _output_files(expected)
     assert files == _output_files(actual)
     n_arrays = 0
@@ -2376,7 +2378,9 @@ def _assert_same_outputs(expected: Path, actual: Path) -> tuple[int, int]:
         if rel.suffix == ".json":
             want = json.loads((expected / rel).read_text("utf-8"))
             got = json.loads((actual / rel).read_text("utf-8"))
-            assert _strip_volatile(got) == _strip_volatile(want), rel
+            assert _strip_volatile(got, ignore) == _strip_volatile(
+                want, ignore
+            ), rel
             continue
         assert rel.suffix == ".npz", rel
         with (
@@ -4102,5 +4106,97 @@ def test_fit_stage_rejects_invalid_host_cache_env_before_loading_model(
     rdir = RunDir.create(cfg, out_root=tmp_path)
     rdir._meta["git_dirty"] = False
     with pytest.raises(ValueError, match=sc.PROBE_HOST_CACHE_ENV):
+        i3.run(cfg, rdir)
+    assert not load_called
+
+
+def test_monolithic_ema_replay_matches_memmap_bit_exactly(
+    tiny_qwen3_long: LoadedModel,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sources = _synthetic_sources()
+    _patch_fast_i3(tiny_qwen3_long, sources, monkeypatch)
+    monkeypatch.setattr(i3, "TASKS", ("sentiment",))
+    monkeypatch.setattr(i3, "NEURAL_EPOCHS", 2)
+    # No device or host tier: every chunk of every epoch is replayed.
+    monkeypatch.setattr(sc, "PROBE_CHUNK_CACHE_BYTES", 0)
+    monkeypatch.setattr(i3, "EMA_HOST_CACHE_BYTES", 0)
+    calls = 0
+    starts: set[int] = set()
+    orig_call = i3._EmaStreamLoader.__call__
+
+    def counting_call(
+        self: i3._EmaStreamLoader, start: int, end: int
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        nonlocal calls
+        calls += 1
+        starts.add(start)
+        return orig_call(self, start, end)
+
+    monkeypatch.setattr(i3._EmaStreamLoader, "__call__", counting_call)
+    cfg = _resume_cfg("ema-source")
+    assert i3.EMA_SOURCE_ENV == "TOMOGRAPHY_I3_EMA_SOURCE"
+
+    monkeypatch.delenv(i3.EMA_SOURCE_ENV, raising=False)
+    memmap = _resume_run(cfg, tmp_path / "memmap")
+    assert calls == 0
+    monkeypatch.setenv(i3.EMA_SOURCE_ENV, "replay")
+    replay = _resume_run(cfg, tmp_path / "replay")
+    assert calls > 0
+    # Several chunks per epoch, so replayed batches cross chunk boundaries.
+    assert len(starts) > 1, starts
+
+    for run, want in ((memmap, "memmap"), (replay, "replay")):
+        checks = run.read_json("checks")
+        assert isinstance(checks, dict)
+        modes = checks["sentiment"]["aug_cache_modes"]
+        assert modes
+        assert all(m["mode"] == "monolithic" for m in modes)
+        assert all(m["ema_source"] == want for m in modes)
+    n_files, n_arrays = _assert_same_outputs(
+        memmap.path, replay.path, ignore=frozenset({"ema_source"})
+    )
+    assert n_files >= 4
+    assert n_arrays > 0
+
+
+@pytest.mark.parametrize(
+    ("raw", "batch_size", "match"),
+    [
+        ("mmap", 2, "TOMOGRAPHY_I3_EMA_SOURCE"),
+        ("replay", 3, "EMA_CHUNK"),
+    ],
+)
+def test_fit_stage_rejects_bad_ema_source_before_loading_model(
+    raw: str,
+    batch_size: int,
+    match: str,
+    tiny_qwen3: LoadedModel,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _patch_fast_i3(tiny_qwen3, _synthetic_sources(), monkeypatch)
+    load_called = False
+
+    def spy_load(key: str, **kwargs: Any) -> LoadedModel:
+        nonlocal load_called
+        load_called = True
+        return wrap_model(
+            tiny_qwen3.model, tiny_qwen3.tokenizer, checkpoint=MODELS[key]
+        )
+
+    monkeypatch.setattr(i3, "load_reader_model", spy_load)
+    monkeypatch.setenv("TOMOGRAPHY_I3_EMA_SOURCE", raw)
+    cfg = i3.Config(
+        stage="fit",
+        model="qwen3-0.6b-base",
+        go="bad-ema-source",
+        batch_size=batch_size,
+        fit_device="cpu",
+    )
+    rdir = RunDir.create(cfg, out_root=tmp_path)
+    rdir._meta["git_dirty"] = False
+    with pytest.raises(ValueError, match=match):
         i3.run(cfg, rdir)
     assert not load_called
