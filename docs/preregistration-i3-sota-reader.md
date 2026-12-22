@@ -1574,6 +1574,23 @@ Deviations: none at the time of writing.
   groups fitted together, apart and merged, and with a crash between the two
   units.
 
+### 2026-12-22 - L4 parity check passed and Stage A step 1 started
+
+- **Parity check of the EMA-Max source (section 9, 2026-12-21):** on a Colab L4
+  (driver `580.82.07`, `torch 2.14.1+cu130`, `6` CPU threads) at `29d117c8`,
+  replay and memmap gave the same bits in all three comparisons, on one
+  augmented `N = 64` draw of `sentiment` for `qwen3-0.6b`: the raw activations
+  of `32` chunks in three passes, a fit with caches that hold part of the draw,
+  and a shorter fit without caches. The labels were synthetic, no test prompt
+  was rendered, and no score was saved. Both checkpoints therefore run with
+  `TOMOGRAPHY_I3_EMA_SOURCE = replay`. The check used `0.43 CCU`.
+- **Start:** step 1 (clean arm, `12` units and `3` controls per checkpoint) of
+  `qwen3-0.6b` started at 18:09 UTC on a Colab L4 at the frozen commit
+  `29d117c8` (merge of the previous entry). `qwen3-0.6b-base` waits for a free
+  L4 of its own, with the same commit and settings; the entry that closes
+  step 1 gives its start time. No unit, fit, or score file is opened before
+  the gate.
+
 ## 10. Compute plan and GPU approval gate
 
 - All GPU runs execute on Colab using the Google AI Ultra account compute
