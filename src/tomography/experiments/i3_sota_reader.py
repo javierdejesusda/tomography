@@ -8322,18 +8322,6 @@ def _h2_margin_scores(
     )
 
 
-def _contrast_can_still_pass(c: srs.ComparatorContrast) -> bool:
-    """Returns whether a contrast can pass within a larger comparator family.
-
-    The raw p-value stands in for the Holm value, which is never lower.
-    """
-    return bool(
-        c.pooled.estimate > srs._TOL
-        and c.pooled.above_zero
-        and c.p_value < srs.ALPHA - srs._TOL
-    )
-
-
 def _h2_margin_record(cases: Sequence[srs.CaseSummary]) -> dict[str, Any]:
     """Evaluates the conditions of H2 that need the `_g1` readers only.
 
@@ -8343,7 +8331,9 @@ def _h2_margin_record(cases: Sequence[srs.CaseSummary]) -> dict[str, Any]:
     Returns:
         Both margins, the contrasts with the comparators among the `_g1`
         readers, and `h2_can_still_pass`: False when one of these conditions
-        fails, so that H2 fails whatever the other readers give.
+        fails, so that H2 fails whatever the other readers give. Holm runs
+        over these contrasts only, which gives a lower bound of each value in
+        the full family.
     """
     part = srs.evaluate_h2(
         cases,
@@ -8353,9 +8343,7 @@ def _h2_margin_record(cases: Sequence[srs.CaseSummary]) -> dict[str, Any]:
         comparators=[r for r in H2_COMPARATORS if r in _H2_MARGIN_READERS],
     )
     return {
-        "h2_can_still_pass": part.ref_margin_passed
-        and part.multilayer_margin_passed
-        and all(_contrast_can_still_pass(c) for c in part.contrasts),
+        "h2_can_still_pass": part.passed,
         "ref_advantage": part.ref_advantage,
         "ref_margin_passed": part.ref_margin_passed,
         "strongest_multilayer": part.strongest_multilayer,
@@ -8369,7 +8357,8 @@ def _h2_margin_record(cases: Sequence[srs.CaseSummary]) -> dict[str, Any]:
                 "high": c.pooled.interval[1],
                 "above_zero": c.pooled.above_zero,
                 "p_value": c.p_value,
-                "can_still_pass": _contrast_can_still_pass(c),
+                "holm_p_value_lower_bound": c.holm_p_value,
+                "can_still_pass": c.passed,
             }
             for c in part.contrasts
         ],

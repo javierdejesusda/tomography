@@ -43,7 +43,6 @@ from tomography.model import MODELS
 from tomography.model import LoadedModel
 from tomography.model import wrap_model
 from tomography.reading import dmlt_orth as dmlt
-from tomography.reading import invariance_stats as inv_stats
 from tomography.reading import multireadout as mr
 from tomography.reading import sota_comparators as sc
 from tomography.reading import sota_reader_stats as srs
@@ -4760,7 +4759,11 @@ def test_gate_reports_the_h2_part_that_the_first_aug_group_decides(
     for contrast in part["contrasts"]:
         for key in ("estimate", "low", "high", "above_zero", "p_value"):
             assert contrast[key] == by_name[contrast["comparator"]][key], key
-        # The Holm value needs all comparators of the family.
+        # The Holm value needs all comparators; these three bound it below.
+        holm = by_name[contrast["comparator"]]["holm_p_value"]
+        assert (
+            contrast["p_value"] <= contrast["holm_p_value_lower_bound"] <= holm
+        )
         assert "holm_p_value" not in contrast
 
     # A stop leaves no final run, so the gate reports these readers itself.
@@ -4841,34 +4844,82 @@ def test_gate_stops_the_augmented_arm_once_the_first_group_rules_h2_out(
         assert summary["h2"] is False
 
 
+def _h2_case(
+    readers: Sequence[str], worst: Mapping[str, float], lost: Mapping[str, int]
+) -> srs.CaseSummary:
+    """Returns a case where `dmlt_orth_aug` has 0.9 as its worst AUROC.
+
+    Args:
+        readers: Readers of the case.
+        worst: Worst AUROC of the readers that do not have the default 0.8.
+        lost: Number of the 999 resamples in which a reader has 0.95 instead.
+    """
+    point = np.array(
+        [{"dmlt_orth_aug": 0.9, **worst}.get(r, 0.8) for r in readers]
+    )
+    boot = np.tile(point, (999, 1))
+    for reader, count in lost.items():
+        boot[:count, list(readers).index(reader)] = 0.95
+    return srs.CaseSummary(
+        checkpoint="tiny",
+        task="sentiment",
+        readers=tuple(readers),
+        conditions=("clean",),
+        against=(),
+        auroc=point[:, None],
+        auroc_bootstrap=boot[:, :, None],
+        worst=point,
+        worst_bootstrap=boot,
+        decoy_loss=np.zeros_like(point),
+        decoy_loss_bootstrap=np.zeros_like(boot),
+        inversions={},
+        stratum_clean_auroc={},
+        stratum_clean_bootstrap={},
+        calibration=None,
+    )
+
+
 @pytest.mark.parametrize(
-    ("estimate", "low", "p_value", "want"),
+    ("lost", "worst", "want"),
     [
-        (0.03, 0.01, 0.049, True),
-        (0.03, 0.01, 0.05, False),
-        (0.03, 0.0, 0.01, False),
-        (0.0, 0.01, 0.01, False),
+        # Raw p values (1 + lost) / 1000; Holm multiplies them by 3, 2, 1.
+        ((0, 0, 0), {}, True),
+        ((15, 15, 15), {}, True),
+        ((19, 19, 19), {}, False),
+        ((24, 15, 0), {}, True),
+        ((24, 24, 0), {}, False),
+        # The interval reaches zero.
+        ((30, 0, 0), {}, False),
+        # The margins of 0.02 and 0.01.
+        ((0, 0, 0), {"l2_lr_aug": 0.885}, False),
+        ((0, 0, 0), {"logistic_stack_aug": 0.885}, True),
+        ((0, 0, 0), {"logistic_stack_aug": 0.895}, False),
     ],
 )
-def test_h2_contrast_can_still_pass_bounds_the_holm_test(
-    estimate: float, low: float, p_value: float, want: bool
+def test_h2_can_still_pass_only_if_some_result_of_the_other_readers_passes(
+    lost: tuple[int, int, int], worst: dict[str, float], want: bool
 ) -> None:
-    pooled = inv_stats.PooledEffect(
-        estimate=estimate,
-        interval=(low, 0.05),
-        bootstrap=np.array([low, 0.05]),
-        above_zero=low > 0.0,
+    first = ("l2_lr_aug", "layer_mix_aug", "hallutracer_aug")
+    lost_by = dict(zip(first, lost, strict=True))
+    part = i3._h2_margin_record(
+        [_h2_case(i3._H2_MARGIN_READERS, worst, lost_by)]
     )
-    contrast = srs.ComparatorContrast(
-        comparator="l2_lr_aug",
-        pooled=pooled,
-        p_value=p_value,
-        holm_p_value=1.0,
-        passed=False,
-        per_case_p_values=(),
-        per_case_holm_p_values=(),
+    assert part["h2_can_still_pass"] is want
+
+    # The other comparators lose every resample, the best case for H2.
+    readers = (*i3._H2_MARGIN_READERS, *i3.H2_COMPARATORS[3:])
+    full = srs.evaluate_h2(
+        [_h2_case(readers, worst, lost_by)],
+        candidate="dmlt_orth_aug",
+        ref_aug="l2_lr_aug",
+        multilayer_baselines=i3.H2_MULTILAYER_BASELINES,
+        comparators=i3.H2_COMPARATORS,
     )
-    assert i3._contrast_can_still_pass(contrast) is want
+    assert full.passed is want
+    for contrast, final in zip(part["contrasts"], full.contrasts, strict=False):
+        assert contrast["comparator"] == final.comparator
+        assert contrast["can_still_pass"] is final.passed
+        assert contrast["holm_p_value_lower_bound"] <= final.holm_p_value
 
 
 @pytest.mark.parametrize("precondition", [True, False])

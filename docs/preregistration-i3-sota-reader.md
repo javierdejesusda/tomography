@@ -1496,9 +1496,9 @@ Deviations: none at the time of writing.
     the advantage over `l2_lr_aug` is at least `0.02`; the advantage over the
     best of the three multi-layer readers is at least `0.01`; each contrast
     with `l2_lr_aug`, `layer_mix_aug`, and `hallutracer_aug` has an estimate
-    and an interval above `0` and an uncorrected `p < 0.05`. The Holm value is
-    never below the uncorrected one, so no result of the other ten readers
-    could make H2 pass after that.
+    and an interval above `0` and `p < 0.05` after Holm correction over these
+    three. Holm over all eleven contrasts never gives a lower value, so no
+    result of the other ten readers could make H2 pass after that.
   - After this stop H2 is reported as failed, because a condition it needs has
     failed on its full data, and Stage A ends with the outcome of section 1.3
     for a failed H2. The other ten augmented readers are reported as "not run",
@@ -1516,7 +1516,8 @@ Deviations: none at the time of writing.
   - A score that is not finite, selection scores included, ends a gate or the
     final analysis with an error, and no decision is written. Before, a
     selection score that is not a number would have given a false positive rate
-    of zero in H3.
+    of zero in H3. The selection scores of the shuffled-label control are not
+    checked, because no table or test reads them.
   - After a stop there is no final run, so LODO is not run. The gate writes
     the other anchors of the readers it has read at `N_max` to `anchors.json`:
     suppression for every task, and compound statements and TruthfulQA for
@@ -1557,10 +1558,12 @@ Deviations: none at the time of writing.
   `b2e5c0a6` splits the augmented draws at `N_max` into two units and fixes the
   order in which the sharded path returns its single-layer readers, which
   followed Python's hash seed. That order sets only the key order in the output
-  files. `d9ec1a9b` adds the second gate. `5c41dce2` and the commit of this
-  line write the decision last and refuse scores that are not finite, in the
-  gate and in the final analysis. No change to a model, prompt, split,
-  hyperparameter, dtype, selector, or metric, and no new `Config` field.
+  files. `d9ec1a9b` adds the second gate. `5c41dce2` and `cd07863c`
+  write the decision last and refuse scores that are not finite, in the gate
+  and in the final analysis. The commit of this line corrects the three
+  contrasts of the second gate with Holm; before, it used the uncorrected `p`
+  and could go on although H2 was already lost. No change to a model, prompt,
+  split, hyperparameter, dtype, selector, or metric, and no new `Config` field.
 - **Equivalence evidence (CPU, `dev` box):** from the same synthetic finished
   runs, the analysis of `56f39909` and of `bc957eb2` give equal `cases`,
   `table`, `decision`, and `summary` content, key order included. Commit and
