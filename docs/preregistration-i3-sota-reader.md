@@ -1474,7 +1474,7 @@ Deviations: none at the time of writing.
     `draws.json` reports clean AUROC, worst-condition AUROC, and decoy loss of
     every single draw. Its `worst` is the lowest condition inside one draw,
     while the case table takes the lowest condition after averaging over draws
-    (section 3.4), so the mean of the single draws can be lower.
+    (section 6.1), so the mean of the single draws can be lower.
 - **Gate after the clean arm (new CPU stage `gate`):**
   - Step 1 fits the clean arm of both checkpoints (`12` units each). The gate
     then evaluates the precondition, H1, H3, and H4 with the code of the final
@@ -1503,8 +1503,10 @@ Deviations: none at the time of writing.
 - **Augmented draws at `N_max` are saved as two units:** `_g1` holds
   `dmlt_orth_aug`, `l2_lr_aug`, `layer_mix_aug`, `hallutracer_aug`, and
   `logistic_stack_aug`, and `_g2` the other ten readers. A process that misses
-  both fits them in one call, as before, and Stage A runs them that way. The
-  end files are the same for groups fitted together or apart.
+  both fits them in one call, as before, and Stage A runs them that way. Scores,
+  fits, and anchors are the same for groups fitted together or apart (checked on
+  CPU). Only the cache record of the draw in `checks.json` can differ, if the
+  groups ran with other disk budgets.
   - If all `_g1` units exist when the gate runs, `decision.json` also reports
     what they settle of H2 (`h2_group1`: both margins and three contrasts). The
     gate of this plan runs before any augmented unit exists, so the field is
