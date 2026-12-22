@@ -1426,6 +1426,97 @@ Deviations: none at the time of writing.
   hyperparameter, dtype, selector, or metric change. Stage A keeps running at
   `6c653e56`; a move to Colab or a restart needs user approval.
 
+### 2026-12-22 - Reduced draw plan, a gate after the clean arm, and Stage A back on Colab L4
+
+- **User approval:** on 2026-12-22, about 13:14 UTC, the user approved the
+  reduced plan on Colab with a hard stop at `300` compute units in total and
+  the end of both Columbia fits: "i approve, but i want you to do another round
+  of review on the plan to make sure that we only cover the necessary for the
+  representative information to get results and then proceed". That review is
+  done, and its outcome was told to the user before this entry.
+- **Results seen at time of entry:** zero Stage A-D test-block, OOD anchor, or
+  hypothesis-test results. The two Columbia fits (`6c653e56`) had finished `6`
+  and `8` `sentiment` units. Those units contain test-block scores. Nobody has
+  opened them, and they are used in no analysis.
+- **Platform:** Stage A restarts from zero on Colab L4, as section 10 planned.
+  This retires the Columbia restart of 2026-12-21, which the user stopped at
+  13:16 UTC. Both checkpoints run at one commit, the merge commit of this
+  entry, which stays frozen until the analysis.
+- **Why the plan is smaller:** the full plan needs `257-329 CCU` per checkpoint
+  (previous entry), so `514-658 CCU` for Stage A. Two facts, checked on CPU
+  from the pinned data and the code, show what can go without touching a
+  confirmatory test:
+  - At `N_max` the reservoir is the training set, so all three draws hold the
+    same pairs. They differ only in pair order and random starts. At `N = 64`
+    two draws share `0-6%` of their pairs in `sentiment` and `utility`, and
+    `14-36%` in `truth_universal`.
+  - The precondition and H1-H4 read `N_max` only. H2 changes the outcome of
+    section 1.3 only if the precondition and H1 pass.
+- **New draw plan (replaces the table of section 3.4 for Stages A, B, and C):**
+
+  | Task | Training sizes `N` (pairs) | Draws per size |
+  |---|---|---|
+  | `sentiment` | `64, 2048` | `5, 1` |
+  | `truth_universal` | `64, 308` | `5, 1` |
+  | `utility` | `64, 2048` | `5, 1` |
+
+  - Checkpoints, tasks, regimes, readers, ablations, test conditions, pools,
+    seeds, hyperparameters, and tests stay as they are. Draw `d` of a size that
+    stays holds the same pairs in the same order as before.
+  - The shuffled-label control of section 5.5 runs at `N = 64` only.
+- **What the smaller plan no longer supports:**
+  - No learning curve. Every statement about label budgets covers two of them,
+    `64` pairs and `N_max`. A middle size would be a new run with its own entry.
+  - At `N_max` there is one draw. The bootstrap of section 6.2 resamples test
+    items, so the intervals cover neither random starts nor the choice of
+    training pairs. `far_efc` and the other readers with a random start have
+    one start there. The spread over training samples is seen at `N = 64` only,
+    and `draws.json` reports the AUROC of every single draw.
+- **Gate after the clean arm (new CPU stage `gate`):**
+  - Step 1 fits the clean arm of both checkpoints (`12` units each). The gate
+    then evaluates the precondition, H1, H3, and H4 with the code of the final
+    analysis: same readers, contrasts, Holm families, bootstrap, and
+    thresholds.
+  - The augmented units (step 2) run only if the precondition and H1 pass.
+    Otherwise Stage A ends with the outcome of section 1.3, which is then the
+    same whether H2 passes or not. H2 is reported as "not run", never as
+    failed.
+  - The gate can only stop the study. It cannot turn a failed test into a
+    passed one, and the final analysis repeats the same tests on the same
+    scores, so it adds no second chance and needs no extra correction.
+  - No draw, size, reader, or condition is added or removed after the gate has
+    been read.
+  - After a stop there is no final run, so LODO is not run. The OOD anchor
+    scores of the clean readers are part of the clean `truth_universal` unit
+    and are reported for all of them, as description only.
+  - Deviation from the first paragraph of this section: the gate reads units of
+    fits that have no `finished_at` yet, because step 2 continues the same
+    fits. It accepts a unit only if its hash, commit, config, and device match
+    and all `12` clean units and `3` controls of both checkpoints are there.
+    The final analysis still reads finished runs only. After a stop the
+    fits stay unfinished, and the tables of the gate are the Stage A result.
+- **Stages B and C:** they are proposed to the user only if the precondition,
+  H1, and H2 all pass in Stage A. They would use the same draw plan and gate,
+  and each needs its own approval. Without them the first row of section 1.3
+  cannot be claimed, because it asks for Stages A, B, and C.
+- **Settings:** one fit process per L4 runtime, `6` CPU threads in every share,
+  default cache budgets, unit filter of the 2026-12-21 entry.
+  `TOMOGRAPHY_I3_EMA_SOURCE = replay` only if the open L4 check finds replay
+  and memmap bit-identical at the frozen commit. Otherwise `memmap` for both
+  checkpoints.
+- **Projection, both checkpoints (not measured):** step 1 `32-39 CCU`, step 2
+  `120-143 CCU` (`193` in the slow case), so `152-182 CCU` in total (`232`).
+  The time of LODO in the final run is assumed, not measured. The run stops at
+  `300 CCU` whatever its state, and more needs a new approval.
+- **Code (`feat/i3-reduced-plan`, base `main` @ `56f39909`):** `bc957eb2`
+  reduces `DRAW_SIZES` and `SHUFFLE_SIZES`, adds the stage `gate`, and makes
+  gate and analysis share their code. No change to a model, prompt, split,
+  hyperparameter, dtype, selector, or metric, and no new `Config` field.
+- **Equivalence evidence (CPU, `dev` box):** the analysis of `56f39909` and of
+  `bc957eb2` write byte-equal `cases`, `table`, `decision`, and `summary` files
+  from the same synthetic finished runs. In a tiny-model fit of both
+  checkpoints the gate gave the same clean-arm records as the final analysis.
+
 ## 10. Compute plan and GPU approval gate
 
 - All GPU runs execute on Colab using the Google AI Ultra account compute
