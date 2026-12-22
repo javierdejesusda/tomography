@@ -1356,6 +1356,76 @@ Deviations: none at the time of writing.
   `sm_75`, and the gain of two processes on one GPU. Both need a short
   preflight with explicit user approval.
 
+### 2026-12-22 - GPU checks of the fit-stage changes (Quadro RTX 8000 and Colab L4)
+
+- **User approval:** the user approved one Columbia RTX 8000 check
+  (2026-12-21 22:51 UTC, `~1.5` GPU-hours) and one Colab L4 check
+  (2026-12-22 00:18 UTC, up to `3 h`, `~8 CCU`).
+- **Results seen at time of entry:** zero Stage A-D test-block, OOD anchor, or
+  hypothesis-test results. Both checks used `sentiment` training, selection,
+  and pool prompts with labels flipped by a fixed seed. They rendered no test
+  prompt, used no test label, and saved no score, only hashes, times, rates,
+  and memory use.
+- **Runs:** Columbia GPU 0, `00:12` to `00:58 UTC`, `6c653e56` against
+  `507b93e9`, beside a Stage A fit that shared the `15` CPU cores. Colab L4
+  (`52 GB` RAM, `6` cores), `00:48` to `03:20 UTC`, `6c653e56` against
+  `d7d503df`, `6.91 CCU` (balance `1,004.25 -> 997.34`), runtime verified
+  released. No step failed. The two-process, scoring, and mixed steps were
+  added while the L4 check ran, inside the approved time.
+- **Equality (`qwen3-0.6b`, draw 0, hashes of fits, directions, and selection
+  scores):**
+  - `N = 64` clean fits, old against new code: `53 / 53` equal on the RTX 8000
+    and in two comparisons on the L4. Extraction: `4 / 4` on both GPUs. Clean
+    fits plus streamed scoring on the L4: `54 / 54`.
+  - Several processes on one GPU give the hashes of one process alone at the
+    same thread count (L4: clean with two and three processes `54 / 54`,
+    augmented `40 / 40`, there also with a `2` or `8 GiB` device tier).
+  - `qwen3-1.7b` `ema_max_aug`, `N = 64`, memmap against replay on the RTX
+    8000: `5 / 5`.
+  - The thread count changes bits: `22` of `53` hashes differ between `7` and
+    `15` threads (RTX 8000), and `13` of `17` hashes of the CPU-heavy readers
+    differ between `6` and `3` and between `6` and `12` (L4,
+    `OMP_NUM_THREADS`; PyTorch itself stayed at `6` when `12` were set). This
+    confirms the rule of one thread count for all shares of a fit.
+- **Speed on the L4 (`6` threads unless noted):**
+  - Clean `regime1` fits of one `N = 64` draw: `238.5 s` and `240.7 s` on
+    `6c653e56`, `188.8 s` and `190.3 s` on `d7d503df` (`21%` less).
+  - Augmented draw 0, fits without extraction: `N = 64` `471.4 s`, `N = 256`
+    `2,366.1 s`. The suite took `590.9 s` and `2,571.4 s` at `4470c4a4`
+    (2026-12-17 entry), so the `20%` and `8%` cover all changes since then.
+  - Scoring `512` selection prompts with the `110` predictors of a clean unit
+    (`3` threads): `13.4 s`, against `34.6 s` on `6c653e56`. The second value
+    was taken late in the run, when repeated work was slower, so it is an
+    upper bound.
+  - First quarter of an `N = 2048` draw (`52.8` of `211 GB`): extraction
+    `311 MB/s`; chunk loading in one `ema_max_aug` epoch `370 MB/s` from the
+    disk and `668 MB/s` by replay (whole epoch `188.0 s` and `123.7 s`).
+  - Fits of several processes with `3` threads each, as throughput against one
+    process with `6`: clean `1.63x` with two and `2.08x` with three, augmented
+    `N = 64` `1.22x` with two.
+  - The same forward pass over `512` prompts took `6.5 s` at `01:39 UTC` and
+    `13.0 s` at `02:58 UTC`. The cause is unknown.
+- **Not measured, or still open:**
+  - Replay against memmap on the L4: timed, but no hashes were saved. The
+    check asked for in the 2026-12-21 entry stays open there, so `ema_source`
+    stays `memmap` on the L4. It is closed for the RTX 8000.
+  - Old against new code on a GPU for augmented fits and for clean fits above
+    `N = 64`.
+  - The gain on the RTX 8000. The clean fits took `354.9 s` with the old code
+    and `529.5 s` with the new code (`15` threads), but a Stage A fit shared
+    the CPU; two copies of the new code with `7` threads took `351.5 s` and
+    `357.4 s` at the same time.
+  - A full `N = 2048` draw.
+- **Projection for Stage A on Colab L4 (`d7d503df`, one process per runtime,
+  `6` threads), per checkpoint:** `110-121 h` and `300-329 CCU` with the
+  memmap, `94-105 h` and `257-286 CCU` with replay. Only three `sentiment`
+  draws of `qwen3-0.6b` are measured (clean `regime1` `N = 64`, augmented
+  `N = 64` and `N = 256`). Everything else is extrapolated or assumed. The
+  slowdown above is not included.
+- **Scope:** documentation only. No analysis-plan, model, prompt, split, draw,
+  hyperparameter, dtype, selector, or metric change. Stage A keeps running at
+  `6c653e56`; a move to Colab or a restart needs user approval.
+
 ## 10. Compute plan and GPU approval gate
 
 - All GPU runs execute on Colab using the Google AI Ultra account compute
