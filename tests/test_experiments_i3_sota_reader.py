@@ -4020,7 +4020,8 @@ def _fake_units(
     """Writes the units of both checkpoints with random scores.
 
     The fit stage and the gate accept them, so no test here has to fit.
-    `signal` shifts the test scores of the true texts of a reader.
+    `signal` shifts the test scores of the true texts of a reader in both
+    arms.
     """
     rng = np.random.default_rng(0)
     sources = i3.load_sources()
@@ -4077,6 +4078,10 @@ def _fake_units(
                         arrays[key] = rng.normal(
                             size=(draws, *item_shapes[block])
                         )
+                        if block == "test":
+                            arrays[key][:, :, 0] += (signal or {}).get(
+                                reader, 0.0
+                            )
                     i3._write_unit_checkpoint(
                         run_dir,
                         task,
@@ -4666,11 +4671,28 @@ def test_gate_reports_the_h2_part_that_the_first_aug_group_decides(
         data[-1] ^= 1
         path.write_bytes(bytes(data))
 
+    first = {
+        "dmlt_orth_aug",
+        "l2_lr_aug",
+        "layer_mix_aug",
+        "hallutracer_aug",
+        "logistic_stack_aug",
+    }
+
+    def rows(run: RunDir, table: str, readers: set[str]) -> list[Any]:
+        doc = cast(dict[str, Any], run.read_json(table))
+        reader = doc["columns"].index("reader")
+        return [row for row in doc["rows"] if row[reader] in readers]
+
+    tables = ("cases", "table", "draws")
     for name, edit in (("drop", drop_one), ("flip", flip_byte)):
         other, other_gate = _gate_decision(fits, tmp_path / name, edit)
-        assert other == {**got, "h2_group1": None}, name
-        for table in ("cases", "table", "draws"):
-            assert other_gate.read_json(table) == gate.read_json(table)
+        assert other == {**got, "h2": None, "h2_group1": None}, name
+        for table in tables:
+            assert not rows(other_gate, table, first)
+            assert rows(other_gate, table, set(_GATE_READERS)) == rows(
+                gate, table, set(_GATE_READERS)
+            )
 
     # The finished fit agrees with the part on all it holds.
     monkeypatch.setattr(i3, "_run_ood_lodo", lambda *_, **__: {})
@@ -4707,6 +4729,27 @@ def test_gate_reports_the_h2_part_that_the_first_aug_group_decides(
         # The Holm value needs all comparators of the family.
         assert "holm_p_value" not in contrast
 
+    # A stop leaves no final run, so the gate reports these readers itself.
+    for table in tables:
+        # The analysis also has these readers at the smaller size.
+        want = [row for row in rows(analysis, table, first) if row[1] == 1]
+        assert want
+        assert rows(gate, table, first) == want, table
+        assert not rows(gate, table, set(_GATE_AUG_READERS) - first)
+    anchors = cast(dict[str, Any], gate.read_json("anchors"))
+    for run in finished:
+        got_run = anchors[str(run.config["model"])]
+        want_run = cast(dict[str, Any], run.read_json("ood_anchors"))
+        for task in i3.TASKS:
+            suppression = got_run["suppression"][task]
+            assert first <= set(suppression)
+            for reader, record in suppression.items():
+                assert record == want_run["suppression"][task][reader], reader
+        for name in ("compound", "truthfulqa"):
+            assert first <= set(got_run[name])
+            for reader, record in got_run[name].items():
+                assert record == want_run[name][reader], reader
+
 
 @pytest.mark.parametrize(
     ("signal", "failed"),
@@ -4719,7 +4762,7 @@ def test_gate_reports_the_h2_part_that_the_first_aug_group_decides(
         ),
     ],
 )
-def test_gate_h2_part_stays_open_only_while_every_condition_holds(
+def test_gate_stops_the_augmented_arm_once_the_first_group_rules_h2_out(
     tiny_qwen3_long: LoadedModel,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -4727,16 +4770,41 @@ def test_gate_h2_part_stays_open_only_while_every_condition_holds(
     failed: str | None,
 ) -> None:
     _patch_gate(tiny_qwen3_long, monkeypatch)
-    fits = _fake_units(tmp_path / "fits", aug=True, signal=signal)
-    got, _ = _gate_decision(fits, tmp_path / "gate")
+    # Enough resamples for a Holm-corrected pass of the clean-arm tests.
+    monkeypatch.setattr(i3, "ANALYSIS_RESAMPLES", 999)
+    fits = _fake_units(
+        tmp_path / "fits", aug=True, signal={"dmlt_orth": 9.0, **signal}
+    )
+
+    def no_aug(units: Path) -> None:
+        for path in units.glob("*/aug_*"):
+            path.unlink()
+
+    before, first_gate = _gate_decision(fits, tmp_path / "before", no_aug)
+    assert before["precondition"]["passed"]
+    assert before["h1"]["passed"]
+    assert before["proceed"] is True
+    assert before["h2"] is None
+    summary = cast(dict[str, Any], first_gate.read_json("summary"))
+    assert summary["h2_can_still_pass"] is None
+
+    got, gate = _gate_decision(fits, tmp_path / "gate")
     part = got["h2_group1"]
     assert part["h2_can_still_pass"] is (failed is None)
     for key in ("ref_margin_passed", "multilayer_margin_passed"):
         assert part[key] is (key != failed), key
-    # The part informs only: this clean arm is random, so the gate stops.
-    assert got["proceed"] is (
-        got["precondition"]["passed"] and got["h1"]["passed"]
-    )
+    summary = cast(dict[str, Any], gate.read_json("summary"))
+    assert summary["h2_can_still_pass"] is (failed is None)
+    assert summary["proceed"] is got["proceed"] is (failed is None)
+    if failed is None:
+        assert got["outcome"] is None
+        assert got["h2"] is None
+        assert summary["h2"] is None
+    else:
+        want = srs.study_outcome(True, True, False, got["h3"]["passed"])
+        assert got["outcome"] == {"code": want.code, "claim": want.claim}
+        assert got["h2"] == {"passed": False}
+        assert summary["h2"] is False
 
 
 @pytest.mark.parametrize(
@@ -4772,14 +4840,17 @@ def test_h2_contrast_can_still_pass_bounds_the_holm_test(
 @pytest.mark.parametrize("precondition", [True, False])
 @pytest.mark.parametrize("h1", [True, False])
 @pytest.mark.parametrize("h3", [True, False])
-def test_gate_verdict_stops_only_where_h2_cannot_change_the_outcome(
-    precondition: bool, h1: bool, h3: bool
+@pytest.mark.parametrize("h2_open", [None, True, False])
+def test_gate_verdict_stops_only_where_the_outcome_is_settled(
+    precondition: bool, h1: bool, h3: bool, h2_open: bool | None
 ) -> None:
-    proceed, outcome = i3._gate_verdict(precondition, h1, h3)
+    proceed, outcome = i3._gate_verdict(precondition, h1, h3, h2_open)
+    # The H2 results that the units read so far leave possible.
     final = {
-        srs.study_outcome(precondition, h1, h2, h3) for h2 in (True, False)
+        srs.study_outcome(precondition, h1, h2, h3)
+        for h2 in ((False,) if h2_open is False else (True, False))
     }
-    assert proceed is (precondition and h1)
+    assert proceed is (precondition and h1 and h2_open is not False)
     if proceed:
         assert outcome is None
         assert len(final) == 2

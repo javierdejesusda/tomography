@@ -16,9 +16,9 @@ Implements `docs/preregistration-i3-sota-reader.md`:
   and LOO steering diagnostics.
 - Gate and analysis stages wiring `sota_reader_stats` for stratified 10k
   bootstrap, Precondition/H1-H4/Section 1.3 verdicts, and control-calibrated
-  tail rates. The gate decides on the clean units only whether the augmented
-  units run (section 9, 2026-12-22). It also reports the part of H2 that the
-  first reader group of the largest augmented draws decides.
+  tail rates. The gate decides on the clean units whether the augmented units
+  run, and on the first reader group of the largest augmented draws whether the
+  others follow (section 9, 2026-12-22).
 """
 
 from collections.abc import Callable
@@ -8183,10 +8183,13 @@ def _clean_unit_scores(
     )
 
 
-def _clean_anchors(
-    run_d: RunDir, sources: Sources, seed: int
+def _gate_anchors(
+    run_d: RunDir,
+    sources: Sources,
+    seed: int,
+    margin_arrays: Mapping[str, Mapping[str, NDArray[Any]]] | None,
 ) -> dict[str, Any]:
-    """Returns the clean readers' OOD anchors and steering diagnostics.
+    """Returns the OOD anchors and steering diagnostics of the units read.
 
     They describe the largest `regime2` size and enter no test. The values
     equal those of `ood_anchors.json` and `steering_<task>.json` of the
@@ -8196,6 +8199,8 @@ def _clean_anchors(
         run_d: A units directory that `_clean_unit_scores` accepted.
         sources: The pinned data, which holds the anchors' labels.
         seed: Experiment seed.
+        margin_arrays: The arrays of `_h2_margin_arrays`, whose readers join
+            the clean ones, or None.
 
     Returns:
         `suppression` and `steering` by task, `compound` and `truthfulqa`.
@@ -8216,7 +8221,11 @@ def _clean_anchors(
         size = max(n for n, _ in DRAW_SIZES[task])
         payload, unit = load(task, _clean_unit_name("regime2", size))
         _, ctrl = load(task, _CONTROLS_UNIT)
-        scores = {r: unit[f"sup.{r}"] for r in payload["scored_readers"]}
+        readers = list(payload["scored_readers"])
+        if margin_arrays is not None:
+            unit = {**unit, **margin_arrays[task]}
+            readers += _H2_MARGIN_READERS
+        scores = {r: unit[f"sup.{r}"] for r in readers}
         for reader, key in (("zero_shot", "sup_zs"), ("entropy", "sup_ent")):
             scores[reader] = _by_pair(ctrl[key][:, None])[None]
         out["suppression"][task] = {
@@ -8232,7 +8241,7 @@ def _clean_anchors(
             )
             out["compound"], out["truthfulqa"] = _clean_ood_records(
                 unit,
-                payload["scored_readers"],
+                readers,
                 np.array(
                     [e.label for e in compound_anchor_examples(sources)],
                     dtype=np.int64,
@@ -8242,23 +8251,24 @@ def _clean_anchors(
     return out
 
 
-def _h2_margin_scores(run_d: RunDir, device: str) -> _FitScores | None:
-    """Returns the scores of the `_g1` units, or None unless all are intact.
+def _h2_margin_arrays(
+    run_d: RunDir, device: str
+) -> dict[str, dict[str, NDArray[Any]]] | None:
+    """Returns the arrays of the `_g1` units, or None unless all are intact.
 
     Args:
         run_d: The units' directory, from `_open_unit_run`.
         device: The device every unit must come from.
 
     Returns:
-        The scores of `_H2_MARGIN_READERS` at the largest size of each task.
+        Task to the arrays of `_H2_MARGIN_READERS` at its largest size, keyed
+        as in a clean unit and with the draws first, as there.
     """
     markers = _load_unit_markers(run_d, TASKS, device=device)
-    draws_of: dict[str, list[tuple[Path, dict[str, Any]]]] = {}
-    sizes: dict[str, list[int]] = {}
+    out: dict[str, dict[str, NDArray[Any]]] = {}
     for task in TASKS:
         size, n_draws = max(DRAW_SIZES[task])
-        sizes[task] = [size]
-        draws_of[task] = []
+        per_draw: list[dict[str, NDArray[Any]]] = []
         for draw_idx in range(n_draws):
             unit = f"{_aug_unit_name(size, draw_idx)}_g1"
             marker = _intact_aug_unit(
@@ -8274,32 +8284,40 @@ def _h2_margin_scores(run_d: RunDir, device: str) -> _FitScores | None:
             if marker is None:
                 return None
             npz_path, _ = _unit_paths(run_d, task, unit)
-            draws_of[task].append((npz_path, marker))
+            arrays = _load_unit_npz(npz_path, marker["array_keys"])
+            assert arrays is not None
+            per_draw.append(arrays)
+        out[task] = {
+            key: np.stack([arrays[key] for arrays in per_draw], axis=0)
+            for key in per_draw[0]
+        }
+    return out
+
+
+def _h2_margin_scores(
+    clean: _FitScores, arrays: Mapping[str, Mapping[str, NDArray[Any]]]
+) -> _FitScores:
+    """Returns the scores of the `_g1` units, which hold the largest size only.
+
+    Args:
+        clean: The clean arm's scores of the same checkpoint.
+        arrays: The arrays of `_h2_margin_arrays`.
+
+    Returns:
+        The scores of `_H2_MARGIN_READERS`, with the sizes of `clean`.
+    """
 
     def read(task: str) -> dict[str, NDArray[Any]]:
-        units = [
-            _load_unit_npz(npz_path, marker["array_keys"])
-            for npz_path, marker in draws_of[task]
-        ]
-        arrays: dict[str, NDArray[Any]] = {}
-        for reader in _H2_MARGIN_READERS:
-            for block, name in (("sel", "selection"), ("test", "test")):
-                per_draw = []
-                for unit in units:
-                    assert unit is not None
-                    per_draw.append(unit[f"{block}.{reader}"])
-                arrays[f"regime2.{name}.{sizes[task][0]}.{reader}"] = np.stack(
-                    per_draw, axis=0
-                )
-        return arrays
+        size = clean.sizes[task][-1]
+        return {
+            f"regime2.{name}.{size}.{reader}": arrays[task][f"{block}.{reader}"]
+            for reader in _H2_MARGIN_READERS
+            for block, name in (("sel", "selection"), ("test", "test"))
+        }
 
-    return _FitScores(
-        model=str(run_d.config["model"]),
-        readers={"regime2": _H2_MARGIN_READERS},
-        sizes=sizes,
-        conditions={
-            task: [c.name for c in endpoint_conditions(task)] for task in TASKS
-        },
+    return replace(
+        clean,
+        readers={"regime1": (), "regime2": _H2_MARGIN_READERS},
         read=read,
     )
 
@@ -8316,17 +8334,11 @@ def _contrast_can_still_pass(c: srs.ComparatorContrast) -> bool:
     )
 
 
-def _h2_margin_record(
-    runs: Sequence[_FitScores],
-    partitions: Mapping[str, Any],
-    weights: Mapping[str, NDArray[np.int64]],
-) -> dict[str, Any]:
+def _h2_margin_record(cases: Sequence[srs.CaseSummary]) -> dict[str, Any]:
     """Evaluates the conditions of H2 that need the `_g1` readers only.
 
     Args:
-        runs: The scores of both checkpoints, from `_h2_margin_scores`.
-        partitions: The payload of `partitions.json`.
-        weights: Bootstrap pair weights by task.
+        cases: Case summaries of the `_g1` readers at the largest size.
 
     Returns:
         Both margins, the contrasts with the comparators among the `_g1`
@@ -8334,7 +8346,7 @@ def _h2_margin_record(
         fails, so that H2 fails whatever the other readers give.
     """
     part = srs.evaluate_h2(
-        _build_case_summaries(runs, partitions, weights, "regime2", 0),
+        cases,
         candidate="dmlt_orth_aug",
         ref_aug="l2_lr_aug",
         multilayer_baselines=H2_MULTILAYER_BASELINES,
@@ -8641,6 +8653,8 @@ def _write_tables(
     partitions: Mapping[str, Any],
     weights: Mapping[str, NDArray[np.int64]],
     confirmatory: Mapping[Regime, Sequence[srs.CaseSummary]],
+    margin_runs: Sequence[_FitScores] = (),
+    margin_cases: Sequence[srs.CaseSummary] = (),
 ) -> None:
     """Writes `cases.json`, `table.json` and `draws.json`.
 
@@ -8650,6 +8664,8 @@ def _write_tables(
         partitions: The payload of `partitions.json`.
         weights: Bootstrap pair weights by task.
         confirmatory: Case summaries at the largest size, by regime.
+        margin_runs: Scores of the `_g1` readers that the gate adds.
+        margin_cases: Their `regime2` case summaries at the largest size.
     """
     case_columns = (
         "regime",
@@ -8684,7 +8700,10 @@ def _write_tables(
     for rank in range(n_sizes):
         for regime in REGIMES:
             summaries = (
-                confirmatory[regime]
+                [
+                    *confirmatory[regime],
+                    *(margin_cases if regime == "regime2" else ()),
+                ]
                 if rank == n_sizes - 1
                 else _build_case_summaries(
                     runs, partitions, weights, regime, rank
@@ -8763,27 +8782,34 @@ def _write_tables(
         "worst",
         "decoy_loss",
     )
+    draw_rows = _draw_rows(runs)
+    if margin_runs:
+        draw_rows += _draw_rows(margin_runs)
     run_dir.write_json(
-        "draws", {"columns": list(draw_columns), "rows": _draw_rows(runs)}
+        "draws", {"columns": list(draw_columns), "rows": draw_rows}
     )
 
 
 def _gate_verdict(
-    precondition: bool, h1: bool, h3: bool
+    precondition: bool, h1: bool, h3: bool, h2_open: bool | None
 ) -> tuple[bool, srs.StudyOutcome | None]:
-    """Applies the gate between the clean and the augmented units (section 9).
+    """Applies the two stops of the augmented arm (section 9).
 
-    The gate only stops where H2 cannot change the outcome of section 1.3.
+    The gate only stops where the units that are left cannot change the
+    outcome of section 1.3.
 
     Args:
         precondition: Whether clean non-inferiority holds in every case.
         h1: Whether H1 passes.
         h3: Whether H3 passes.
+        h2_open: Whether H2 can still pass, or None before the `_g1` units
+            of both checkpoints exist.
 
     Returns:
-        Whether the augmented units run, and the outcome when they do not.
+        Whether the next augmented units run, and the outcome when they do
+        not.
     """
-    if precondition and h1:
+    if precondition and h1 and h2_open is not False:
         return True, None
     return False, srs.study_outcome(precondition, h1, False, h3)
 
@@ -8791,9 +8817,9 @@ def _gate_verdict(
 def _gate(run_dir: RunDir, config: Config) -> None:
     """Evaluates the clean arm of a stage before its augmented units run.
 
-    `h2_group1` of `decision.json` adds the part of H2 that the `_g1` units
-    decide, once both checkpoints hold all of them. It never changes
-    `proceed` or `outcome`.
+    Once both checkpoints hold all `_g1` units, it also evaluates the part of
+    H2 that they decide (`h2_group1` of `decision.json`) and stops the other
+    augmented units if H2 can no longer pass.
     """
     t_start = time.perf_counter()
     base = _open_unit_run(config.base_run, "base_run")
@@ -8809,18 +8835,33 @@ def _gate(run_dir: RunDir, config: Config) -> None:
     ]
     weights = _task_weights(partitions, config.seed)
     tests = _clean_tests(runs, partitions, weights)
-    margin_runs = [
-        scores
-        for run_d, device in (base, post)
-        if (scores := _h2_margin_scores(run_d, device)) is not None
+    margin_arrays = [
+        _h2_margin_arrays(run_d, device) for run_d, device in (base, post)
     ]
-    h2_group1 = (
-        _h2_margin_record(margin_runs, partitions, weights)
-        if len(margin_runs) == 2
-        else None
-    )
+    if any(arrays is None for arrays in margin_arrays):
+        margin_arrays = [None for _ in runs]
+    margin_runs = [
+        _h2_margin_scores(run, arrays)
+        for run, arrays in zip(runs, margin_arrays, strict=True)
+        if arrays is not None
+    ]
+    margin_cases: list[srs.CaseSummary] = []
+    h2_group1: dict[str, Any] | None = None
+    if margin_runs:
+        margin_cases = _build_case_summaries(
+            margin_runs,
+            partitions,
+            weights,
+            "regime2",
+            len(runs[0].sizes[TASKS[0]]) - 1,
+        )
+        h2_group1 = _h2_margin_record(margin_cases)
+    h2_open = None if h2_group1 is None else h2_group1["h2_can_still_pass"]
     proceed, outcome = _gate_verdict(
-        tests.passed["precondition"], tests.passed["h1"], tests.passed["h3"]
+        tests.passed["precondition"],
+        tests.passed["h1"],
+        tests.passed["h3"],
+        h2_open,
     )
     outcome_record = (
         None
@@ -8833,7 +8874,7 @@ def _gate(run_dir: RunDir, config: Config) -> None:
             "stage": stage,
             "precondition": tests.records["precondition"],
             "h1": tests.records["h1"],
-            "h2": None,
+            "h2": {"passed": False} if h2_open is False else None,
             "h2_group1": h2_group1,
             "h3": tests.records["h3"],
             "h4": tests.records["h4"],
@@ -8841,14 +8882,24 @@ def _gate(run_dir: RunDir, config: Config) -> None:
             "outcome": outcome_record,
         },
     )
-    _write_tables(run_dir, runs, partitions, weights, tests.cases)
+    _write_tables(
+        run_dir,
+        runs,
+        partitions,
+        weights,
+        tests.cases,
+        margin_runs,
+        margin_cases,
+    )
     run_dir.write_json(
         "anchors",
         {
-            str(run_d.config["model"]): _clean_anchors(
-                run_d, sources, config.seed
+            str(run_d.config["model"]): _gate_anchors(
+                run_d, sources, config.seed, arrays
             )
-            for run_d, _ in (base, post)
+            for (run_d, _), arrays in zip(
+                (base, post), margin_arrays, strict=True
+            )
         },
     )
     run_dir.write_json(
@@ -8864,7 +8915,8 @@ def _gate(run_dir: RunDir, config: Config) -> None:
             "n_resamples": ANALYSIS_RESAMPLES,
             "precondition": tests.passed["precondition"],
             "h1": tests.passed["h1"],
-            "h2": None,
+            "h2": False if h2_open is False else None,
+            "h2_can_still_pass": h2_open,
             "h3": tests.passed["h3"],
             "h4": tests.passed["h4"],
             "proceed": proceed,
