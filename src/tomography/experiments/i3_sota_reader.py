@@ -8970,8 +8970,9 @@ def _analysis(run_dir: RunDir, config: Config) -> None:
         "h4": tests.records["h4"],
         "outcome": {"code": outcome.code, "claim": outcome.claim},
     }
-    run_dir.write_json("decision", decision_payload)
     _write_tables(run_dir, runs, partitions, weights, tests.cases)
+    # After the tables, so that a failed analysis leaves no decision behind.
+    run_dir.write_json("decision", decision_payload)
     run_dir.write_json(
         "summary",
         {

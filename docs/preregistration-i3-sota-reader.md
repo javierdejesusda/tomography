@@ -1514,7 +1514,7 @@ Deviations: none at the time of writing.
   - No draw, size, reader, or condition is added or removed after a gate has
     been read, other than by the two stops above.
   - A score that is not finite, selection scores included, ends a gate or the
-    final analysis with an error. A gate then leaves no decision. Before, a
+    final analysis with an error, and no decision is written. Before, a
     selection score that is not a number would have given a false positive rate
     of zero in H3.
   - After a stop there is no final run, so LODO is not run. The gate writes
@@ -1546,8 +1546,9 @@ Deviations: none at the time of writing.
   checkpoints.
 - **Projection, both checkpoints (not measured):** step 1 `32-39 CCU`, step 2a
   `24-30 CCU`, step 2b with the final run `109-128 CCU`, so `165-197 CCU` in
-  total (about `250` in the slow case). The second gate saves `87-92 CCU` if it
-  stops and costs `13-15 CCU` if it does not, for a second extraction.
+  total (about `250` in the slow case). The second gate saves `96-113 CCU` if
+  it stops and costs `13-15 CCU` if it does not, for a second extraction. The
+  request for its approval gave the saving as `87-92 CCU`, which was too low.
   The time of LODO in the final run is assumed, not measured. The run stops at
   `300 CCU` whatever its state, and more needs a new approval.
 - **Code (`feat/i3-reduced-plan`, base `main` @ `56f39909`):** `bc957eb2`
@@ -1556,7 +1557,9 @@ Deviations: none at the time of writing.
   `b2e5c0a6` splits the augmented draws at `N_max` into two units and fixes the
   order in which the sharded path returns its single-layer readers, which
   followed Python's hash seed. That order sets only the key order in the output
-  files. `d9ec1a9b` adds the second gate. No change to a model, prompt, split,
+  files. `d9ec1a9b` adds the second gate. `5c41dce2` and the commit of this
+  line write the decision last and refuse scores that are not finite, in the
+  gate and in the final analysis. No change to a model, prompt, split,
   hyperparameter, dtype, selector, or metric, and no new `Config` field.
 - **Equivalence evidence (CPU, `dev` box):** from the same synthetic finished
   runs, the analysis of `56f39909` and of `bc957eb2` give equal `cases`,

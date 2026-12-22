@@ -4289,6 +4289,17 @@ def test_gate_reads_carried_clean_units_and_agrees_with_the_analysis(
     assert summary["cuda_device"] == "cpu"
     assert summary["h2"] is None
 
+    # The smaller sizes are read by the descriptive tables only.
+    path = finished[1].path / "scores_utility.npz"
+    with np.load(path) as data:
+        arrays = {key: data[key] for key in data.files}
+    arrays["regime1.selection.4.dmlt_orth"][...] = np.nan
+    np.savez(path, **cast(dict[str, Any], arrays))
+    out = tmp_path / "damaged"
+    with pytest.raises(ValueError, match="dmlt_orth are not finite"):
+        _run_stage("analysis", finished[0].path, finished[1].path, out)
+    assert not list(out.rglob("decision.json"))
+
 
 def test_draw_table_lists_every_draw_and_averages_to_the_case_table(
     tiny_qwen3_long: LoadedModel,
