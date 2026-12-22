@@ -1513,6 +1513,10 @@ Deviations: none at the time of writing.
     they add no second chance and need no extra correction.
   - No draw, size, reader, or condition is added or removed after a gate has
     been read, other than by the two stops above.
+  - A score that is not finite, selection scores included, ends a gate or the
+    final analysis with an error. A gate then leaves no decision. Before, a
+    selection score that is not a number would have given a false positive rate
+    of zero in H3.
   - After a stop there is no final run, so LODO is not run. The gate writes
     the other anchors of the readers it has read at `N_max` to `anchors.json`:
     suppression for every task, and compound statements and TruthfulQA for

@@ -8,6 +8,7 @@ import copy
 import dataclasses
 import errno
 import gc
+import hashlib
 import json
 from pathlib import Path
 import runpy
@@ -4387,6 +4388,28 @@ def test_gate_refuses_incomplete_changed_or_mixed_units(
         marker["git_sha"] = "0ther"
         path.write_text(json.dumps(marker), encoding="utf-8")
 
+    def nan_scores(name: str, key: str) -> Callable[[Path], None]:
+        def edit(units: Path) -> None:
+            path = units / "utility" / f"{name}.npz"
+            with np.load(path) as data:
+                arrays = {k: data[k] for k in data.files}
+            arrays[key] = np.full_like(arrays[key], np.nan)
+            np.savez(path, **cast(dict[str, Any], arrays))
+            marker_path = path.with_suffix(".json")
+            marker = json.loads(marker_path.read_text("utf-8"))
+            digest = hashlib.sha256(path.read_bytes()).hexdigest()
+            marker["array_sha256"] = digest
+            marker_path.write_text(json.dumps(marker), encoding="utf-8")
+
+        return edit
+
+    # Only the descriptive tables read the smaller sizes.
+    refuse("not finite", nan_scores("clean_regime2_n4", "test.dmlt_orth"))
+    # H3 calibrates its thresholds on the selection scores.
+    refuse(
+        "selection scores of dmlt_orth are not finite",
+        nan_scores("clean_regime1_n8", "sel.dmlt_orth"),
+    )
     refuse("utility/clean_regime2_n8", drop("clean_regime2_n8.json"))
     refuse("utility/clean_regime2_n8", drop("clean_regime2_n8.npz"))
     refuse("utility/controls", drop("controls.json"))

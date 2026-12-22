@@ -8418,6 +8418,11 @@ def _build_case_summaries(
                 sel_key = f"{regime}.selection.{size}.{reader}"
                 if sel_key in arrays:
                     sel_arr = np.asarray(arrays[sel_key], dtype=np.float64)
+                    if not np.isfinite(sel_arr).all():
+                        raise ValueError(
+                            f"selection scores of {reader} are not finite: "
+                            f"{run.model}, {task}, {regime}, n={size}"
+                        )
                     sel_neg_map[reader] = sel_arr[:, :, 1, 0]
             task_scores = inv_stats.TaskScores(task, scores_map)
             stratum_masks: dict[str, NDArray[np.bool_]] | None = None
@@ -8868,20 +8873,6 @@ def _gate(run_dir: RunDir, config: Config) -> None:
         if outcome is None
         else {"code": outcome.code, "claim": outcome.claim}
     )
-    run_dir.write_json(
-        "decision",
-        {
-            "stage": stage,
-            "precondition": tests.records["precondition"],
-            "h1": tests.records["h1"],
-            "h2": {"passed": False} if h2_open is False else None,
-            "h2_group1": h2_group1,
-            "h3": tests.records["h3"],
-            "h4": tests.records["h4"],
-            "proceed": proceed,
-            "outcome": outcome_record,
-        },
-    )
     _write_tables(
         run_dir,
         runs,
@@ -8900,6 +8891,21 @@ def _gate(run_dir: RunDir, config: Config) -> None:
             for (run_d, _), arrays in zip(
                 (base, post), margin_arrays, strict=True
             )
+        },
+    )
+    # Last, so that a gate that fails leaves no decision behind.
+    run_dir.write_json(
+        "decision",
+        {
+            "stage": stage,
+            "precondition": tests.records["precondition"],
+            "h1": tests.records["h1"],
+            "h2": {"passed": False} if h2_open is False else None,
+            "h2_group1": h2_group1,
+            "h3": tests.records["h3"],
+            "h4": tests.records["h4"],
+            "proceed": proceed,
+            "outcome": outcome_record,
         },
     )
     run_dir.write_json(
