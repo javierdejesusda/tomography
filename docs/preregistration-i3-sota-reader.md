@@ -1246,7 +1246,7 @@ Deviations: none at the time of writing.
 ### 2026-12-21 - Stage A restarted on Columbia (Quadro RTX 8000); partial Colab L4 run abandoned
 
 - **User approval:** on 2026-12-21 the user approved restarting both Stage A
-  checkpoints (`qwen3-0.6b-base` and `qwen3-0.6b`) from zero on the UPM
+  checkpoints (`qwen3-0.6b-base` and `qwen3-0.6b`) from zero on the
   Columbia server, one per GPU, after seeing the timings below, the estimate
   of `165-240` GPU-hours (`~360` with margin, `0` compute units), and the loss
   of the partial L4 run.
