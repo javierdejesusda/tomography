@@ -1591,6 +1591,51 @@ Deviations: none at the time of writing.
   step 1 gives its start time. No unit, fit, or score file is opened before
   the gate.
 
+### 2026-12-22 - Claim if H1 passes without H2, and the representative runs first
+
+- **User approval (2026-12-22, 19:16 UTC):** "i mean the small should be first
+  and then we could think about doing the full, the focus is on going first with
+  the representative results to review that it is the best and then if it
+  continue we could go with the full". It answers the question whether the paper
+  makes the smaller claim (more robust without decoy training, at no clean
+  cost: Stage A and the smaller Stage C below) or the full claim (Stages A, B,
+  and C). It approves the order, not a new GPU run. The exact conditions below
+  were written from this answer.
+- **Results seen at time of entry:** zero Stage A-D test-block, OOD anchor, or
+  hypothesis-test results. No gate has been run.
+- **Missing row of section 1.3:** the table has no row for a stage where the
+  precondition and H1 pass and H2 fails. The first 2026-12-14 entry already
+  disclosed how the code maps it: "H3 passes, H1/H2 fail" is evaluated as
+  `h3 and not (h1 and h2)`, so this case gets the label `regime1_only` (H3
+  passes) or `no_superiority` (H3 fails), and the text of both says that
+  Regime II failed. The claim for this case is now: "Trained without wrapped
+  labels, `DMLT-Orth` is more robust to decoys than the comparators trained on
+  the same clean prompts. No advantage is claimed over comparators trained on
+  decoys." H3 is reported next to it.
+- **What this replaces:** the label text only. The field `h1` in
+  `decision.json` and `summary.json` is correct, and no test, threshold, or
+  contrast changes. The label can appear at the second gate and in the final
+  analysis. The first gate writes an outcome only if the precondition or H1
+  fails, so it never writes this one. The entry is still added before the
+  first gate, so that no result comes before it.
+- **Next stage:** if the precondition and H1 pass in Stage A, whatever H2
+  gives, Stage C (`smollm2-1.7b` pair) is proposed before Stage B. This
+  replaces the rule for Stages B and C in the entry "Reduced draw plan, two
+  early stops, and Stage A back on Colab L4", which also asked for H2.
+- **Smaller Stage C:** the `12` clean units and `3` controls per checkpoint,
+  then the gate, then the `_g1` units only if the precondition and H1 pass.
+  The other ten augmented readers and the augmented `N = 64` draws are not run
+  in this step. H2 is therefore not tested in it: its two margins and three
+  contrasts are reported, never as a passed H2.
+- **Full claim, later:** the rest of Stage C and Stage B are proposed only if
+  the precondition, H1, and H2 pass in Stage A and the precondition and H1 pass
+  in the smaller Stage C. That choice is made after those results are seen. The
+  hypotheses, tests, and thresholds stay as they are, and the paper reports the
+  order of the runs. Without these runs the first row of section 1.3 cannot be
+  claimed. Stage D is not planned.
+- **Approvals:** the smaller Stage C, the rest of Stage C, and Stage B each need
+  their own approval with a quote.
+
 ## 10. Compute plan and GPU approval gate
 
 - All GPU runs execute on Colab using the Google AI Ultra account compute
