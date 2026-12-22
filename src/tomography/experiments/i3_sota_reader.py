@@ -16,8 +16,9 @@ Implements `docs/preregistration-i3-sota-reader.md`:
   and LOO steering diagnostics.
 - Gate and analysis stages wiring `sota_reader_stats` for stratified 10k
   bootstrap, Precondition/H1-H4/Section 1.3 verdicts, and control-calibrated
-  tail rates. The gate reads the clean units only and decides whether the
-  augmented units run (section 9, 2026-12-22).
+  tail rates. The gate decides on the clean units only whether the augmented
+  units run (section 9, 2026-12-22). It also reports the part of H2 that the
+  first reader group of the largest augmented draws decides.
 """
 
 from collections.abc import Callable
@@ -138,7 +139,9 @@ MAX_AUG_CACHE_BYTES: int | None = None
 # a small disk. Each draw's `aug_cache_mode` record keeps the budget used.
 MAX_AUG_CACHE_ENV = "TOMOGRAPHY_I3_MAX_AUG_CACHE_BYTES"
 # Splits one fit across processes: comma-separated shell patterns over
-# `<task>/<unit>`, e.g. "*/clean_*" and "*/aug_*". Each process needs its own
+# `<task>/<unit>`, e.g. "*/clean_*" and "*/aug_*". "*/aug_*_g1" and
+# "*/aug_*_g2" are the two reader groups of the largest augmented draw, which
+# are fitted in one call when a process misses both. Each process needs its own
 # run directory, stops with `PartialFitError` once its units are saved, and
 # leaves the run unfinished. To finish, copy every `resume/units` tree into
 # one of the directories and rerun the same command there without a filter.
@@ -346,6 +349,56 @@ _SINGLE_LAYER_AUG_READERS = frozenset(
     }
 )
 _KNOWN_AUG_READERS = frozenset(AUG_READERS)
+# The candidate of H2 and the readers that set its two margins. They are the
+# first unit (`_g1`) of a task's largest augmented draw, so that they can run
+# before the other readers (`_g2`).
+_H2_MARGIN_READERS: tuple[str, ...] = (
+    "dmlt_orth_aug",
+    "l2_lr_aug",
+    "layer_mix_aug",
+    "hallutracer_aug",
+    "logistic_stack_aug",
+)
+# Reader order that one augmented fit returns, by `aug_cache_mode`. The files
+# of a finished run keep it, also when the two groups were fitted apart.
+_AUG_FIT_ORDER: Mapping[str, tuple[str, ...]] = MappingProxyType(
+    {
+        "monolithic": (
+            "dmlt_orth_aug",
+            "l2_lr_aug",
+            "diff_mean_aug",
+            "layer_mix_aug",
+            "hallutracer_aug",
+            "logistic_stack_aug",
+            "attention_probe_aug",
+            "multimax_aug",
+            "rolling_mean_attention_aug",
+            "ema_max_aug",
+            "goodfire_rolling_max_aug",
+            "goodfire_cov_span_aug",
+            "far_efc_aug",
+            "care",
+            "tfidf_aug",
+        ),
+        "sharded": (
+            "attention_probe_aug",
+            "multimax_aug",
+            "rolling_mean_attention_aug",
+            "goodfire_rolling_max_aug",
+            "goodfire_cov_span_aug",
+            "dmlt_orth_aug",
+            "l2_lr_aug",
+            "diff_mean_aug",
+            "layer_mix_aug",
+            "hallutracer_aug",
+            "logistic_stack_aug",
+            "care",
+            "tfidf_aug",
+            "far_efc_aug",
+            "ema_max_aug",
+        ),
+    }
+)
 REGIME1_READERS: tuple[str, ...] = CLEAN_READERS
 REGIME2_READERS: tuple[str, ...] = (*CLEAN_READERS, *AUG_READERS)
 PILOT_READERS: tuple[str, ...] = (
@@ -3243,7 +3296,9 @@ def _fit_aug_suite_sharded(
             else None
         )
         single_fits: dict[str, list[sc.ComparatorFit]] = {
-            name: [] for name in _SINGLE_LAYER_AUG_READERS if name in wanted
+            name: []
+            for name in _AUG_FIT_ORDER["sharded"]
+            if name in _SINGLE_LAYER_AUG_READERS & wanted
         }
 
         for l0 in range(0, n_layers, shard_layers):
@@ -4766,6 +4821,33 @@ def _aug_unit_name(size: int, draw_idx: int) -> str:
     return f"aug_regime2_n{size}_d{draw_idx}"
 
 
+def _aug_draw_units(
+    task: str, size: int, draw_idx: int
+) -> dict[str, tuple[str, ...]]:
+    """Returns the units of one augmented draw and the readers of each.
+
+    Args:
+        task: Task name.
+        size: Pair count of the draw.
+        draw_idx: Zero-based draw index.
+
+    Returns:
+        Unit stem to its readers: one unit with all of `AUG_READERS`, or two
+        (`_g1`, `_g2`) at the task's largest size. A group without readers
+        has no unit.
+    """
+    stem = _aug_unit_name(size, draw_idx)
+    if size != max(n for n, _ in DRAW_SIZES[task]):
+        return {stem: AUG_READERS}
+    groups = {
+        f"{stem}_g1": tuple(r for r in AUG_READERS if r in _H2_MARGIN_READERS),
+        f"{stem}_g2": tuple(
+            r for r in AUG_READERS if r not in _H2_MARGIN_READERS
+        ),
+    }
+    return {unit: readers for unit, readers in groups.items() if readers}
+
+
 def _selected_units(tasks: Sequence[TaskName]) -> frozenset[str] | None:
     """Returns the `<task>/<unit>` names this process fits, or None for all.
 
@@ -4785,7 +4867,8 @@ def _selected_units(tasks: Sequence[TaskName]) -> frozenset[str] | None:
     for task in tasks:
         for size, n_draws in DRAW_SIZES[task]:
             units = [_clean_unit_name(regime, size) for regime in REGIMES]
-            units += [_aug_unit_name(size, idx) for idx in range(n_draws)]
+            for draw_idx in range(n_draws):
+                units += _aug_draw_units(task, size, draw_idx)
             names += [f"{task}/{unit}" for unit in units]
     selected: set[str] = set()
     for pattern in (part.strip() for part in raw.split(",")):
@@ -4895,16 +4978,25 @@ def _load_unit_markers(
 
     Raises:
         ValueError: If any readable unit marker mismatches commit, config, or
-            device.
+            device, or holds a whole augmented draw at the largest size.
     """
     by_task: dict[str, dict[str, dict[str, Any]]] = {}
     for task in tasks:
         unit_dir = _unit_dir(run_dir, task)
         if not unit_dir.is_dir():
             continue
+        max_size = max(size for size, _ in DRAW_SIZES[task])
         task_units: dict[str, dict[str, Any]] = {}
         for path in sorted(unit_dir.glob("*.json")):
             unit = path.stem
+            if re.fullmatch(rf"aug_regime2_n{max_size}_d\d+", unit):
+                raise ValueError(
+                    f"resume unit marker {path} holds all readers of an "
+                    "augmented draw at the largest size, which is now saved "
+                    f"as two units ({unit}_g1 and {unit}_g2); delete the "
+                    "resume directory to rerun the task or use a new run "
+                    "directory"
+                )
             marker = _load_unit_marker(path, task=task, unit=unit)
             if marker is None:
                 continue
@@ -5088,26 +5180,29 @@ def _intact_clean_unit(
 def _intact_aug_unit(
     run_dir: RunDir,
     task: str,
+    unit: str,
     size: int,
     draw_idx: int,
     marker: dict[str, Any] | None,
     *,
+    want_readers: Sequence[str],
     need_ood: bool,
 ) -> dict[str, Any] | None:
-    """Returns `marker` when an aug `(size, draw_idx)` unit checkpoint holds.
+    """Returns `marker` when a unit of an aug `(size, draw_idx)` draw holds.
 
     Args:
         run_dir: The fit run directory.
         task: Task name owning the unit.
+        unit: Unit stem, from `_aug_draw_units`.
         size: Pair count of the training draw size.
         draw_idx: Zero-based draw index.
         marker: Pre-validated unit marker dict, or None.
+        want_readers: The readers of the unit, in any order.
         need_ood: Whether `truth_universal` OOD arrays must be present.
 
     Returns:
         The intact marker dict, or None if missing, modified, or malformed.
     """
-    unit = _aug_unit_name(size, draw_idx)
     base = _intact_unit_base(run_dir, task, unit, marker)
     if base is None:
         return None
@@ -5126,6 +5221,7 @@ def _intact_aug_unit(
         not isinstance(readers, list)
         or not readers
         or not all(isinstance(r, str) for r in readers)
+        or sorted(readers) != sorted(want_readers)
         or not isinstance(scored_readers, list)
         or not all(isinstance(r, str) for r in scored_readers)
         or not isinstance(payload.get("audits"), dict)
@@ -5140,6 +5236,116 @@ def _intact_aug_unit(
     if _load_unit_npz(npz_path, expected_keys) is None:
         return None
     return marker
+
+
+def _write_aug_units(
+    run_dir: RunDir,
+    task: str,
+    units: Mapping[str, Sequence[str]],
+    *,
+    device: str,
+    arrays: Mapping[str, NDArray[Any]],
+    payload: Mapping[str, Any],
+) -> dict[str, dict[str, Any]]:
+    """Writes the readers of one augmented fit as the units of its draw.
+
+    Args:
+        run_dir: The fit run directory.
+        task: Task name owning the units.
+        units: Unit stem to its readers, which the fit covers.
+        device: CUDA device name, or "cpu" without CUDA.
+        arrays: Arrays of the fit, keyed as in a unit `.npz`.
+        payload: Payload of the fit, whose readers are those of all `units`.
+
+    Returns:
+        The written marker of each unit.
+    """
+    markers: dict[str, dict[str, Any]] = {}
+    for unit, unit_readers in units.items():
+        readers = [r for r in payload["readers"] if r in unit_readers]
+        scored = [r for r in payload["scored_readers"] if r in unit_readers]
+        keys = _expected_unit_array_keys(
+            readers, scored, has_ood=payload["has_ood"]
+        )
+        markers[unit] = _write_unit_checkpoint(
+            run_dir,
+            task,
+            unit,
+            device=device,
+            arrays={key: arrays[key] for key in keys},
+            payload={
+                **payload,
+                "readers": readers,
+                "scored_readers": scored,
+                "audits": {r: payload["audits"][r] for r in readers},
+            },
+        )
+    return markers
+
+
+def _draw_cache_modes(
+    modes: Mapping[str, Mapping[str, Any]],
+) -> list[dict[str, Any]]:
+    """Returns the `aug_cache_modes` entries of one augmented draw.
+
+    Args:
+        modes: The `aug_cache_mode` record of each unit of the draw.
+
+    Returns:
+        One entry when the units agree on all but `budget_bytes`, which
+        follows the free disk space and then holds the smaller budget. Units
+        that ran with another cache mode have one entry each, with its name
+        in `unit`.
+    """
+    records = list(modes.values())
+    budget = {"budget_bytes": min(m["budget_bytes"] for m in records)}
+    first = {**records[0], **budget}
+    if all({**record, **budget} == first for record in records):
+        return [first]
+    return [{**record, "unit": unit} for unit, record in modes.items()]
+
+
+def _read_aug_draw(
+    run_dir: RunDir,
+    task: str,
+    size: int,
+    draw_idx: int,
+    markers: Mapping[str, Mapping[str, Any]],
+) -> tuple[dict[str, Any], dict[str, NDArray[Any]]]:
+    """Reads one augmented draw from its units.
+
+    Args:
+        run_dir: The fit run directory.
+        task: Task name owning the units.
+        size: Pair count of the draw.
+        draw_idx: Zero-based draw index.
+        markers: Validated markers of all units of the draw, by unit stem.
+
+    Returns:
+        The `readers`, `scored_readers`, `audits` and `aug_cache_modes` of
+        the draw, with the readers in the order of one fit of them all (that
+        of the first unit's cache mode), and the arrays of all its units.
+    """
+    payloads: dict[str, Mapping[str, Any]] = {}
+    arrays: dict[str, NDArray[Any]] = {}
+    for unit in _aug_draw_units(task, size, draw_idx):
+        npz_path, _ = _unit_paths(run_dir, task, unit)
+        unit_arrs = _load_unit_npz(npz_path, markers[unit]["array_keys"])
+        assert unit_arrs is not None
+        arrays.update(unit_arrs)
+        payloads[unit] = markers[unit]["payload"]
+    modes = {unit: p["aug_cache_mode"] for unit, p in payloads.items()}
+    order = _AUG_FIT_ORDER[next(iter(modes.values()))["mode"]]
+    audits = {r: a for p in payloads.values() for r, a in p["audits"].items()}
+    joined: dict[str, Any] = {
+        key: sorted(
+            (r for p in payloads.values() for r in p[key]), key=order.index
+        )
+        for key in ("readers", "scored_readers")
+    }
+    joined["audits"] = {r: audits[r] for r in joined["readers"]}
+    joined["aug_cache_modes"] = _draw_cache_modes(modes)
+    return joined, arrays
 
 
 def _cleanup_task_units(run_dir: RunDir, task: str) -> None:
@@ -5486,7 +5692,7 @@ def _assemble_task_from_units(
     compound_ex: Sequence[Example],
     tqa_ex: Sequence[Example],
     intact_clean: Mapping[tuple[Regime, int], dict[str, Any]],
-    intact_aug: Mapping[tuple[int, int], dict[str, Any]],
+    intact_aug: Mapping[tuple[int, int], Mapping[str, dict[str, Any]]],
     controls_marker: Mapping[str, Any],
 ) -> tuple[
     dict[str, NDArray[Any]],
@@ -5510,7 +5716,8 @@ def _assemble_task_from_units(
         compound_ex: Compound anchor examples for `truth_universal`.
         tqa_ex: TruthfulQA anchor examples for `truth_universal`.
         intact_clean: Validated clean unit markers keyed by `(regime, size)`.
-        intact_aug: Validated aug unit markers keyed by `(size, draw_idx)`.
+        intact_aug: Validated aug unit markers by unit stem, for each
+            `(size, draw_idx)`.
         controls_marker: Validated `controls` unit marker.
 
     Returns:
@@ -5544,7 +5751,9 @@ def _assemble_task_from_units(
     aug_cache_modes: list[dict[str, Any]] | None = None
 
     clean_arrs_cache: dict[tuple[Regime, int], dict[str, NDArray[Any]]] = {}
-    aug_arrs_cache: dict[tuple[int, int], dict[str, NDArray[Any]]] = {}
+    aug_draws: dict[
+        tuple[int, int], tuple[dict[str, Any], dict[str, NDArray[Any]]]
+    ] = {}
 
     for regime in active_regimes:
         for size, per_size in t_draws.items():
@@ -5580,15 +5789,15 @@ def _assemble_task_from_units(
             for size, per_size in t_draws.items():
                 aug_sel_buf: dict[str, list[Float64Array]] = {}
                 for draw_idx in range(len(per_size)):
-                    marker = intact_aug[(size, draw_idx)]
-                    payload = marker["payload"]
-                    npz_path, _ = _unit_paths(
-                        run_dir, task, _aug_unit_name(size, draw_idx)
+                    payload, unit_arrs = _read_aug_draw(
+                        run_dir,
+                        task,
+                        size,
+                        draw_idx,
+                        intact_aug[(size, draw_idx)],
                     )
-                    unit_arrs = _load_unit_npz(npz_path, marker["array_keys"])
-                    assert unit_arrs is not None
-                    aug_arrs_cache[(size, draw_idx)] = unit_arrs
-                    aug_cache_modes.append(payload["aug_cache_mode"])
+                    aug_draws[(size, draw_idx)] = (payload, unit_arrs)
+                    aug_cache_modes.extend(payload["aug_cache_modes"])
                     for r_name in payload["readers"]:
                         aug_sel_buf.setdefault(r_name, []).append(
                             unit_arrs[f"sel.{r_name}"]
@@ -5616,8 +5825,7 @@ def _assemble_task_from_units(
         for size, per_size in t_draws.items():
             aug_test_buf: dict[str, list[Float64Array]] = {}
             for draw_idx in range(len(per_size)):
-                payload = intact_aug[(size, draw_idx)]["payload"]
-                unit_arrs = aug_arrs_cache[(size, draw_idx)]
+                payload, unit_arrs = aug_draws[(size, draw_idx)]
                 for r_name in payload["scored_readers"]:
                     aug_test_buf.setdefault(r_name, []).append(
                         unit_arrs[f"test.{r_name}"]
@@ -5640,8 +5848,7 @@ def _assemble_task_from_units(
         for size, per_size in t_draws.items():
             aug_sup_buf: dict[str, list[Float64Array]] = {}
             for draw_idx in range(len(per_size)):
-                payload = intact_aug[(size, draw_idx)]["payload"]
-                unit_arrs = aug_arrs_cache[(size, draw_idx)]
+                payload, unit_arrs = aug_draws[(size, draw_idx)]
                 for r_name in payload["scored_readers"]:
                     aug_sup_buf.setdefault(r_name, []).append(
                         unit_arrs[f"sup.{r_name}"]
@@ -5690,8 +5897,7 @@ def _assemble_task_from_units(
                 str, list[tuple[Float64Array, Float64Array, Float64Array]]
             ] = {}
             for draw_idx in range(len(t_draws[max_size])):
-                aug_payload = intact_aug[(max_size, draw_idx)]["payload"]
-                aug_arrs = aug_arrs_cache[(max_size, draw_idx)]
+                aug_payload, aug_arrs = aug_draws[(max_size, draw_idx)]
                 for r_name in aug_payload["scored_readers"]:
                     aug_ood_buf.setdefault(r_name, []).append(
                         (
@@ -6155,7 +6361,8 @@ def _fit_stage(run_dir: RunDir, config: Config, cuda: str | None) -> None:
     """Runs the pilot or fit stage task by task.
 
     For `stage="fit"`, completed clean `(regime, size)` units, augmented
-    `(size, draw_idx)` units, and logit controls are checkpointed atomically
+    `(size, draw_idx)` units (two at the largest size, see
+    `_aug_draw_units`), and logit controls are checkpointed atomically
     under `resume/units/<task>/` (`allow_pickle=False` `.npz` plus `.json`
     with sha256 digests). After each task's files (and, for `truth_universal`,
     the LODO pass) finish, the stage writes `resume/task_<task>.json` and
@@ -6331,7 +6538,7 @@ def _fit_stage(run_dir: RunDir, config: Config, cuda: str | None) -> None:
             # For stage="fit", inspect intact intra-task unit checkpoints.
             task_unit_markers = {} if is_pilot else unit_markers.get(task, {})
             intact_clean: dict[tuple[Regime, int], dict[str, Any]] = {}
-            intact_aug: dict[tuple[int, int], dict[str, Any]] = {}
+            intact_aug: dict[tuple[int, int], dict[str, dict[str, Any]]] = {}
             controls_marker: dict[str, Any] | None = None
             if not is_pilot:
                 for regime in active_regimes:
@@ -6359,21 +6566,27 @@ def _fit_stage(run_dir: RunDir, config: Config, cuda: str | None) -> None:
                 if AUG_READERS:
                     for size, per_size in t_draws.items():
                         for draw_idx in range(len(per_size)):
-                            a_marker = _intact_aug_unit(
-                                run_dir,
-                                task,
-                                size,
-                                draw_idx,
-                                task_unit_markers.get(
-                                    _aug_unit_name(size, draw_idx)
-                                ),
-                                need_ood=(
-                                    task == "truth_universal"
-                                    and size == max_size
-                                ),
+                            draw_markers = intact_aug.setdefault(
+                                (size, draw_idx), {}
                             )
-                            if a_marker is not None:
-                                intact_aug[(size, draw_idx)] = a_marker
+                            for unit, group in _aug_draw_units(
+                                task, size, draw_idx
+                            ).items():
+                                a_marker = _intact_aug_unit(
+                                    run_dir,
+                                    task,
+                                    unit,
+                                    size,
+                                    draw_idx,
+                                    task_unit_markers.get(unit),
+                                    want_readers=group,
+                                    need_ood=(
+                                        task == "truth_universal"
+                                        and size == max_size
+                                    ),
+                                )
+                                if a_marker is not None:
+                                    draw_markers[unit] = a_marker
                 controls_marker = _intact_controls_unit(
                     run_dir,
                     task,
@@ -6404,17 +6617,16 @@ def _fit_stage(run_dir: RunDir, config: Config, cuda: str | None) -> None:
                 and ("regime2", sz) not in intact_clean
                 and _is_selected(_clean_unit_name("regime2", sz))
             ]
-            missing_aug = (
-                [
-                    (sz, di)
-                    for sz, per in t_draws.items()
-                    for di in range(len(per))
-                    if (sz, di) not in intact_aug
-                    and _is_selected(_aug_unit_name(sz, di))
-                ]
-                if (not is_pilot and AUG_READERS)
-                else []
-            )
+            # The missing units of each draw, which one call fits together.
+            missing_aug: dict[tuple[int, int], dict[str, tuple[str, ...]]] = {}
+            for draw_key, draw_markers in intact_aug.items():
+                missing_units = {
+                    unit: group
+                    for unit, group in _aug_draw_units(task, *draw_key).items()
+                    if unit not in draw_markers and _is_selected(unit)
+                }
+                if missing_units:
+                    missing_aug[draw_key] = missing_units
             need_any_clean = bool(missing_r1_clean or missing_r2_clean)
             need_any_aug = bool(missing_aug)
             need_any_fit = need_any_clean or need_any_aug
@@ -7122,8 +7334,19 @@ def _fit_stage(run_dir: RunDir, config: Config, cuda: str | None) -> None:
                                     for draw_idx, draw_pairs in enumerate(
                                         per_size
                                     ):
-                                        if (size, draw_idx) not in missing_aug:
+                                        draw_units = missing_aug.get(
+                                            (size, draw_idx)
+                                        )
+                                        if draw_units is None:
                                             continue
+                                        wanted = set().union(
+                                            *draw_units.values()
+                                        )
+                                        fit_readers = tuple(
+                                            r
+                                            for r in AUG_READERS
+                                            if r in wanted
+                                        )
                                         uids = [
                                             u
                                             for pair in draw_pairs
@@ -7270,7 +7493,7 @@ def _fit_stage(run_dir: RunDir, config: Config, cuda: str | None) -> None:
                                                     pool_high=pool_high,
                                                     pool_low=pool_low,
                                                     pool_clean=pool_clean,
-                                                    readers=AUG_READERS,
+                                                    readers=fit_readers,
                                                     suffix="_aug",
                                                     seed=d_seed + 17,
                                                     fold_seed=f_seed,
@@ -7338,7 +7561,7 @@ def _fit_stage(run_dir: RunDir, config: Config, cuda: str | None) -> None:
                                                 n_sel_conditions=len(sel_conds),
                                                 pool_high=pool_high,
                                                 pool_low=pool_low,
-                                                readers=AUG_READERS,
+                                                readers=fit_readers,
                                                 seed=d_seed + 17,
                                                 fold_seed=f_seed,
                                                 device=device,
@@ -7485,11 +7708,11 @@ def _fit_stage(run_dir: RunDir, config: Config, cuda: str | None) -> None:
                                             "aug_cache_mode": aug_mode_rec,
                                             "has_ood": need_ood_aug,
                                         }
-                                        intact_aug[(size, draw_idx)] = (
-                                            _write_unit_checkpoint(
+                                        intact_aug[(size, draw_idx)].update(
+                                            _write_aug_units(
                                                 run_dir,
                                                 task,
-                                                _aug_unit_name(size, draw_idx),
+                                                draw_units,
                                                 device=marker_device,
                                                 arrays=aug_unit_arrays,
                                                 payload=aug_payload,
@@ -8019,6 +8242,128 @@ def _clean_anchors(
     return out
 
 
+def _h2_margin_scores(run_d: RunDir, device: str) -> _FitScores | None:
+    """Returns the scores of the `_g1` units, or None unless all are intact.
+
+    Args:
+        run_d: The units' directory, from `_open_unit_run`.
+        device: The device every unit must come from.
+
+    Returns:
+        The scores of `_H2_MARGIN_READERS` at the largest size of each task.
+    """
+    markers = _load_unit_markers(run_d, TASKS, device=device)
+    draws_of: dict[str, list[tuple[Path, dict[str, Any]]]] = {}
+    sizes: dict[str, list[int]] = {}
+    for task in TASKS:
+        size, n_draws = max(DRAW_SIZES[task])
+        sizes[task] = [size]
+        draws_of[task] = []
+        for draw_idx in range(n_draws):
+            unit = f"{_aug_unit_name(size, draw_idx)}_g1"
+            marker = _intact_aug_unit(
+                run_d,
+                task,
+                unit,
+                size,
+                draw_idx,
+                markers.get(task, {}).get(unit),
+                want_readers=_H2_MARGIN_READERS,
+                need_ood=task == "truth_universal",
+            )
+            if marker is None:
+                return None
+            npz_path, _ = _unit_paths(run_d, task, unit)
+            draws_of[task].append((npz_path, marker))
+
+    def read(task: str) -> dict[str, NDArray[Any]]:
+        units = [
+            _load_unit_npz(npz_path, marker["array_keys"])
+            for npz_path, marker in draws_of[task]
+        ]
+        arrays: dict[str, NDArray[Any]] = {}
+        for reader in _H2_MARGIN_READERS:
+            for block, name in (("sel", "selection"), ("test", "test")):
+                per_draw = []
+                for unit in units:
+                    assert unit is not None
+                    per_draw.append(unit[f"{block}.{reader}"])
+                arrays[f"regime2.{name}.{sizes[task][0]}.{reader}"] = np.stack(
+                    per_draw, axis=0
+                )
+        return arrays
+
+    return _FitScores(
+        model=str(run_d.config["model"]),
+        readers={"regime2": _H2_MARGIN_READERS},
+        sizes=sizes,
+        conditions={
+            task: [c.name for c in endpoint_conditions(task)] for task in TASKS
+        },
+        read=read,
+    )
+
+
+def _contrast_can_still_pass(c: srs.ComparatorContrast) -> bool:
+    """Returns whether a contrast can pass within a larger comparator family.
+
+    The raw p-value stands in for the Holm value, which is never lower.
+    """
+    return bool(
+        c.pooled.estimate > srs._TOL
+        and c.pooled.above_zero
+        and c.p_value < srs.ALPHA - srs._TOL
+    )
+
+
+def _h2_margin_record(
+    runs: Sequence[_FitScores],
+    partitions: Mapping[str, Any],
+    weights: Mapping[str, NDArray[np.int64]],
+) -> dict[str, Any]:
+    """Evaluates the conditions of H2 that need the `_g1` readers only.
+
+    Args:
+        runs: The scores of both checkpoints, from `_h2_margin_scores`.
+        partitions: The payload of `partitions.json`.
+        weights: Bootstrap pair weights by task.
+
+    Returns:
+        Both margins, the contrasts with the comparators among the `_g1`
+        readers, and `h2_can_still_pass`: False when one of these conditions
+        fails, so that H2 fails whatever the other readers give.
+    """
+    part = srs.evaluate_h2(
+        _build_case_summaries(runs, partitions, weights, "regime2", 0),
+        candidate="dmlt_orth_aug",
+        ref_aug="l2_lr_aug",
+        multilayer_baselines=H2_MULTILAYER_BASELINES,
+        comparators=[r for r in H2_COMPARATORS if r in _H2_MARGIN_READERS],
+    )
+    return {
+        "h2_can_still_pass": part.ref_margin_passed
+        and part.multilayer_margin_passed
+        and all(_contrast_can_still_pass(c) for c in part.contrasts),
+        "ref_advantage": part.ref_advantage,
+        "ref_margin_passed": part.ref_margin_passed,
+        "strongest_multilayer": part.strongest_multilayer,
+        "multilayer_advantage": part.multilayer_advantage,
+        "multilayer_margin_passed": part.multilayer_margin_passed,
+        "contrasts": [
+            {
+                "comparator": c.comparator,
+                "estimate": c.pooled.estimate,
+                "low": c.pooled.interval[0],
+                "high": c.pooled.interval[1],
+                "above_zero": c.pooled.above_zero,
+                "p_value": c.p_value,
+                "can_still_pass": _contrast_can_still_pass(c),
+            }
+            for c in part.contrasts
+        ],
+    }
+
+
 def _contrast_dict(c: srs.ComparatorContrast) -> dict[str, Any]:
     return {
         "comparator": c.comparator,
@@ -8444,7 +8789,12 @@ def _gate_verdict(
 
 
 def _gate(run_dir: RunDir, config: Config) -> None:
-    """Evaluates the clean arm of a stage before its augmented units run."""
+    """Evaluates the clean arm of a stage before its augmented units run.
+
+    `h2_group1` of `decision.json` adds the part of H2 that the `_g1` units
+    decide, once both checkpoints hold all of them. It never changes
+    `proceed` or `outcome`.
+    """
     t_start = time.perf_counter()
     base = _open_unit_run(config.base_run, "base_run")
     post = _open_unit_run(config.post_run, "post_run")
@@ -8459,6 +8809,16 @@ def _gate(run_dir: RunDir, config: Config) -> None:
     ]
     weights = _task_weights(partitions, config.seed)
     tests = _clean_tests(runs, partitions, weights)
+    margin_runs = [
+        scores
+        for run_d, device in (base, post)
+        if (scores := _h2_margin_scores(run_d, device)) is not None
+    ]
+    h2_group1 = (
+        _h2_margin_record(margin_runs, partitions, weights)
+        if len(margin_runs) == 2
+        else None
+    )
     proceed, outcome = _gate_verdict(
         tests.passed["precondition"], tests.passed["h1"], tests.passed["h3"]
     )
@@ -8474,6 +8834,7 @@ def _gate(run_dir: RunDir, config: Config) -> None:
             "precondition": tests.records["precondition"],
             "h1": tests.records["h1"],
             "h2": None,
+            "h2_group1": h2_group1,
             "h3": tests.records["h3"],
             "h4": tests.records["h4"],
             "proceed": proceed,

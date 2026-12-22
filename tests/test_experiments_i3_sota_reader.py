@@ -16,6 +16,7 @@ import subprocess
 import sys
 import tempfile
 from typing import Any
+from typing import cast
 
 import huggingface_hub.constants
 import numpy as np
@@ -41,6 +42,7 @@ from tomography.model import MODELS
 from tomography.model import LoadedModel
 from tomography.model import wrap_model
 from tomography.reading import dmlt_orth as dmlt
+from tomography.reading import invariance_stats as inv_stats
 from tomography.reading import multireadout as mr
 from tomography.reading import sota_comparators as sc
 from tomography.reading import sota_reader_stats as srs
@@ -3753,8 +3755,9 @@ def test_fit_resumes_intra_task_across_clean_and_aug_draws_bit_identically(
     assert "tr_clean_r1.dat" not in s2_cache_names
     assert "sel_packed_regime1.dat" not in s2_cache_names
     assert (sent_units / "clean_regime2_n8.json").is_file()
-    assert (sent_units / "aug_regime2_n8_d0.json").is_file()
-    assert not (sent_units / "aug_regime2_n8_d1.json").exists()
+    for group in ("g1", "g2"):
+        assert (sent_units / f"aug_regime2_n8_d0_{group}.json").is_file()
+        assert not (sent_units / f"aug_regime2_n8_d1_{group}.json").exists()
 
     # Session 3: finishes sentiment without re-extracting tr_clean, then
     # interrupts during truth_universal regime2 aug size=8 draw 1.
@@ -3798,8 +3801,9 @@ def test_fit_resumes_intra_task_across_clean_and_aug_draws_bit_identically(
     assert (run_path / "resume" / "task_sentiment.json").is_file()
     assert not sent_units.exists()
     truth_units = run_path / "resume" / "units" / "truth_universal"
-    assert (truth_units / "aug_regime2_n8_d0.json").is_file()
-    assert not (truth_units / "aug_regime2_n8_d1.json").exists()
+    for group in ("g1", "g2"):
+        assert (truth_units / f"aug_regime2_n8_d0_{group}.json").is_file()
+        assert not (truth_units / f"aug_regime2_n8_d1_{group}.json").exists()
 
     # Session 4: completes truth_universal without re-extracting tr_clean or
     # touching sentiment; matches baseline byte-for-byte.
@@ -3888,7 +3892,7 @@ def test_fit_split_by_unit_filter_merges_into_an_uninterrupted_run(
     assert fitted["a"].isdisjoint(fitted["b"])
     assert "sentiment/aug_regime2_n4_d1" in fitted["a"]
     assert "sentiment/aug_regime2_n4_d0" in fitted["b"]
-    assert len(fitted["a"] | fitted["b"]) == 13
+    assert len(fitted["a"] | fitted["b"]) == 15
 
     shutil.copytree(units["b"], units["a"], dirs_exist_ok=True)
     with monkeypatch.context() as patch:
@@ -3946,7 +3950,35 @@ def test_draw_plan_is_the_reduced_stage_a_plan(
     monkeypatch.setenv(i3.UNIT_FILTER_ENV, "*/aug_*")
     aug = i3._selected_units(i3.TASKS)
     assert aug is not None
-    assert len(aug) == 18
+    assert len(aug) == 21
+    for group in ("g1", "g2"):
+        monkeypatch.setenv(i3.UNIT_FILTER_ENV, f"*/aug_*_{group}")
+        assert i3._selected_units(i3.TASKS) == {
+            f"sentiment/aug_regime2_n2048_d0_{group}",
+            f"truth_universal/aug_regime2_n308_d0_{group}",
+            f"utility/aug_regime2_n2048_d0_{group}",
+        }
+
+
+def test_only_the_largest_aug_draw_is_split_and_g1_decides_the_h2_margins() -> (
+    None
+):
+    assert i3._aug_draw_units("sentiment", 64, 3) == {
+        "aug_regime2_n64_d3": i3.AUG_READERS
+    }
+    units = i3._aug_draw_units("sentiment", 2048, 0)
+    assert list(units) == [
+        "aug_regime2_n2048_d0_g1",
+        "aug_regime2_n2048_d0_g2",
+    ]
+    first, second = units.values()
+    assert set(first) == {
+        "dmlt_orth_aug",
+        "l2_lr_aug",
+        *i3.H2_MULTILAYER_BASELINES,
+    }
+    assert set(first).isdisjoint(second)
+    assert sorted(first + second) == sorted(i3.AUG_READERS)
 
 
 _GATE_READERS = (
@@ -3979,10 +4011,16 @@ def _patch_gate(tiny: LoadedModel, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(i3, "ANALYSIS_RESAMPLES", 40)
 
 
-def _fake_units(out_root: Path, *, aug: bool = False) -> list[RunDir]:
+def _fake_units(
+    out_root: Path,
+    *,
+    aug: bool = False,
+    signal: Mapping[str, float] | None = None,
+) -> list[RunDir]:
     """Writes the units of both checkpoints with random scores.
 
     The fit stage and the gate accept them, so no test here has to fit.
+    `signal` shifts the test scores of the true texts of a reader.
     """
     rng = np.random.default_rng(0)
     sources = i3.load_sources()
@@ -4066,30 +4104,41 @@ def _fake_units(out_root: Path, *, aug: bool = False) -> list[RunDir]:
                         },
                     )
                 has_ood = at_max and task == "truth_universal"
-                for draw_idx in range(n_draws if aug else 0):
+                aug_units = [
+                    (draw_idx, unit, readers)
+                    for draw_idx in range(n_draws if aug else 0)
+                    for unit, readers in i3._aug_draw_units(
+                        task, size, draw_idx
+                    ).items()
+                ]
+                for draw_idx, unit, readers in aug_units:
+                    arrays = {}
+                    for key in i3._expected_unit_array_keys(
+                        readers, readers, has_ood=has_ood
+                    ):
+                        block, _, reader = key.partition(".")
+                        arrays[key] = rng.normal(size=item_shapes[block])
+                        if block == "test":
+                            arrays[key][:, 0] += (signal or {}).get(reader, 0.0)
                     i3._write_unit_checkpoint(
                         run_dir,
                         task,
-                        i3._aug_unit_name(size, draw_idx),
+                        unit,
                         device="cpu",
-                        arrays={
-                            key: rng.normal(
-                                size=item_shapes[key.partition(".")[0]]
-                            )
-                            for key in i3._expected_unit_array_keys(
-                                i3.AUG_READERS, i3.AUG_READERS, has_ood=has_ood
-                            )
-                        },
+                        arrays=arrays,
                         payload={
                             "kind": "aug",
                             "regime": "regime2",
                             "size": size,
                             "draw_idx": draw_idx,
                             "has_ood": has_ood,
-                            "readers": i3.AUG_READERS,
-                            "scored_readers": i3.AUG_READERS,
-                            "audits": {r: {} for r in i3.AUG_READERS},
-                            "aug_cache_mode": {},
+                            "readers": readers,
+                            "scored_readers": readers,
+                            "audits": {r: {} for r in readers},
+                            "aug_cache_mode": {
+                                "mode": "monolithic",
+                                "budget_bytes": 1,
+                            },
                         },
                     )
         runs.append(run_dir)
@@ -4175,6 +4224,7 @@ def test_gate_reads_carried_clean_units_and_agrees_with_the_analysis(
     for key in ("stage", "precondition", "h1", "h3", "h4"):
         assert got[key] == want[key], key
     assert got["h2"] is None
+    assert got["h2_group1"] is None
     assert got["proceed"] is (
         want["precondition"]["passed"] and want["h1"]["passed"]
     )
@@ -4353,6 +4403,372 @@ def test_gate_refuses_incomplete_changed_or_mixed_units(
         refuse("the code changed: deadbeef c0de", sha="c0de")
 
 
+def _suite_spy(
+    monkeypatch: pytest.MonkeyPatch, calls: list[tuple[list[str], list[str]]]
+) -> None:
+    """Records the wanted and the returned readers of every augmented fit."""
+
+    def spy(orig: Callable[..., Any]) -> Callable[..., Any]:
+        def wrapper(**kwargs: Any) -> Any:
+            out = orig(**kwargs)
+            if kwargs.get("suffix", "_aug") == "_aug":
+                calls.append((list(kwargs["readers"]), list(out[0])))
+            return out
+
+        return wrapper
+
+    for name in ("_fit_comparator_suite", "_fit_aug_suite_sharded"):
+        monkeypatch.setattr(i3, name, spy(getattr(i3, name)))
+
+
+def _assert_same_json_bytes(expected: Path, actual: Path) -> None:
+    """Compares the text of the fit's JSON files after their `_meta` block."""
+
+    def text(path: Path) -> str:
+        doc = json.loads(path.read_text("utf-8"))
+        assert doc.pop("_meta")
+        return json.dumps(doc)
+
+    names = [
+        path.name
+        for pattern in ("fits_*", "ood_anchors*", "checks*", "steering_*")
+        for path in expected.glob(f"{pattern}.json")
+    ]
+    assert len(names) >= 4
+    for name in names:
+        assert text(actual / name) == text(expected / name), name
+
+
+@pytest.mark.parametrize(
+    ("mode", "cap"), [("monolithic", 10**9), ("sharded", 1)]
+)
+def test_aug_groups_fitted_apart_merge_into_the_run_that_fits_them_at_once(
+    tiny_qwen3_long: LoadedModel,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+    cap: int,
+) -> None:
+    all_readers = i3.AUG_READERS
+    _patch_fast_unit_resume(
+        tiny_qwen3_long,
+        monkeypatch,
+        tasks=("truth_universal",),
+        draw_sizes={"truth_universal": ((4, 1), (8, 1))},
+    )
+    monkeypatch.setattr(i3, "REGIMES", ("regime2",))
+    monkeypatch.setattr(i3, "CLEAN_READERS", ("l2_lr", "zero_shot", "entropy"))
+    monkeypatch.setattr(i3, "AUG_READERS", all_readers)
+    monkeypatch.setattr(i3, "_run_ood_lodo", lambda *_, **__: {})
+    monkeypatch.setenv(i3.MAX_AUG_CACHE_ENV, str(cap))
+    cfg = _resume_cfg("resume-aug-groups")
+
+    # Without a filter each draw is fitted by one call, in a fixed order.
+    calls: list[tuple[list[str], list[str]]] = []
+    with monkeypatch.context() as patch:
+        _suite_spy(patch, calls)
+        baseline = _resume_run(cfg, tmp_path / "baseline")
+    assert [wanted for wanted, _ in calls] == [list(all_readers)] * 2
+    for _, returned in calls:
+        assert returned == list(i3._AUG_FIT_ORDER[mode])
+    prefix = "regime2.test.8."
+    saved = [
+        key.removeprefix(prefix)
+        for key in baseline.read_arrays("scores_truth_universal")
+        if key.startswith(prefix)
+    ]
+    assert [r for r in saved if r in all_readers] == list(
+        i3._AUG_FIT_ORDER[mode]
+    )
+
+    shares = {"a": "*/clean_*,*/aug_*_n4_*,*/aug_*_g1", "b": "*/aug_*_g2"}
+    units: dict[str, Path] = {}
+    for name, patterns in shares.items():
+        calls.clear()
+        with monkeypatch.context() as patch:
+            _suite_spy(patch, calls)
+            patch.setenv(i3.UNIT_FILTER_ENV, patterns)
+            with pytest.raises(i3.PartialFitError, match="unit filter"):
+                _resume_run(cfg, tmp_path / name)
+        path = RunDir.path_for(cfg, out_root=tmp_path / name)
+        units[name] = path / "resume" / "units"
+        group = i3._aug_draw_units("truth_universal", 8, 0)[
+            f"aug_regime2_n8_d0_{'g1' if name == 'a' else 'g2'}"
+        ]
+        assert calls[-1][0] == list(group)
+        assert len(calls) == (2 if name == "a" else 1)
+
+    shutil.copytree(units["b"], units["a"], dirs_exist_ok=True)
+    calls.clear()
+    with monkeypatch.context() as patch:
+        _suite_spy(patch, calls)
+        merged = _resume_run(cfg, tmp_path / "a")
+    assert calls == []
+    _assert_same_outputs(baseline.path, merged.path)
+    _assert_same_key_order(baseline.path, merged.path)
+    _assert_same_json_bytes(baseline.path, merged.path)
+    modes = cast(dict[str, Any], merged.read_json("checks"))
+    assert [
+        (m["size"], m["mode"])
+        for m in modes["truth_universal"]["aug_cache_modes"]
+    ] == [(4, mode), (8, mode)]
+
+
+@pytest.mark.parametrize(("lost", "cap"), [("g1", 1), ("g2", 10**9)])
+def test_a_lost_aug_group_is_refitted_alone_and_bit_identically(
+    tiny_qwen3_long: LoadedModel,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    lost: str,
+    cap: int,
+) -> None:
+    _patch_fast_unit_resume(
+        tiny_qwen3_long,
+        monkeypatch,
+        tasks=("sentiment",),
+        draw_sizes={"sentiment": ((4, 1), (8, 1))},
+    )
+    monkeypatch.setattr(i3, "REGIMES", ("regime2",))
+    monkeypatch.setattr(i3, "CLEAN_READERS", ("l2_lr", "zero_shot", "entropy"))
+    monkeypatch.setenv(i3.MAX_AUG_CACHE_ENV, str(cap))
+    cfg = _resume_cfg("resume-aug-group-lost")
+    baseline = _resume_run(cfg, tmp_path / "baseline")
+
+    out = tmp_path / "resumed"
+    orig_write = i3._write_unit_checkpoint
+    with monkeypatch.context() as patch:
+
+        def cut(run_dir: RunDir, task: str, unit: str, **kwargs: Any) -> Any:
+            if unit.endswith("_g2") and lost == "g2":
+                raise _InterruptedError("between the groups")
+            marker = orig_write(run_dir, task, unit, **kwargs)
+            if unit.endswith("_g2"):
+                raise _InterruptedError("after the groups")
+            return marker
+
+        patch.setattr(i3, "_write_unit_checkpoint", cut)
+        with pytest.raises(_InterruptedError, match="the groups"):
+            _resume_run(cfg, out)
+    unit_dir = (
+        RunDir.path_for(cfg, out_root=out) / "resume" / "units" / "sentiment"
+    )
+    if lost == "g1":
+        npz_path = unit_dir / "aug_regime2_n8_d0_g1.npz"
+        npz_path.write_bytes(npz_path.read_bytes() + b"\x00")
+    else:
+        assert (unit_dir / "aug_regime2_n8_d0_g1.json").is_file()
+        assert not (unit_dir / "aug_regime2_n8_d0_g2.json").exists()
+
+    calls: list[tuple[list[str], list[str]]] = []
+    with monkeypatch.context() as patch:
+        _suite_spy(patch, calls)
+        resumed = _resume_run(cfg, out)
+    want = {
+        "g1": ["dmlt_orth_aug", "l2_lr_aug"],
+        "g2": ["care", "tfidf_aug"],
+    }
+    assert [wanted for wanted, _ in calls] == [want[lost]]
+    _assert_same_outputs(baseline.path, resumed.path)
+    _assert_same_key_order(baseline.path, resumed.path)
+    _assert_same_json_bytes(baseline.path, resumed.path)
+
+
+def test_cache_mode_record_of_a_draw_whose_groups_ran_apart() -> None:
+    mode = {
+        "size": 8,
+        "draw_idx": 0,
+        "mode": "monolithic",
+        "shard_layers": 28,
+        "tr_aug_bytes": 100,
+        "budget_bytes": 900,
+        "ema_source": "memmap",
+    }
+    assert i3._draw_cache_modes({"g1": mode}) == [mode]
+    assert i3._draw_cache_modes({"g1": mode, "g2": dict(mode)}) == [mode]
+    # Free disk space alone differs between any two runs of one draw.
+    less = {**mode, "budget_bytes": 700}
+    for pair in ({"g1": mode, "g2": less}, {"g1": less, "g2": mode}):
+        merged = i3._draw_cache_modes(pair)
+        assert merged == [less]
+        assert list(merged[0]) == list(mode)
+    sharded = {**mode, "mode": "sharded", "shard_layers": 7}
+    assert i3._draw_cache_modes({"g1": mode, "g2": sharded}) == [
+        {**mode, "unit": "g1"},
+        {**sharded, "unit": "g2"},
+    ]
+
+
+def test_fit_refuses_an_unsplit_unit_of_the_largest_aug_draw(
+    tiny_qwen3_long: LoadedModel,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _patch_fast_unit_resume(
+        tiny_qwen3_long,
+        monkeypatch,
+        tasks=("sentiment",),
+        draw_sizes={"sentiment": ((4, 2), (8, 1))},
+    )
+    cfg = _resume_cfg("resume-unsplit")
+    run_dir = _fresh_run_dir(cfg, tmp_path)
+    for unit in ("aug_regime2_n4_d1", "aug_regime2_n8_d0"):
+        i3._write_unit_checkpoint(
+            run_dir, "sentiment", unit, device="cpu", arrays={}, payload={}
+        )
+
+    def no_load(key: str, **kwargs: Any) -> LoadedModel:
+        raise AssertionError("model loaded before the unit check")
+
+    monkeypatch.setattr(i3, "load_reader_model", no_load)
+    with pytest.raises(
+        ValueError, match=r"aug_regime2_n8_d0\.json.*_g1.*_g2.*delete"
+    ):
+        i3.run(cfg, run_dir)
+
+
+def _gate_decision(
+    fits: Sequence[RunDir],
+    root: Path,
+    edit: Callable[[Path], None] | None = None,
+) -> tuple[dict[str, Any], RunDir]:
+    """Runs the gate on copied units, changed by `edit` in the second run."""
+    carried = [
+        _carried_units(run, root / str(run.config["model"])) for run in fits
+    ]
+    if edit is not None:
+        edit(carried[1] / i3.RESUME_DIR / i3.RESUME_UNITS_DIR)
+    gate = _run_stage("gate", carried[0], carried[1], root / "gate")
+    return cast(dict[str, Any], gate.read_json("decision")), gate
+
+
+def test_gate_reports_the_h2_part_that_the_first_aug_group_decides(
+    tiny_qwen3_long: LoadedModel,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _patch_gate(tiny_qwen3_long, monkeypatch)
+    fits = _fake_units(tmp_path / "fits", aug=True)
+
+    def g1_only(units: Path) -> None:
+        for path in units.glob("*/aug_*"):
+            if "_g1" not in path.name:
+                path.unlink()
+
+    got, gate = _gate_decision(fits, tmp_path / "g1", g1_only)
+    part = got["h2_group1"]
+
+    def drop_one(units: Path) -> None:
+        (units / "utility" / "aug_regime2_n8_d0_g1.json").unlink()
+
+    def flip_byte(units: Path) -> None:
+        path = units / "sentiment" / "aug_regime2_n8_d0_g1.npz"
+        data = bytearray(path.read_bytes())
+        data[-1] ^= 1
+        path.write_bytes(bytes(data))
+
+    for name, edit in (("drop", drop_one), ("flip", flip_byte)):
+        other, other_gate = _gate_decision(fits, tmp_path / name, edit)
+        assert other == {**got, "h2_group1": None}, name
+        for table in ("cases", "table", "draws"):
+            assert other_gate.read_json(table) == gate.read_json(table)
+
+    # The finished fit agrees with the part on all it holds.
+    monkeypatch.setattr(i3, "_run_ood_lodo", lambda *_, **__: {})
+    finished = [
+        _resume_run(
+            dataclasses.replace(
+                _resume_cfg("gate"), model=str(run.config["model"])
+            ),
+            tmp_path / "fits",
+        )
+        for run in fits
+    ]
+    analysis = _run_stage(
+        "analysis", finished[0].path, finished[1].path, tmp_path / "analysis"
+    )
+    full = cast(dict[str, Any], analysis.read_json("decision"))["h2"]
+    for key in (
+        "ref_advantage",
+        "ref_margin_passed",
+        "strongest_multilayer",
+        "multilayer_advantage",
+        "multilayer_margin_passed",
+    ):
+        assert part[key] == full[key], key
+    by_name = {c["comparator"]: c for c in full["contrasts"]}
+    assert [c["comparator"] for c in part["contrasts"]] == [
+        "l2_lr_aug",
+        "layer_mix_aug",
+        "hallutracer_aug",
+    ]
+    for contrast in part["contrasts"]:
+        for key in ("estimate", "low", "high", "above_zero", "p_value"):
+            assert contrast[key] == by_name[contrast["comparator"]][key], key
+        # The Holm value needs all comparators of the family.
+        assert "holm_p_value" not in contrast
+
+
+@pytest.mark.parametrize(
+    ("signal", "failed"),
+    [
+        ({"dmlt_orth_aug": 9.0}, None),
+        ({"dmlt_orth_aug": 9.0, "l2_lr_aug": 9.0}, "ref_margin_passed"),
+        (
+            {"dmlt_orth_aug": 9.0, "logistic_stack_aug": 9.0},
+            "multilayer_margin_passed",
+        ),
+    ],
+)
+def test_gate_h2_part_stays_open_only_while_every_condition_holds(
+    tiny_qwen3_long: LoadedModel,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    signal: dict[str, float],
+    failed: str | None,
+) -> None:
+    _patch_gate(tiny_qwen3_long, monkeypatch)
+    fits = _fake_units(tmp_path / "fits", aug=True, signal=signal)
+    got, _ = _gate_decision(fits, tmp_path / "gate")
+    part = got["h2_group1"]
+    assert part["h2_can_still_pass"] is (failed is None)
+    for key in ("ref_margin_passed", "multilayer_margin_passed"):
+        assert part[key] is (key != failed), key
+    # The part informs only: this clean arm is random, so the gate stops.
+    assert got["proceed"] is (
+        got["precondition"]["passed"] and got["h1"]["passed"]
+    )
+
+
+@pytest.mark.parametrize(
+    ("estimate", "low", "p_value", "want"),
+    [
+        (0.03, 0.01, 0.049, True),
+        (0.03, 0.01, 0.05, False),
+        (0.03, 0.0, 0.01, False),
+        (0.0, 0.01, 0.01, False),
+    ],
+)
+def test_h2_contrast_can_still_pass_bounds_the_holm_test(
+    estimate: float, low: float, p_value: float, want: bool
+) -> None:
+    pooled = inv_stats.PooledEffect(
+        estimate=estimate,
+        interval=(low, 0.05),
+        bootstrap=np.array([low, 0.05]),
+        above_zero=low > 0.0,
+    )
+    contrast = srs.ComparatorContrast(
+        comparator="l2_lr_aug",
+        pooled=pooled,
+        p_value=p_value,
+        holm_p_value=1.0,
+        passed=False,
+        per_case_p_values=(),
+        per_case_holm_p_values=(),
+    )
+    assert i3._contrast_can_still_pass(contrast) is want
+
+
 @pytest.mark.parametrize("precondition", [True, False])
 @pytest.mark.parametrize("h1", [True, False])
 @pytest.mark.parametrize("h3", [True, False])
@@ -4525,8 +4941,8 @@ def test_fit_reruns_corrupted_or_missing_unit_checkpoint_only(
 
     run_path = RunDir.path_for(cfg, out_root=out)
     unit_dir = run_path / "resume" / "units" / "sentiment"
-    npz_path = unit_dir / "aug_regime2_n4_d1.npz"
-    json_path = unit_dir / "aug_regime2_n4_d1.json"
+    npz_path = unit_dir / "aug_regime2_n4_d1_g1.npz"
+    json_path = unit_dir / "aug_regime2_n4_d1_g1.json"
     assert npz_path.is_file()
     assert json_path.is_file()
     if corruption == "edited_npz":
