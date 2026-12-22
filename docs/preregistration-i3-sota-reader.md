@@ -1426,6 +1426,154 @@ Deviations: none at the time of writing.
   hyperparameter, dtype, selector, or metric change. Stage A keeps running at
   `6c653e56`; a move to Colab or a restart needs user approval.
 
+### 2026-12-22 - Reduced draw plan, two early stops, and Stage A back on Colab L4
+
+- **User approval:** on 2026-12-22, about 13:14 UTC, the user approved the
+  reduced plan on Colab with a hard stop at `300` compute units in total and
+  the end of both Columbia fits: "i approve, but i want you to do another round
+  of review on the plan to make sure that we only cover the necessary for the
+  representative information to get results and then proceed". That review is
+  done, and its outcome was told to the user before this entry. At 14:15 UTC
+  the user also approved the early stop for H2 below ("yes  approve").
+- **Results seen at time of entry:** zero Stage A-D test-block, OOD anchor, or
+  hypothesis-test results. The two Columbia fits (`6c653e56`) had finished `6`
+  and `8` `sentiment` units. Those units contain test-block scores. Nobody has
+  opened them, and they are used in no analysis.
+- **Platform:** Stage A restarts from zero on Colab L4, as section 10 planned.
+  This retires the Columbia restart of 2026-12-21, which the user stopped at
+  13:16 UTC. Both checkpoints run at one commit, the merge commit of this
+  entry, which stays frozen until the analysis.
+- **Why the plan is smaller:** the full plan needs `257-329 CCU` per checkpoint
+  (previous entry), so `514-658 CCU` for Stage A. Two facts, checked on CPU
+  from the pinned data and the code, show what can go without touching a
+  confirmatory test:
+  - At `N_max` the reservoir is the training set, so all three draws hold the
+    same pairs. They differ only in pair order and random starts. At `N = 64`
+    two draws share `0-6%` of their pairs in `sentiment` and `utility`, and
+    `14-36%` in `truth_universal`.
+  - The precondition and H1-H4 read `N_max` only. H2 changes the outcome of
+    section 1.3 only if the precondition and H1 pass.
+- **New draw plan (replaces the table of section 3.4 for Stages A, B, and C):**
+
+  | Task | Training sizes `N` (pairs) | Draws per size |
+  |---|---|---|
+  | `sentiment` | `64, 2048` | `5, 1` |
+  | `truth_universal` | `64, 308` | `5, 1` |
+  | `utility` | `64, 2048` | `5, 1` |
+
+  - Checkpoints, tasks, regimes, readers, ablations, test conditions, pools,
+    seeds, hyperparameters, and tests stay as they are. Draw `d` of a size that
+    stays holds the same pairs in the same order as before.
+  - The shuffled-label control of section 5.5 runs at `N = 64` only.
+- **What the smaller plan no longer supports:**
+  - No learning curve. Every statement about label budgets covers two of them,
+    `64` pairs and `N_max`. A middle size would be a new run with its own entry.
+  - At `N_max` there is one draw. The bootstrap of section 6.2 resamples test
+    items, so the intervals cover neither random starts nor the choice of
+    training pairs. `far_efc` and the other readers with a random start have
+    one start there. The spread over training samples is seen at `N = 64` only.
+    `draws.json` reports clean AUROC, worst-condition AUROC, and decoy loss of
+    every single draw. Its `worst` is the lowest condition inside one draw,
+    while the case table takes the lowest condition after averaging over draws
+    (section 6.1), so the mean of the single draws can be lower.
+- **Gate after the clean arm (new CPU stage `gate`):**
+  - Step 1 fits the clean arm of both checkpoints (`12` units each). The gate
+    then evaluates the precondition, H1, H3, and H4 with the code of the final
+    analysis: same readers, contrasts, Holm families, bootstrap, and
+    thresholds.
+  - The augmented units (step 2) run only if the precondition and H1 pass.
+    Otherwise Stage A ends with the outcome of section 1.3, which is then the
+    same whether H2 passes or not. H2 is reported as "not run", never as
+    failed.
+- **Second gate, inside the augmented arm (same stage `gate`):**
+  - Step 2a fits five of the fifteen augmented readers at `N_max` for both
+    checkpoints: `dmlt_orth_aug`, `l2_lr_aug`, `layer_mix_aug`,
+    `hallutracer_aug`, and `logistic_stack_aug`. They alone set both margins of
+    H2 (section 1.2) and three of its eleven contrasts.
+  - The gate runs again on the clean units and these six units. The augmented
+    arm stops if H2 can no longer pass (`h2_can_still_pass` is false), that is,
+    if at least one of these conditions of H2 fails on all six cases together:
+    the advantage over `l2_lr_aug` is at least `0.02`; the advantage over the
+    best of the three multi-layer readers is at least `0.01`; each contrast
+    with `l2_lr_aug`, `layer_mix_aug`, and `hallutracer_aug` has an estimate
+    and an interval above `0` and `p < 0.05` after Holm correction over these
+    three. Holm over all eleven contrasts never gives a lower value, so no
+    result of the other ten readers could make H2 pass after that.
+  - After this stop H2 is reported as failed, because a condition it needs has
+    failed on its full data, and Stage A ends with the outcome of section 1.3
+    for a failed H2. The other ten augmented readers are reported as "not run",
+    and there are no augmented results at `N = 64`.
+  - Otherwise step 2b fits the other ten readers at `N_max` and all augmented
+    readers at `N = 64`, and the final run follows. A missing or damaged unit
+    of step 2a gives no verdict (`null`): it neither stops the arm nor opens
+    step 2b.
+- **Both gates:**
+  - They can only stop the study. They cannot turn a failed test into a passed
+    one, and the final analysis repeats the same tests on the same scores, so
+    they add no second chance and need no extra correction.
+  - No draw, size, reader, or condition is added or removed after a gate has
+    been read, other than by the two stops above.
+  - A score that is not finite, selection scores included, ends a gate or the
+    final analysis with an error, and no decision is written. Before, a
+    selection score that is not a number would have given a false positive rate
+    of zero in H3. The selection scores of the shuffled-label control are not
+    checked, because no table or test reads them.
+  - After a stop there is no final run, so LODO is not run. The gate writes
+    the other anchors of the readers it has read at `N_max` to `anchors.json`:
+    suppression for every task, and compound statements and TruthfulQA for
+    `truth_universal`. For the clean readers it adds the steering diagnostics.
+    They are description only, enter no test, and equal the values the finished
+    fits would report.
+  - Deviation from the first paragraph of this section: the gates read units of
+    fits that have no `finished_at` yet, because the next step continues the
+    same fits. They accept a unit only if its hash, commit, config, and device
+    match and all `12` clean units and `3` controls of both checkpoints are
+    there. The final analysis still reads finished runs only. After a stop the
+    fits stay unfinished, and the tables of the last gate are the Stage A
+    result.
+- **Augmented draws at `N_max` are saved as two units:** `_g1` holds the five
+  readers of step 2a and `_g2` the other ten. Scores, fits, and anchors are the
+  same for groups fitted together or apart (checked on CPU). Only the cache
+  record of the draw in `checks.json` can differ, if the groups ran with other
+  disk budgets.
+- **Stages B and C:** they are proposed to the user only if the precondition,
+  H1, and H2 all pass in Stage A. They would use the same draw plan and gate,
+  and each needs its own approval. Without them the first row of section 1.3
+  cannot be claimed, because it asks for Stages A, B, and C.
+- **Settings:** one fit process per L4 runtime, `6` CPU threads in every share,
+  default cache budgets, unit filter of the 2026-12-21 entry.
+  `TOMOGRAPHY_I3_EMA_SOURCE = replay` only if the open L4 check finds replay
+  and memmap bit-identical at the frozen commit. Otherwise `memmap` for both
+  checkpoints.
+- **Projection, both checkpoints (not measured):** step 1 `32-39 CCU`, step 2a
+  `24-30 CCU`, step 2b with the final run `109-128 CCU`, so `165-197 CCU` in
+  total (about `250` in the slow case). The second gate saves `96-113 CCU` if
+  it stops and costs `13-15 CCU` if it does not, for a second extraction. The
+  request for its approval gave the saving as `87-92 CCU`, which was too low.
+  The time of LODO in the final run is assumed, not measured. The run stops at
+  `300 CCU` whatever its state, and more needs a new approval.
+- **Code (`feat/i3-reduced-plan`, base `main` @ `56f39909`):** `bc957eb2`
+  reduces `DRAW_SIZES` and `SHUFFLE_SIZES`, adds the stage `gate`, and makes
+  gate and analysis share their code. `db3b955a` adds `anchors.json`.
+  `b2e5c0a6` splits the augmented draws at `N_max` into two units and fixes the
+  order in which the sharded path returns its single-layer readers, which
+  followed Python's hash seed. That order sets only the key order in the output
+  files. `d9ec1a9b` adds the second gate. `5c41dce2` and `cd07863c`
+  write the decision last and refuse scores that are not finite, in the gate
+  and in the final analysis. The commit of this line corrects the three
+  contrasts of the second gate with Holm; before, it used the uncorrected `p`
+  and could go on although H2 was already lost. No change to a model, prompt,
+  split, hyperparameter, dtype, selector, or metric, and no new `Config` field.
+- **Equivalence evidence (CPU, `dev` box):** from the same synthetic finished
+  runs, the analysis of `56f39909` and of `bc957eb2` give equal `cases`,
+  `table`, `decision`, and `summary` content, key order included. Commit and
+  time fields were left out of the comparison. In a tiny-model fit of both
+  checkpoints the gate gave the same clean-arm records as the final analysis.
+  A tiny-model fit with all `15` augmented readers gave the same `11` end files
+  at `bc957eb2` and `b2e5c0a6` on the monolithic and the sharded path, for
+  groups fitted together, apart and merged, and with a crash between the two
+  units.
+
 ## 10. Compute plan and GPU approval gate
 
 - All GPU runs execute on Colab using the Google AI Ultra account compute

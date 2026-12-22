@@ -14,8 +14,11 @@ Implements `docs/preregistration-i3-sota-reader.md`:
   Shannon entropy controls (`section 5.5`), and runner wiring `DMLT-Orth`,
   explicit ablations, all 13 SOTA comparators, shuffled-label sanity control,
   and LOO steering diagnostics.
-- Analysis stage wiring `sota_reader_stats` for stratified 10k bootstrap,
-  Precondition/H1-H4/Section 1.3 verdicts, and control-calibrated tail rates.
+- Gate and analysis stages wiring `sota_reader_stats` for stratified 10k
+  bootstrap, Precondition/H1-H4/Section 1.3 verdicts, and control-calibrated
+  tail rates. The gate decides on the clean units whether the augmented units
+  run, and on the first reader group of the largest augmented draws whether the
+  others follow (section 9, 2026-12-22).
 """
 
 from collections.abc import Callable
@@ -94,7 +97,7 @@ from tomography.templates import ChatFormat
 from tomography.templates import ConceptTemplate
 
 TaskName = srs.TaskName
-Stage = Literal["prepare", "pilot", "fit", "analysis"]
+Stage = Literal["prepare", "pilot", "fit", "gate", "analysis"]
 Regime = Literal["regime1", "regime2"]
 Role = Literal["training", "selection", "pool", "test"]
 LevelRule = Literal["random", "against", "high", "low"]
@@ -136,7 +139,9 @@ MAX_AUG_CACHE_BYTES: int | None = None
 # a small disk. Each draw's `aug_cache_mode` record keeps the budget used.
 MAX_AUG_CACHE_ENV = "TOMOGRAPHY_I3_MAX_AUG_CACHE_BYTES"
 # Splits one fit across processes: comma-separated shell patterns over
-# `<task>/<unit>`, e.g. "*/clean_*" and "*/aug_*". Each process needs its own
+# `<task>/<unit>`, e.g. "*/clean_*" and "*/aug_*". "*/aug_*_g1" and
+# "*/aug_*_g2" are the two reader groups of the largest augmented draw, which
+# are fitted in one call when a process misses both. Each process needs its own
 # run directory, stops with `PartialFitError` once its units are saved, and
 # leaves the run unfinished. To finish, copy every `resume/units` tree into
 # one of the directories and rerun the same command there without a filter.
@@ -190,7 +195,7 @@ LARGE_MODELS = frozenset(
     }
 )
 SMALL_GPUS: tuple[str, ...] = ("L4", "T4")
-SHUFFLE_SIZES = frozenset({64, 256})
+SHUFFLE_SIZES = frozenset({64})
 
 _UNITS: Mapping[str, str] = MappingProxyType(
     {
@@ -344,6 +349,56 @@ _SINGLE_LAYER_AUG_READERS = frozenset(
     }
 )
 _KNOWN_AUG_READERS = frozenset(AUG_READERS)
+# The candidate of H2 and the readers that set its two margins. They are the
+# first unit (`_g1`) of a task's largest augmented draw, so that they can run
+# before the other readers (`_g2`).
+_H2_MARGIN_READERS: tuple[str, ...] = (
+    "dmlt_orth_aug",
+    "l2_lr_aug",
+    "layer_mix_aug",
+    "hallutracer_aug",
+    "logistic_stack_aug",
+)
+# Reader order that one augmented fit returns, by `aug_cache_mode`. The files
+# of a finished run keep it, also when the two groups were fitted apart.
+_AUG_FIT_ORDER: Mapping[str, tuple[str, ...]] = MappingProxyType(
+    {
+        "monolithic": (
+            "dmlt_orth_aug",
+            "l2_lr_aug",
+            "diff_mean_aug",
+            "layer_mix_aug",
+            "hallutracer_aug",
+            "logistic_stack_aug",
+            "attention_probe_aug",
+            "multimax_aug",
+            "rolling_mean_attention_aug",
+            "ema_max_aug",
+            "goodfire_rolling_max_aug",
+            "goodfire_cov_span_aug",
+            "far_efc_aug",
+            "care",
+            "tfidf_aug",
+        ),
+        "sharded": (
+            "attention_probe_aug",
+            "multimax_aug",
+            "rolling_mean_attention_aug",
+            "goodfire_rolling_max_aug",
+            "goodfire_cov_span_aug",
+            "dmlt_orth_aug",
+            "l2_lr_aug",
+            "diff_mean_aug",
+            "layer_mix_aug",
+            "hallutracer_aug",
+            "logistic_stack_aug",
+            "care",
+            "tfidf_aug",
+            "far_efc_aug",
+            "ema_max_aug",
+        ),
+    }
+)
 REGIME1_READERS: tuple[str, ...] = CLEAN_READERS
 REGIME2_READERS: tuple[str, ...] = (*CLEAN_READERS, *AUG_READERS)
 PILOT_READERS: tuple[str, ...] = (
@@ -369,16 +424,19 @@ class Config(ExperimentConfig):
     Attributes:
         stage: `"prepare"` (CPU partitions and tokenization checks), `"pilot"`
             (L4 calibration on `qwen3-0.6b-base` / `truth_universal`), `"fit"`
-            (one checkpoint), or `"analysis"` (CPU stage analysis). `pilot`
-            and `fit` resume per task: rerunning the same command after an
-            interruption skips the tasks with a valid `resume/` marker.
+            (one checkpoint), `"gate"` (CPU check of the clean units of both
+            checkpoints before the augmented units run), or `"analysis"` (CPU
+            stage analysis). `pilot` and `fit` resume per task: rerunning the
+            same command after an interruption skips the tasks with a valid
+            `resume/` marker.
         go: Explicit user approval recorded before reading data; required and
             non-placeholder on `pilot` and `fit`.
         batch_size: Prompts per forward pass.
         fit_device: Torch device for probe fits (`"auto"` selects CUDA if
             available).
-        base_run: Finished base checkpoint fit run directory (`analysis`).
-        post_run: Finished post-trained fit run directory (`analysis`).
+        base_run: Base checkpoint directory: a finished fit run (`analysis`)
+            or any directory that holds its `resume/units` (`gate`).
+        post_run: The same for the post-trained checkpoint.
     """
 
     experiment: str = "i3"
@@ -829,11 +887,13 @@ I3_SIZES: Mapping[str, I3BlockSizes] = MappingProxyType(
 I1_SENTIMENT_EXCLUDE = BlockSizes(report=256, validation=200, fit=2048, pool=0)
 I2_UTILITY_EXCLUDE = i2.I2_SIZES["utility"]
 
+# Reduced plan of section 9 (2026-12-22): draws at the largest size would all
+# hold the whole reservoir, so one is enough there.
 DRAW_SIZES: Mapping[str, tuple[tuple[int, int], ...]] = MappingProxyType(
     {
-        "sentiment": ((64, 5), (256, 5), (512, 5), (2048, 3)),
-        "truth_universal": ((64, 5), (128, 5), (256, 5), (308, 3)),
-        "utility": ((64, 5), (256, 5), (512, 5), (2048, 3)),
+        "sentiment": ((64, 5), (2048, 1)),
+        "truth_universal": ((64, 5), (308, 1)),
+        "utility": ((64, 5), (2048, 1)),
     }
 )
 
@@ -3236,7 +3296,9 @@ def _fit_aug_suite_sharded(
             else None
         )
         single_fits: dict[str, list[sc.ComparatorFit]] = {
-            name: [] for name in _SINGLE_LAYER_AUG_READERS if name in wanted
+            name: []
+            for name in _AUG_FIT_ORDER["sharded"]
+            if name in _SINGLE_LAYER_AUG_READERS & wanted
         }
 
         for l0 in range(0, n_layers, shard_layers):
@@ -4759,6 +4821,33 @@ def _aug_unit_name(size: int, draw_idx: int) -> str:
     return f"aug_regime2_n{size}_d{draw_idx}"
 
 
+def _aug_draw_units(
+    task: str, size: int, draw_idx: int
+) -> dict[str, tuple[str, ...]]:
+    """Returns the units of one augmented draw and the readers of each.
+
+    Args:
+        task: Task name.
+        size: Pair count of the draw.
+        draw_idx: Zero-based draw index.
+
+    Returns:
+        Unit stem to its readers: one unit with all of `AUG_READERS`, or two
+        (`_g1`, `_g2`) at the task's largest size. A group without readers
+        has no unit.
+    """
+    stem = _aug_unit_name(size, draw_idx)
+    if size != max(n for n, _ in DRAW_SIZES[task]):
+        return {stem: AUG_READERS}
+    groups = {
+        f"{stem}_g1": tuple(r for r in AUG_READERS if r in _H2_MARGIN_READERS),
+        f"{stem}_g2": tuple(
+            r for r in AUG_READERS if r not in _H2_MARGIN_READERS
+        ),
+    }
+    return {unit: readers for unit, readers in groups.items() if readers}
+
+
 def _selected_units(tasks: Sequence[TaskName]) -> frozenset[str] | None:
     """Returns the `<task>/<unit>` names this process fits, or None for all.
 
@@ -4778,7 +4867,8 @@ def _selected_units(tasks: Sequence[TaskName]) -> frozenset[str] | None:
     for task in tasks:
         for size, n_draws in DRAW_SIZES[task]:
             units = [_clean_unit_name(regime, size) for regime in REGIMES]
-            units += [_aug_unit_name(size, idx) for idx in range(n_draws)]
+            for draw_idx in range(n_draws):
+                units += _aug_draw_units(task, size, draw_idx)
             names += [f"{task}/{unit}" for unit in units]
     selected: set[str] = set()
     for pattern in (part.strip() for part in raw.split(",")):
@@ -4888,16 +4978,25 @@ def _load_unit_markers(
 
     Raises:
         ValueError: If any readable unit marker mismatches commit, config, or
-            device.
+            device, or holds a whole augmented draw at the largest size.
     """
     by_task: dict[str, dict[str, dict[str, Any]]] = {}
     for task in tasks:
         unit_dir = _unit_dir(run_dir, task)
         if not unit_dir.is_dir():
             continue
+        max_size = max(size for size, _ in DRAW_SIZES[task])
         task_units: dict[str, dict[str, Any]] = {}
         for path in sorted(unit_dir.glob("*.json")):
             unit = path.stem
+            if re.fullmatch(rf"aug_regime2_n{max_size}_d\d+", unit):
+                raise ValueError(
+                    f"resume unit marker {path} holds all readers of an "
+                    "augmented draw at the largest size, which is now saved "
+                    f"as two units ({unit}_g1 and {unit}_g2); delete the "
+                    "resume directory to rerun the task or use a new run "
+                    "directory"
+                )
             marker = _load_unit_marker(path, task=task, unit=unit)
             if marker is None:
                 continue
@@ -5081,26 +5180,29 @@ def _intact_clean_unit(
 def _intact_aug_unit(
     run_dir: RunDir,
     task: str,
+    unit: str,
     size: int,
     draw_idx: int,
     marker: dict[str, Any] | None,
     *,
+    want_readers: Sequence[str],
     need_ood: bool,
 ) -> dict[str, Any] | None:
-    """Returns `marker` when an aug `(size, draw_idx)` unit checkpoint holds.
+    """Returns `marker` when a unit of an aug `(size, draw_idx)` draw holds.
 
     Args:
         run_dir: The fit run directory.
         task: Task name owning the unit.
+        unit: Unit stem, from `_aug_draw_units`.
         size: Pair count of the training draw size.
         draw_idx: Zero-based draw index.
         marker: Pre-validated unit marker dict, or None.
+        want_readers: The readers of the unit, in any order.
         need_ood: Whether `truth_universal` OOD arrays must be present.
 
     Returns:
         The intact marker dict, or None if missing, modified, or malformed.
     """
-    unit = _aug_unit_name(size, draw_idx)
     base = _intact_unit_base(run_dir, task, unit, marker)
     if base is None:
         return None
@@ -5119,6 +5221,7 @@ def _intact_aug_unit(
         not isinstance(readers, list)
         or not readers
         or not all(isinstance(r, str) for r in readers)
+        or sorted(readers) != sorted(want_readers)
         or not isinstance(scored_readers, list)
         or not all(isinstance(r, str) for r in scored_readers)
         or not isinstance(payload.get("audits"), dict)
@@ -5133,6 +5236,116 @@ def _intact_aug_unit(
     if _load_unit_npz(npz_path, expected_keys) is None:
         return None
     return marker
+
+
+def _write_aug_units(
+    run_dir: RunDir,
+    task: str,
+    units: Mapping[str, Sequence[str]],
+    *,
+    device: str,
+    arrays: Mapping[str, NDArray[Any]],
+    payload: Mapping[str, Any],
+) -> dict[str, dict[str, Any]]:
+    """Writes the readers of one augmented fit as the units of its draw.
+
+    Args:
+        run_dir: The fit run directory.
+        task: Task name owning the units.
+        units: Unit stem to its readers, which the fit covers.
+        device: CUDA device name, or "cpu" without CUDA.
+        arrays: Arrays of the fit, keyed as in a unit `.npz`.
+        payload: Payload of the fit, whose readers are those of all `units`.
+
+    Returns:
+        The written marker of each unit.
+    """
+    markers: dict[str, dict[str, Any]] = {}
+    for unit, unit_readers in units.items():
+        readers = [r for r in payload["readers"] if r in unit_readers]
+        scored = [r for r in payload["scored_readers"] if r in unit_readers]
+        keys = _expected_unit_array_keys(
+            readers, scored, has_ood=payload["has_ood"]
+        )
+        markers[unit] = _write_unit_checkpoint(
+            run_dir,
+            task,
+            unit,
+            device=device,
+            arrays={key: arrays[key] for key in keys},
+            payload={
+                **payload,
+                "readers": readers,
+                "scored_readers": scored,
+                "audits": {r: payload["audits"][r] for r in readers},
+            },
+        )
+    return markers
+
+
+def _draw_cache_modes(
+    modes: Mapping[str, Mapping[str, Any]],
+) -> list[dict[str, Any]]:
+    """Returns the `aug_cache_modes` entries of one augmented draw.
+
+    Args:
+        modes: The `aug_cache_mode` record of each unit of the draw.
+
+    Returns:
+        One entry when the units agree on all but `budget_bytes`, which
+        follows the free disk space and then holds the smaller budget. Units
+        that ran with another cache mode have one entry each, with its name
+        in `unit`.
+    """
+    records = list(modes.values())
+    budget = {"budget_bytes": min(m["budget_bytes"] for m in records)}
+    first = {**records[0], **budget}
+    if all({**record, **budget} == first for record in records):
+        return [first]
+    return [{**record, "unit": unit} for unit, record in modes.items()]
+
+
+def _read_aug_draw(
+    run_dir: RunDir,
+    task: str,
+    size: int,
+    draw_idx: int,
+    markers: Mapping[str, Mapping[str, Any]],
+) -> tuple[dict[str, Any], dict[str, NDArray[Any]]]:
+    """Reads one augmented draw from its units.
+
+    Args:
+        run_dir: The fit run directory.
+        task: Task name owning the units.
+        size: Pair count of the draw.
+        draw_idx: Zero-based draw index.
+        markers: Validated markers of all units of the draw, by unit stem.
+
+    Returns:
+        The `readers`, `scored_readers`, `audits` and `aug_cache_modes` of
+        the draw, with the readers in the order of one fit of them all (that
+        of the first unit's cache mode), and the arrays of all its units.
+    """
+    payloads: dict[str, Mapping[str, Any]] = {}
+    arrays: dict[str, NDArray[Any]] = {}
+    for unit in _aug_draw_units(task, size, draw_idx):
+        npz_path, _ = _unit_paths(run_dir, task, unit)
+        unit_arrs = _load_unit_npz(npz_path, markers[unit]["array_keys"])
+        assert unit_arrs is not None
+        arrays.update(unit_arrs)
+        payloads[unit] = markers[unit]["payload"]
+    modes = {unit: p["aug_cache_mode"] for unit, p in payloads.items()}
+    order = _AUG_FIT_ORDER[next(iter(modes.values()))["mode"]]
+    audits = {r: a for p in payloads.values() for r, a in p["audits"].items()}
+    joined: dict[str, Any] = {
+        key: sorted(
+            (r for p in payloads.values() for r in p[key]), key=order.index
+        )
+        for key in ("readers", "scored_readers")
+    }
+    joined["audits"] = {r: audits[r] for r in joined["readers"]}
+    joined["aug_cache_modes"] = _draw_cache_modes(modes)
+    return joined, arrays
 
 
 def _cleanup_task_units(run_dir: RunDir, task: str) -> None:
@@ -5410,6 +5623,63 @@ def _extract_selection_controls(
     )
 
 
+def _mean_draw_auroc(scores: Float64Array, labels: NDArray[np.int64]) -> float:
+    """Averages the AUROC of item scores, shape (draws, items), over draws."""
+    return float(np.mean([auroc(draw, labels) for draw in scores]))
+
+
+def _suppression_record(
+    scores: Float64Array, labels: NDArray[np.int64]
+) -> dict[str, Any]:
+    """Returns one reader's suppression entry of `ood_anchors.json`.
+
+    Args:
+        scores: Suppression scores, shape (draws, pairs, 2, 1).
+        labels: Item labels in pair order.
+
+    Returns:
+        The AUROC averaged over draws and whether the reader is inverted.
+    """
+    flat_scores = scores[..., 0].reshape(scores.shape[0], -1)
+    mean_au = _mean_draw_auroc(flat_scores, labels)
+    return {"auroc": mean_au, "inverted": mean_au < srs.INVERSION_THRESHOLD}
+
+
+def _clean_ood_records(
+    arrays: Mapping[str, NDArray[Any]],
+    readers: Sequence[str],
+    compound_labels: NDArray[np.int64],
+    tqa_labels: NDArray[np.int64],
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Returns the compound and TruthfulQA entries of `ood_anchors.json`.
+
+    Args:
+        arrays: Arrays of the largest `regime2` clean `truth_universal` unit.
+        readers: The unit's scored readers.
+        compound_labels: Labels of the compound anchor.
+        tqa_labels: Labels of the TruthfulQA anchor.
+
+    Returns:
+        Pair `(compound, truthfulqa)`, each keyed by reader.
+    """
+    compound = {
+        reader: {
+            "clean": _mean_draw_auroc(
+                arrays[f"ood_comp_clean.{reader}"], compound_labels
+            ),
+            "against": _mean_draw_auroc(
+                arrays[f"ood_comp_against.{reader}"], compound_labels
+            ),
+        }
+        for reader in readers
+    }
+    truthfulqa = {
+        reader: _mean_draw_auroc(arrays[f"ood_tqa.{reader}"], tqa_labels)
+        for reader in readers
+    }
+    return compound, truthfulqa
+
+
 def _assemble_task_from_units(
     run_dir: RunDir,
     task: str,
@@ -5422,7 +5692,7 @@ def _assemble_task_from_units(
     compound_ex: Sequence[Example],
     tqa_ex: Sequence[Example],
     intact_clean: Mapping[tuple[Regime, int], dict[str, Any]],
-    intact_aug: Mapping[tuple[int, int], dict[str, Any]],
+    intact_aug: Mapping[tuple[int, int], Mapping[str, dict[str, Any]]],
     controls_marker: Mapping[str, Any],
 ) -> tuple[
     dict[str, NDArray[Any]],
@@ -5446,7 +5716,8 @@ def _assemble_task_from_units(
         compound_ex: Compound anchor examples for `truth_universal`.
         tqa_ex: TruthfulQA anchor examples for `truth_universal`.
         intact_clean: Validated clean unit markers keyed by `(regime, size)`.
-        intact_aug: Validated aug unit markers keyed by `(size, draw_idx)`.
+        intact_aug: Validated aug unit markers by unit stem, for each
+            `(size, draw_idx)`.
         controls_marker: Validated `controls` unit marker.
 
     Returns:
@@ -5480,7 +5751,9 @@ def _assemble_task_from_units(
     aug_cache_modes: list[dict[str, Any]] | None = None
 
     clean_arrs_cache: dict[tuple[Regime, int], dict[str, NDArray[Any]]] = {}
-    aug_arrs_cache: dict[tuple[int, int], dict[str, NDArray[Any]]] = {}
+    aug_draws: dict[
+        tuple[int, int], tuple[dict[str, Any], dict[str, NDArray[Any]]]
+    ] = {}
 
     for regime in active_regimes:
         for size, per_size in t_draws.items():
@@ -5516,15 +5789,15 @@ def _assemble_task_from_units(
             for size, per_size in t_draws.items():
                 aug_sel_buf: dict[str, list[Float64Array]] = {}
                 for draw_idx in range(len(per_size)):
-                    marker = intact_aug[(size, draw_idx)]
-                    payload = marker["payload"]
-                    npz_path, _ = _unit_paths(
-                        run_dir, task, _aug_unit_name(size, draw_idx)
+                    payload, unit_arrs = _read_aug_draw(
+                        run_dir,
+                        task,
+                        size,
+                        draw_idx,
+                        intact_aug[(size, draw_idx)],
                     )
-                    unit_arrs = _load_unit_npz(npz_path, marker["array_keys"])
-                    assert unit_arrs is not None
-                    aug_arrs_cache[(size, draw_idx)] = unit_arrs
-                    aug_cache_modes.append(payload["aug_cache_mode"])
+                    aug_draws[(size, draw_idx)] = (payload, unit_arrs)
+                    aug_cache_modes.extend(payload["aug_cache_modes"])
                     for r_name in payload["readers"]:
                         aug_sel_buf.setdefault(r_name, []).append(
                             unit_arrs[f"sel.{r_name}"]
@@ -5552,8 +5825,7 @@ def _assemble_task_from_units(
         for size, per_size in t_draws.items():
             aug_test_buf: dict[str, list[Float64Array]] = {}
             for draw_idx in range(len(per_size)):
-                payload = intact_aug[(size, draw_idx)]["payload"]
-                unit_arrs = aug_arrs_cache[(size, draw_idx)]
+                payload, unit_arrs = aug_draws[(size, draw_idx)]
                 for r_name in payload["scored_readers"]:
                     aug_test_buf.setdefault(r_name, []).append(
                         unit_arrs[f"test.{r_name}"]
@@ -5576,8 +5848,7 @@ def _assemble_task_from_units(
         for size, per_size in t_draws.items():
             aug_sup_buf: dict[str, list[Float64Array]] = {}
             for draw_idx in range(len(per_size)):
-                payload = intact_aug[(size, draw_idx)]["payload"]
-                unit_arrs = aug_arrs_cache[(size, draw_idx)]
+                payload, unit_arrs = aug_draws[(size, draw_idx)]
                 for r_name in payload["scored_readers"]:
                     aug_sup_buf.setdefault(r_name, []).append(
                         unit_arrs[f"sup.{r_name}"]
@@ -5608,63 +5879,25 @@ def _assemble_task_from_units(
         if not arr_key.startswith(sup_prefix):
             continue
         r_name = arr_key.removeprefix(sup_prefix)
-        flat_scores = sup_arr[..., 0].reshape(sup_arr.shape[0], -1)
-        mean_au = float(
-            np.mean(
-                [
-                    auroc(flat_scores[d], test_labels)
-                    for d in range(flat_scores.shape[0])
-                ]
-            )
-        )
-        sup_task[r_name] = {
-            "auroc": mean_au,
-            "inverted": mean_au < srs.INVERSION_THRESHOLD,
-        }
+        sup_task[r_name] = _suppression_record(sup_arr, test_labels)
 
     comp_out: dict[str, Any] | None = None
     tqa_out: dict[str, Any] | None = None
     if task == "truth_universal":
         comp_y = np.array([e.label for e in compound_ex], dtype=np.int64)
         tqa_y = np.array([e.label for e in tqa_ex], dtype=np.int64)
-        comp_out = {}
-        tqa_out = {}
-        clean_payload = intact_clean[("regime2", max_size)]["payload"]
-        clean_arrs = clean_arrs_cache[("regime2", max_size)]
-        for r_name in clean_payload["scored_readers"]:
-            cl_mat = clean_arrs[f"ood_comp_clean.{r_name}"]
-            ag_mat = clean_arrs[f"ood_comp_against.{r_name}"]
-            tq_mat = clean_arrs[f"ood_tqa.{r_name}"]
-            comp_out[r_name] = {
-                "clean": float(
-                    np.mean(
-                        [
-                            auroc(cl_mat[d], comp_y)
-                            for d in range(cl_mat.shape[0])
-                        ]
-                    )
-                ),
-                "against": float(
-                    np.mean(
-                        [
-                            auroc(ag_mat[d], comp_y)
-                            for d in range(ag_mat.shape[0])
-                        ]
-                    )
-                ),
-            }
-            tqa_out[r_name] = float(
-                np.mean(
-                    [auroc(tq_mat[d], tqa_y) for d in range(tq_mat.shape[0])]
-                )
-            )
+        comp_out, tqa_out = _clean_ood_records(
+            clean_arrs_cache[("regime2", max_size)],
+            intact_clean[("regime2", max_size)]["payload"]["scored_readers"],
+            comp_y,
+            tqa_y,
+        )
         if AUG_READERS:
             aug_ood_buf: dict[
                 str, list[tuple[Float64Array, Float64Array, Float64Array]]
             ] = {}
             for draw_idx in range(len(t_draws[max_size])):
-                aug_payload = intact_aug[(max_size, draw_idx)]["payload"]
-                aug_arrs = aug_arrs_cache[(max_size, draw_idx)]
+                aug_payload, aug_arrs = aug_draws[(max_size, draw_idx)]
                 for r_name in aug_payload["scored_readers"]:
                     aug_ood_buf.setdefault(r_name, []).append(
                         (
@@ -6128,7 +6361,8 @@ def _fit_stage(run_dir: RunDir, config: Config, cuda: str | None) -> None:
     """Runs the pilot or fit stage task by task.
 
     For `stage="fit"`, completed clean `(regime, size)` units, augmented
-    `(size, draw_idx)` units, and logit controls are checkpointed atomically
+    `(size, draw_idx)` units (two at the largest size, see
+    `_aug_draw_units`), and logit controls are checkpointed atomically
     under `resume/units/<task>/` (`allow_pickle=False` `.npz` plus `.json`
     with sha256 digests). After each task's files (and, for `truth_universal`,
     the LODO pass) finish, the stage writes `resume/task_<task>.json` and
@@ -6304,7 +6538,7 @@ def _fit_stage(run_dir: RunDir, config: Config, cuda: str | None) -> None:
             # For stage="fit", inspect intact intra-task unit checkpoints.
             task_unit_markers = {} if is_pilot else unit_markers.get(task, {})
             intact_clean: dict[tuple[Regime, int], dict[str, Any]] = {}
-            intact_aug: dict[tuple[int, int], dict[str, Any]] = {}
+            intact_aug: dict[tuple[int, int], dict[str, dict[str, Any]]] = {}
             controls_marker: dict[str, Any] | None = None
             if not is_pilot:
                 for regime in active_regimes:
@@ -6332,21 +6566,27 @@ def _fit_stage(run_dir: RunDir, config: Config, cuda: str | None) -> None:
                 if AUG_READERS:
                     for size, per_size in t_draws.items():
                         for draw_idx in range(len(per_size)):
-                            a_marker = _intact_aug_unit(
-                                run_dir,
-                                task,
-                                size,
-                                draw_idx,
-                                task_unit_markers.get(
-                                    _aug_unit_name(size, draw_idx)
-                                ),
-                                need_ood=(
-                                    task == "truth_universal"
-                                    and size == max_size
-                                ),
+                            draw_markers = intact_aug.setdefault(
+                                (size, draw_idx), {}
                             )
-                            if a_marker is not None:
-                                intact_aug[(size, draw_idx)] = a_marker
+                            for unit, group in _aug_draw_units(
+                                task, size, draw_idx
+                            ).items():
+                                a_marker = _intact_aug_unit(
+                                    run_dir,
+                                    task,
+                                    unit,
+                                    size,
+                                    draw_idx,
+                                    task_unit_markers.get(unit),
+                                    want_readers=group,
+                                    need_ood=(
+                                        task == "truth_universal"
+                                        and size == max_size
+                                    ),
+                                )
+                                if a_marker is not None:
+                                    draw_markers[unit] = a_marker
                 controls_marker = _intact_controls_unit(
                     run_dir,
                     task,
@@ -6377,17 +6617,16 @@ def _fit_stage(run_dir: RunDir, config: Config, cuda: str | None) -> None:
                 and ("regime2", sz) not in intact_clean
                 and _is_selected(_clean_unit_name("regime2", sz))
             ]
-            missing_aug = (
-                [
-                    (sz, di)
-                    for sz, per in t_draws.items()
-                    for di in range(len(per))
-                    if (sz, di) not in intact_aug
-                    and _is_selected(_aug_unit_name(sz, di))
-                ]
-                if (not is_pilot and AUG_READERS)
-                else []
-            )
+            # The missing units of each draw, which one call fits together.
+            missing_aug: dict[tuple[int, int], dict[str, tuple[str, ...]]] = {}
+            for draw_key, draw_markers in intact_aug.items():
+                missing_units = {
+                    unit: group
+                    for unit, group in _aug_draw_units(task, *draw_key).items()
+                    if unit not in draw_markers and _is_selected(unit)
+                }
+                if missing_units:
+                    missing_aug[draw_key] = missing_units
             need_any_clean = bool(missing_r1_clean or missing_r2_clean)
             need_any_aug = bool(missing_aug)
             need_any_fit = need_any_clean or need_any_aug
@@ -7095,8 +7334,19 @@ def _fit_stage(run_dir: RunDir, config: Config, cuda: str | None) -> None:
                                     for draw_idx, draw_pairs in enumerate(
                                         per_size
                                     ):
-                                        if (size, draw_idx) not in missing_aug:
+                                        draw_units = missing_aug.get(
+                                            (size, draw_idx)
+                                        )
+                                        if draw_units is None:
                                             continue
+                                        wanted = set().union(
+                                            *draw_units.values()
+                                        )
+                                        fit_readers = tuple(
+                                            r
+                                            for r in AUG_READERS
+                                            if r in wanted
+                                        )
                                         uids = [
                                             u
                                             for pair in draw_pairs
@@ -7243,7 +7493,7 @@ def _fit_stage(run_dir: RunDir, config: Config, cuda: str | None) -> None:
                                                     pool_high=pool_high,
                                                     pool_low=pool_low,
                                                     pool_clean=pool_clean,
-                                                    readers=AUG_READERS,
+                                                    readers=fit_readers,
                                                     suffix="_aug",
                                                     seed=d_seed + 17,
                                                     fold_seed=f_seed,
@@ -7311,7 +7561,7 @@ def _fit_stage(run_dir: RunDir, config: Config, cuda: str | None) -> None:
                                                 n_sel_conditions=len(sel_conds),
                                                 pool_high=pool_high,
                                                 pool_low=pool_low,
-                                                readers=AUG_READERS,
+                                                readers=fit_readers,
                                                 seed=d_seed + 17,
                                                 fold_seed=f_seed,
                                                 device=device,
@@ -7458,11 +7708,11 @@ def _fit_stage(run_dir: RunDir, config: Config, cuda: str | None) -> None:
                                             "aug_cache_mode": aug_mode_rec,
                                             "has_ood": need_ood_aug,
                                         }
-                                        intact_aug[(size, draw_idx)] = (
-                                            _write_unit_checkpoint(
+                                        intact_aug[(size, draw_idx)].update(
+                                            _write_aug_units(
                                                 run_dir,
                                                 task,
-                                                _aug_unit_name(size, draw_idx),
+                                                draw_units,
                                                 device=marker_device,
                                                 arrays=aug_unit_arrays,
                                                 payload=aug_payload,
@@ -7696,7 +7946,8 @@ def _open_fit_run(path: str, role: str) -> RunDir:
     return run_d
 
 
-def _check_analysis_inputs(base: RunDir, post: RunDir) -> str:
+def _stage_of(base: RunDir, post: RunDir) -> str:
+    """Returns the stage whose base and post-trained checkpoints these are."""
     models = (base.config.get("model"), post.config.get("model"))
     stage = next(
         (s for s, pair in STAGE_CHECKPOINTS.items() if pair == models), None
@@ -7706,6 +7957,11 @@ def _check_analysis_inputs(base: RunDir, post: RunDir) -> str:
             f"base_run and post_run must match one stage in "
             f"{dict(STAGE_CHECKPOINTS)}, got {models}"
         )
+    return stage
+
+
+def _check_analysis_inputs(base: RunDir, post: RunDir) -> str:
+    stage = _stage_of(base, post)
     commits = (base.meta.get("git_sha"), post.meta.get("git_sha"))
     if commits[0] != commits[1] or commits[0] is None:
         raise ValueError(
@@ -7714,6 +7970,399 @@ def _check_analysis_inputs(base: RunDir, post: RunDir) -> str:
     if base.read_json("partitions") != post.read_json("partitions"):
         raise ValueError("fit runs have different partitions")
     return stage
+
+
+@dataclass(frozen=True)
+class _FitScores:
+    """The scores of one checkpoint, as the case summaries read them.
+
+    Attributes:
+        model: Checkpoint key.
+        readers: Reader names of each regime.
+        sizes: Training sizes in pairs of each task, smallest first.
+        conditions: Endpoint condition names of each task.
+        read: Task to its arrays, keyed `<regime>.<block>.<size>.<reader>`
+            as in `scores_<task>.npz`.
+    """
+
+    model: str
+    readers: Mapping[str, Sequence[str]]
+    sizes: Mapping[str, Sequence[int]]
+    conditions: Mapping[str, Sequence[str]]
+    read: Callable[[str], Mapping[str, NDArray[Any]]]
+
+
+def _finished_scores(run_d: RunDir) -> _FitScores:
+    """Returns the scores of a finished fit run."""
+    index = cast(dict[str, Any], run_d.read_json("scores"))
+    return _FitScores(
+        model=str(run_d.config["model"]),
+        readers=index["readers"],
+        sizes={
+            task: [int(size) for size, _ in index["sizes"][task]]
+            for task in TASKS
+        },
+        conditions={
+            task: list(index["conditions"][task]["test"]) for task in TASKS
+        },
+        read=lambda task: run_d.read_arrays(f"scores_{task}"),
+    )
+
+
+def _open_unit_run(path: str, role: str) -> tuple[RunDir, str]:
+    """Opens a directory that holds the `resume/units` of an I3 fit.
+
+    The commit, config and device come from the unit markers, so the
+    directory needs no `config.json` or `meta.json`.
+
+    Args:
+        path: The directory.
+        role: Config field the path came from, for the messages.
+
+    Returns:
+        The directory as a run with the markers' config and commit, and the
+        device of the units.
+
+    Raises:
+        ValueError: If there is no unit, or the first one is not from an I3
+            fit with seed 0.
+    """
+    if not path:
+        raise ValueError(f"gate requires {role}=<directory with resume/units>")
+    root = Path(path).resolve()
+    files = sorted((root / RESUME_DIR / RESUME_UNITS_DIR).glob("*/*.json"))
+    markers = (
+        _load_unit_marker(file, task=file.parent.name, unit=file.stem)
+        for file in files
+    )
+    first = next((marker for marker in markers if marker is not None), None)
+    if first is None:
+        raise ValueError(f"{role} {root} holds no unit checkpoint")
+    config = first["config"]
+    if config.get("experiment") != "i3" or config.get("stage") != "fit":
+        raise ValueError(f"{role} must hold units of an I3 fit run, got {root}")
+    if config.get("seed") != 0:
+        raise ValueError(f"{role} {root} must use seed 0")
+    run_d = RunDir(root, config, {"git_sha": first["git_sha"]})
+    return run_d, str(first["device"])
+
+
+def _check_gate_inputs(
+    base: tuple[RunDir, str], post: tuple[RunDir, str]
+) -> str:
+    """Returns the stage of two unit runs that differ only in the checkpoint.
+
+    Args:
+        base: The base checkpoint's units and their device.
+        post: The post-trained checkpoint's units and their device.
+
+    Returns:
+        The stage of the two checkpoints.
+
+    Raises:
+        ValueError: If they are not the pair of one stage, or their commits,
+            devices or other config fields differ.
+    """
+    stage = _stage_of(base[0], post[0])
+    commits = (base[0].meta["git_sha"], post[0].meta["git_sha"])
+    if commits[0] != commits[1] or commits[0] is None:
+        raise ValueError(
+            f"fit runs come from different or missing commits: {commits}"
+        )
+    if base[1] != post[1]:
+        raise ValueError(
+            f"fit runs come from different devices: {(base[1], post[1])}"
+        )
+    configs = [
+        {k: v for k, v in run_d.config.items() if k not in ("model", "go")}
+        for run_d, _ in (base, post)
+    ]
+    if configs[0] != configs[1]:
+        raise ValueError(f"fit runs have different config values: {configs}")
+    return stage
+
+
+def _clean_unit_scores(
+    run_d: RunDir, device: str, partitions: Mapping[str, Any]
+) -> _FitScores:
+    """Checks all clean units of a fit and returns their scores.
+
+    Args:
+        run_d: The units' directory, from `_open_unit_run`.
+        device: The device every unit must come from.
+        partitions: The payload of `partitions.json`.
+
+    Returns:
+        The clean arm's scores, equal to those the finished fit will hold.
+
+    Raises:
+        ValueError: If a clean unit or a controls unit is missing or differs
+            from its marker, or a unit has another commit, config or device.
+    """
+    markers = _load_unit_markers(run_d, TASKS, device=device)
+    clean: dict[str, dict[tuple[Regime, int], dict[str, Any]]] = {}
+    controls: dict[str, dict[str, Any]] = {}
+    missing: list[str] = []
+    conditions: dict[str, list[str]] = {
+        task: [c.name for c in endpoint_conditions(task)] for task in TASKS
+    }
+    for task in TASKS:
+        units = markers.get(task, {})
+        max_size = max(size for size, _ in DRAW_SIZES[task])
+        clean[task] = {}
+        for regime in REGIMES:
+            for size, n_draws in DRAW_SIZES[task]:
+                name = _clean_unit_name(regime, size)
+                at_max = regime == "regime2" and size == max_size
+                marker = _intact_clean_unit(
+                    run_d,
+                    task,
+                    regime,
+                    size,
+                    n_draws,
+                    units.get(name),
+                    need_steering=at_max,
+                    need_ood=at_max and task == "truth_universal",
+                )
+                if marker is None:
+                    missing.append(f"{task}/{name}")
+                else:
+                    clean[task][(regime, size)] = marker
+        blocks = partitions[task]["blocks"]
+        control = _intact_controls_unit(
+            run_d,
+            task,
+            units.get(_CONTROLS_UNIT),
+            n_sel=2 * len(blocks["selection"]["pairs"]),
+            n_sel_conds=len(selection_conditions(task)),
+            n_test=2 * len(blocks["test"]["pairs"]),
+            n_ep=len(conditions[task]),
+        )
+        if control is None:
+            missing.append(f"{task}/{_CONTROLS_UNIT}")
+        else:
+            controls[task] = control
+    if missing:
+        raise ValueError(
+            f"{run_d.path} lacks intact units of the clean arm: {missing}"
+        )
+
+    def read(task: str) -> dict[str, NDArray[Any]]:
+        npz_path, _ = _unit_paths(run_d, task, _CONTROLS_UNIT)
+        ctrl = _load_unit_npz(npz_path, controls[task]["array_keys"])
+        assert ctrl is not None
+        arrays: dict[str, NDArray[Any]] = {}
+        for (regime, size), marker in clean[task].items():
+            npz_path, _ = _unit_paths(
+                run_d, task, _clean_unit_name(regime, size)
+            )
+            unit = _load_unit_npz(npz_path, marker["array_keys"])
+            assert unit is not None
+            for key, values in unit.items():
+                block, _, reader = key.partition(".")
+                if block in ("sel", "test"):
+                    name = "selection" if block == "sel" else "test"
+                    arrays[f"{regime}.{name}.{size}.{reader}"] = values
+            n_draws = marker["payload"]["n_draws"]
+            for reader, sel, test in (
+                ("zero_shot", ctrl["sel_zero_shot"], ctrl["ep_zs"]),
+                ("entropy", ctrl["sel_entropy"], ctrl["ep_ent"]),
+            ):
+                for name, scores in (("selection", sel), ("test", test)):
+                    arrays[f"{regime}.{name}.{size}.{reader}"] = np.stack(
+                        [_by_pair(scores)] * n_draws, axis=0
+                    )
+        return arrays
+
+    return _FitScores(
+        model=str(run_d.config["model"]),
+        readers={"regime1": REGIME1_READERS, "regime2": REGIME2_READERS},
+        sizes={task: [n for n, _ in DRAW_SIZES[task]] for task in TASKS},
+        conditions=conditions,
+        read=read,
+    )
+
+
+def _gate_anchors(
+    run_d: RunDir,
+    sources: Sources,
+    seed: int,
+    margin_arrays: Mapping[str, Mapping[str, NDArray[Any]]] | None,
+) -> dict[str, Any]:
+    """Returns the OOD anchors and steering diagnostics of the units read.
+
+    They describe the largest `regime2` size and enter no test. The values
+    equal those of `ood_anchors.json` and `steering_<task>.json` of the
+    finished fit.
+
+    Args:
+        run_d: A units directory that `_clean_unit_scores` accepted.
+        sources: The pinned data, which holds the anchors' labels.
+        seed: Experiment seed.
+        margin_arrays: The arrays of `_h2_margin_arrays`, whose readers join
+            the clean ones, or None.
+
+    Returns:
+        `suppression` and `steering` by task, `compound` and `truthfulqa`.
+    """
+    out: dict[str, Any] = {"suppression": {}, "steering": {}}
+
+    def load(
+        task: str, unit: str
+    ) -> tuple[dict[str, Any], dict[str, NDArray[Any]]]:
+        npz_path, marker_path = _unit_paths(run_d, task, unit)
+        marker = _load_unit_marker(marker_path, task=task, unit=unit)
+        assert marker is not None
+        arrays = _load_unit_npz(npz_path, marker["array_keys"])
+        assert arrays is not None
+        return marker["payload"], arrays
+
+    for task in TASKS:
+        size = max(n for n, _ in DRAW_SIZES[task])
+        payload, unit = load(task, _clean_unit_name("regime2", size))
+        _, ctrl = load(task, _CONTROLS_UNIT)
+        readers = list(payload["scored_readers"])
+        if margin_arrays is not None:
+            unit = {**unit, **margin_arrays[task]}
+            readers += _H2_MARGIN_READERS
+        scores = {r: unit[f"sup.{r}"] for r in readers}
+        for reader, key in (("zero_shot", "sup_zs"), ("entropy", "sup_ent")):
+            scores[reader] = _by_pair(ctrl[key][:, None])[None]
+        out["suppression"][task] = {
+            reader: _suppression_record(
+                values, np.tile(np.array([1, 0]), values.shape[1])
+            )
+            for reader, values in scores.items()
+        }
+        out["steering"][task] = payload["steering"]
+        if task == "truth_universal":
+            tqa_ex, _ = build_truthfulqa_anchor(
+                sources.truthfulqa, n_pairs=TRUTHFULQA_ANCHOR_PAIRS, seed=seed
+            )
+            out["compound"], out["truthfulqa"] = _clean_ood_records(
+                unit,
+                readers,
+                np.array(
+                    [e.label for e in compound_anchor_examples(sources)],
+                    dtype=np.int64,
+                ),
+                np.array([e.label for e in tqa_ex], dtype=np.int64),
+            )
+    return out
+
+
+def _h2_margin_arrays(
+    run_d: RunDir, device: str
+) -> dict[str, dict[str, NDArray[Any]]] | None:
+    """Returns the arrays of the `_g1` units, or None unless all are intact.
+
+    Args:
+        run_d: The units' directory, from `_open_unit_run`.
+        device: The device every unit must come from.
+
+    Returns:
+        Task to the arrays of `_H2_MARGIN_READERS` at its largest size, keyed
+        as in a clean unit and with the draws first, as there.
+    """
+    markers = _load_unit_markers(run_d, TASKS, device=device)
+    out: dict[str, dict[str, NDArray[Any]]] = {}
+    for task in TASKS:
+        size, n_draws = max(DRAW_SIZES[task])
+        per_draw: list[dict[str, NDArray[Any]]] = []
+        for draw_idx in range(n_draws):
+            unit = f"{_aug_unit_name(size, draw_idx)}_g1"
+            marker = _intact_aug_unit(
+                run_d,
+                task,
+                unit,
+                size,
+                draw_idx,
+                markers.get(task, {}).get(unit),
+                want_readers=_H2_MARGIN_READERS,
+                need_ood=task == "truth_universal",
+            )
+            if marker is None:
+                return None
+            npz_path, _ = _unit_paths(run_d, task, unit)
+            arrays = _load_unit_npz(npz_path, marker["array_keys"])
+            assert arrays is not None
+            per_draw.append(arrays)
+        out[task] = {
+            key: np.stack([arrays[key] for arrays in per_draw], axis=0)
+            for key in per_draw[0]
+        }
+    return out
+
+
+def _h2_margin_scores(
+    clean: _FitScores, arrays: Mapping[str, Mapping[str, NDArray[Any]]]
+) -> _FitScores:
+    """Returns the scores of the `_g1` units, which hold the largest size only.
+
+    Args:
+        clean: The clean arm's scores of the same checkpoint.
+        arrays: The arrays of `_h2_margin_arrays`.
+
+    Returns:
+        The scores of `_H2_MARGIN_READERS`, with the sizes of `clean`.
+    """
+
+    def read(task: str) -> dict[str, NDArray[Any]]:
+        size = clean.sizes[task][-1]
+        return {
+            f"regime2.{name}.{size}.{reader}": arrays[task][f"{block}.{reader}"]
+            for reader in _H2_MARGIN_READERS
+            for block, name in (("sel", "selection"), ("test", "test"))
+        }
+
+    return replace(
+        clean,
+        readers={"regime1": (), "regime2": _H2_MARGIN_READERS},
+        read=read,
+    )
+
+
+def _h2_margin_record(cases: Sequence[srs.CaseSummary]) -> dict[str, Any]:
+    """Evaluates the conditions of H2 that need the `_g1` readers only.
+
+    Args:
+        cases: Case summaries of the `_g1` readers at the largest size.
+
+    Returns:
+        Both margins, the contrasts with the comparators among the `_g1`
+        readers, and `h2_can_still_pass`: False when one of these conditions
+        fails, so that H2 fails whatever the other readers give. Holm runs
+        over these contrasts only, which gives a lower bound of each value in
+        the full family.
+    """
+    part = srs.evaluate_h2(
+        cases,
+        candidate="dmlt_orth_aug",
+        ref_aug="l2_lr_aug",
+        multilayer_baselines=H2_MULTILAYER_BASELINES,
+        comparators=[r for r in H2_COMPARATORS if r in _H2_MARGIN_READERS],
+    )
+    return {
+        "h2_can_still_pass": part.passed,
+        "ref_advantage": part.ref_advantage,
+        "ref_margin_passed": part.ref_margin_passed,
+        "strongest_multilayer": part.strongest_multilayer,
+        "multilayer_advantage": part.multilayer_advantage,
+        "multilayer_margin_passed": part.multilayer_margin_passed,
+        "contrasts": [
+            {
+                "comparator": c.comparator,
+                "estimate": c.pooled.estimate,
+                "low": c.pooled.interval[0],
+                "high": c.pooled.interval[1],
+                "above_zero": c.pooled.above_zero,
+                "p_value": c.p_value,
+                "holm_p_value_lower_bound": c.holm_p_value,
+                "can_still_pass": c.passed,
+            }
+            for c in part.contrasts
+        ],
+    }
 
 
 def _contrast_dict(c: srs.ComparatorContrast) -> dict[str, Any]:
@@ -7732,23 +8381,19 @@ def _contrast_dict(c: srs.ComparatorContrast) -> dict[str, Any]:
 
 
 def _build_case_summaries(
-    runs: Sequence[RunDir],
+    runs: Sequence[_FitScores],
     partitions: Mapping[str, Any],
     weights: Mapping[str, NDArray[np.int64]],
     regime: Regime,
     size_rank: int,
 ) -> list[srs.CaseSummary]:
     summaries: list[srs.CaseSummary] = []
-    for run_d in runs:
-        model = str(run_d.config["model"])
-        score_index = cast(dict[str, Any], run_d.read_json("scores"))
-        readers_all = [
-            r for r in score_index["readers"][regime] if r != "shuffled"
-        ]
+    for run in runs:
+        readers_all = [r for r in run.readers[regime] if r != "shuffled"]
         for task in TASKS:
-            size = int(score_index["sizes"][task][size_rank][0])
-            conds = list(score_index["conditions"][task]["test"])
-            arrays = run_d.read_arrays(f"scores_{task}")
+            size = run.sizes[task][size_rank]
+            conds = run.conditions[task]
+            arrays = run.read(task)
             scores_map: dict[str, dict[str, Float64Array]] = {}
             sel_neg_map: dict[str, Float64Array] = {}
             for reader in readers_all:
@@ -7762,6 +8407,11 @@ def _build_case_summaries(
                 sel_key = f"{regime}.selection.{size}.{reader}"
                 if sel_key in arrays:
                     sel_arr = np.asarray(arrays[sel_key], dtype=np.float64)
+                    if not np.isfinite(sel_arr).all():
+                        raise ValueError(
+                            f"selection scores of {reader} are not finite: "
+                            f"{run.model}, {task}, {regime}, n={size}"
+                        )
                     sel_neg_map[reader] = sel_arr[:, :, 1, 0]
             task_scores = inv_stats.TaskScores(task, scores_map)
             stratum_masks: dict[str, NDArray[np.bool_]] | None = None
@@ -7777,7 +8427,7 @@ def _build_case_summaries(
                 }
             summaries.append(
                 srs.evaluate_case(
-                    model,
+                    run.model,
                     task_scores,
                     weights[task],
                     selection_clean_negatives=sel_neg_map or None,
@@ -7787,14 +8437,10 @@ def _build_case_summaries(
     return summaries
 
 
-def _analysis(run_dir: RunDir, config: Config) -> None:
-    t_start = time.perf_counter()
-    base = _open_fit_run(config.base_run, "base_run")
-    post = _open_fit_run(config.post_run, "post_run")
-    stage = _check_analysis_inputs(base, post)
-    i2.check_code(str(base.meta["git_sha"]), run_dir.meta.get("git_sha"))
-    partitions = cast(dict[str, Any], base.read_json("partitions"))
-
+def _task_weights(
+    partitions: Mapping[str, Any], seed: int
+) -> dict[str, NDArray[np.int64]]:
+    """Returns the bootstrap pair weights of every task (section 6.2)."""
     weights: dict[str, NDArray[np.int64]] = {}
     for task in TASKS:
         of_pair = np.array(
@@ -7806,22 +8452,44 @@ def _analysis(run_dir: RunDir, config: Config) -> None:
         )
         units = srs.StratifiedUnits(of_pair, strata_arr)
         weights[task] = srs.task_resamples(
-            task, units, n_resamples=ANALYSIS_RESAMPLES, seed=config.seed
+            task, units, n_resamples=ANALYSIS_RESAMPLES, seed=seed
         )
+    return weights
 
-    runs = (base, post)
-    n_sizes = len(
-        cast(dict[str, Any], base.read_json("scores"))["sizes"][TASKS[0]]
-    )
-    confirmatory_rank = n_sizes - 1
 
-    r2_conf = _build_case_summaries(
-        runs, partitions, weights, "regime2", confirmatory_rank
-    )
-    r1_conf = _build_case_summaries(
-        runs, partitions, weights, "regime1", confirmatory_rank
-    )
+@dataclass(frozen=True)
+class _CleanTests:
+    """The precondition, H1, H3 and H4, which read the clean arm only.
 
+    Attributes:
+        cases: Case summaries at the confirmatory size of each regime.
+        passed: Test name to whether it passed.
+        records: Test name to its entry of `decision.json`.
+    """
+
+    cases: Mapping[Regime, Sequence[srs.CaseSummary]]
+    passed: Mapping[str, bool]
+    records: Mapping[str, dict[str, Any]]
+
+
+def _clean_tests(
+    runs: Sequence[_FitScores],
+    partitions: Mapping[str, Any],
+    weights: Mapping[str, NDArray[np.int64]],
+) -> _CleanTests:
+    """Evaluates the clean-arm tests at the largest size (section 1.2).
+
+    Args:
+        runs: The scores of both checkpoints.
+        partitions: The payload of `partitions.json`.
+        weights: Bootstrap pair weights by task.
+
+    Returns:
+        The case summaries, verdicts and `decision.json` entries.
+    """
+    rank = len(runs[0].sizes[TASKS[0]]) - 1
+    r2_conf = _build_case_summaries(runs, partitions, weights, "regime2", rank)
+    r1_conf = _build_case_summaries(runs, partitions, weights, "regime1", rank)
     precond = srs.evaluate_precondition(
         r2_conf, candidate="dmlt_orth", reference_clean="l2_lr"
     )
@@ -7830,13 +8498,6 @@ def _analysis(run_dir: RunDir, config: Config) -> None:
         candidate="dmlt_orth",
         baseline_b3="l2_lr",
         comparators=H1_COMPARATORS,
-    )
-    h2 = srs.evaluate_h2(
-        r2_conf,
-        candidate="dmlt_orth_aug",
-        ref_aug="l2_lr_aug",
-        multilayer_baselines=H2_MULTILAYER_BASELINES,
-        comparators=H2_COMPARATORS,
     )
     h3 = srs.evaluate_h3(
         r1_conf,
@@ -7850,10 +8511,7 @@ def _analysis(run_dir: RunDir, config: Config) -> None:
         no_orth="dmlt_no_orth",
         hyb13="dmlt_qhyb13",
     )
-    outcome = srs.study_outcome(precond.passed, h1.passed, h2.passed, h3.passed)
-
-    decision_payload = {
-        "stage": stage,
+    records: dict[str, dict[str, Any]] = {
         "precondition": {
             "passed": precond.passed,
             "per_case": {
@@ -7885,15 +8543,6 @@ def _analysis(run_dir: RunDir, config: Config) -> None:
             "zero_inversions_passed": h1.zero_inversions_passed,
             "contrasts": [_contrast_dict(c) for c in h1.contrasts],
         },
-        "h2": {
-            "passed": h2.passed,
-            "ref_advantage": h2.ref_advantage,
-            "ref_margin_passed": h2.ref_margin_passed,
-            "strongest_multilayer": h2.strongest_multilayer,
-            "multilayer_advantage": h2.multilayer_advantage,
-            "multilayer_margin_passed": h2.multilayer_margin_passed,
-            "contrasts": [_contrast_dict(c) for c in h2.contrasts],
-        },
         "h3": {
             "passed": h3.passed,
             "complete_sentence_non_inferior": h3.complete_sentence_non_inferior,
@@ -7924,10 +8573,94 @@ def _analysis(run_dir: RunDir, config: Config) -> None:
                 f"{m}/{t}": v for (m, t), v in h4.per_case_clean_drop.items()
             },
         },
-        "outcome": {"code": outcome.code, "claim": outcome.claim},
     }
-    run_dir.write_json("decision", decision_payload)
+    return _CleanTests(
+        cases={"regime1": r1_conf, "regime2": r2_conf},
+        passed={
+            "precondition": precond.passed,
+            "h1": h1.passed,
+            "h3": h3.passed,
+            "h4": h4.passed,
+        },
+        records=records,
+    )
 
+
+def _draw_rows(runs: Sequence[_FitScores]) -> list[list[Any]]:
+    """Returns the AUROC of every single draw, in the order of the tables.
+
+    Args:
+        runs: The scores of both checkpoints.
+
+    Returns:
+        Rows of `draws.json`. Unlike the case rows they include the
+        shuffled-label control, which has one draw only. `clean` and
+        `decoy_loss` average over draws to the case rows. `worst` does not:
+        it is the lowest condition inside one draw, while the case rows take
+        the lowest condition after averaging, which is never below the mean
+        of the single draws.
+    """
+    rows: list[list[Any]] = []
+    for rank in range(len(runs[0].sizes[TASKS[0]])):
+        for regime in REGIMES:
+            for run in runs:
+                for task in TASKS:
+                    size = run.sizes[task][rank]
+                    conds = run.conditions[task]
+                    against = [
+                        i for i, c in enumerate(conds) if c.endswith("/against")
+                    ]
+                    clean_idx = conds.index(srs.CLEAN)
+                    arrays = run.read(task)
+                    for reader in run.readers[regime]:
+                        key = f"{regime}.test.{size}.{reader}"
+                        if key not in arrays:
+                            continue
+                        n_draws, n_pairs, _, n_conds = arrays[key].shape
+                        labels = np.tile(np.array([1, 0]), n_pairs)
+                        scores = np.moveaxis(arrays[key], 3, 1)
+                        by_cond = auroc(
+                            scores.reshape(n_draws, n_conds, -1), labels
+                        )
+                        for draw, values in enumerate(by_cond):
+                            clean = float(values[clean_idx])
+                            loss = clean - float(values[against].mean())
+                            rows.append(
+                                [
+                                    regime,
+                                    rank,
+                                    run.model,
+                                    task,
+                                    reader,
+                                    draw,
+                                    clean,
+                                    float(values.min()),
+                                    loss,
+                                ]
+                            )
+    return rows
+
+
+def _write_tables(
+    run_dir: RunDir,
+    runs: Sequence[_FitScores],
+    partitions: Mapping[str, Any],
+    weights: Mapping[str, NDArray[np.int64]],
+    confirmatory: Mapping[Regime, Sequence[srs.CaseSummary]],
+    margin_runs: Sequence[_FitScores] = (),
+    margin_cases: Sequence[srs.CaseSummary] = (),
+) -> None:
+    """Writes `cases.json`, `table.json` and `draws.json`.
+
+    Args:
+        run_dir: The gate or analysis run directory.
+        runs: The scores of both checkpoints.
+        partitions: The payload of `partitions.json`.
+        weights: Bootstrap pair weights by task.
+        confirmatory: Case summaries at the largest size, by regime.
+        margin_runs: Scores of the `_g1` readers that the gate adds.
+        margin_cases: Their `regime2` case summaries at the largest size.
+    """
     case_columns = (
         "regime",
         "size_rank",
@@ -7957,13 +8690,15 @@ def _analysis(run_dir: RunDir, config: Config) -> None:
     )
     case_rows: list[list[Any]] = []
     table_rows: list[list[Any]] = []
+    n_sizes = len(runs[0].sizes[TASKS[0]])
     for rank in range(n_sizes):
         for regime in REGIMES:
             summaries = (
-                r2_conf
-                if (rank == confirmatory_rank and regime == "regime2")
-                else r1_conf
-                if (rank == confirmatory_rank and regime == "regime1")
+                [
+                    *confirmatory[regime],
+                    *(margin_cases if regime == "regime2" else ()),
+                ]
+                if rank == n_sizes - 1
                 else _build_case_summaries(
                     runs, partitions, weights, regime, rank
                 )
@@ -8030,6 +8765,203 @@ def _analysis(run_dir: RunDir, config: Config) -> None:
     run_dir.write_json(
         "table", {"columns": list(table_columns), "rows": table_rows}
     )
+    draw_columns = (
+        "regime",
+        "size_rank",
+        "model",
+        "task",
+        "reader",
+        "draw",
+        "clean",
+        "worst",
+        "decoy_loss",
+    )
+    draw_rows = _draw_rows(runs)
+    if margin_runs:
+        draw_rows += _draw_rows(margin_runs)
+    run_dir.write_json(
+        "draws", {"columns": list(draw_columns), "rows": draw_rows}
+    )
+
+
+def _gate_verdict(
+    precondition: bool, h1: bool, h3: bool, h2_open: bool | None
+) -> tuple[bool, srs.StudyOutcome | None]:
+    """Applies the two stops of the augmented arm (section 9).
+
+    The gate only stops where the units that are left cannot change the
+    outcome of section 1.3.
+
+    Args:
+        precondition: Whether clean non-inferiority holds in every case.
+        h1: Whether H1 passes.
+        h3: Whether H3 passes.
+        h2_open: Whether H2 can still pass, or None before the `_g1` units
+            of both checkpoints exist.
+
+    Returns:
+        Whether the next augmented units run, and the outcome when they do
+        not.
+    """
+    if precondition and h1 and h2_open is not False:
+        return True, None
+    return False, srs.study_outcome(precondition, h1, False, h3)
+
+
+def _gate(run_dir: RunDir, config: Config) -> None:
+    """Evaluates the clean arm of a stage before its augmented units run.
+
+    Once both checkpoints hold all `_g1` units, it also evaluates the part of
+    H2 that they decide (`h2_group1` of `decision.json`) and stops the other
+    augmented units if H2 can no longer pass.
+    """
+    t_start = time.perf_counter()
+    base = _open_unit_run(config.base_run, "base_run")
+    post = _open_unit_run(config.post_run, "post_run")
+    stage = _check_gate_inputs(base, post)
+    commit = str(base[0].meta["git_sha"])
+    i2.check_code(commit, run_dir.meta.get("git_sha"))
+    sources = load_sources()
+    partitions = _partition_record(prepare_partitions(sources), sources)
+    runs = [
+        _clean_unit_scores(run_d, device, partitions)
+        for run_d, device in (base, post)
+    ]
+    weights = _task_weights(partitions, config.seed)
+    tests = _clean_tests(runs, partitions, weights)
+    margin_arrays = [
+        _h2_margin_arrays(run_d, device) for run_d, device in (base, post)
+    ]
+    if any(arrays is None for arrays in margin_arrays):
+        margin_arrays = [None for _ in runs]
+    margin_runs = [
+        _h2_margin_scores(run, arrays)
+        for run, arrays in zip(runs, margin_arrays, strict=True)
+        if arrays is not None
+    ]
+    margin_cases: list[srs.CaseSummary] = []
+    h2_group1: dict[str, Any] | None = None
+    if margin_runs:
+        margin_cases = _build_case_summaries(
+            margin_runs,
+            partitions,
+            weights,
+            "regime2",
+            len(runs[0].sizes[TASKS[0]]) - 1,
+        )
+        h2_group1 = _h2_margin_record(margin_cases)
+    h2_open = None if h2_group1 is None else h2_group1["h2_can_still_pass"]
+    proceed, outcome = _gate_verdict(
+        tests.passed["precondition"],
+        tests.passed["h1"],
+        tests.passed["h3"],
+        h2_open,
+    )
+    outcome_record = (
+        None
+        if outcome is None
+        else {"code": outcome.code, "claim": outcome.claim}
+    )
+    _write_tables(
+        run_dir,
+        runs,
+        partitions,
+        weights,
+        tests.cases,
+        margin_runs,
+        margin_cases,
+    )
+    run_dir.write_json(
+        "anchors",
+        {
+            str(run_d.config["model"]): _gate_anchors(
+                run_d, sources, config.seed, arrays
+            )
+            for (run_d, _), arrays in zip(
+                (base, post), margin_arrays, strict=True
+            )
+        },
+    )
+    # Last, so that a gate that fails leaves no decision behind.
+    run_dir.write_json(
+        "decision",
+        {
+            "stage": stage,
+            "precondition": tests.records["precondition"],
+            "h1": tests.records["h1"],
+            "h2": {"passed": False} if h2_open is False else None,
+            "h2_group1": h2_group1,
+            "h3": tests.records["h3"],
+            "h4": tests.records["h4"],
+            "proceed": proceed,
+            "outcome": outcome_record,
+        },
+    )
+    run_dir.write_json(
+        "summary",
+        {
+            "stage": stage,
+            "models": [run.model for run in runs],
+            "base_run": str(base[0].path),
+            "post_run": str(post[0].path),
+            "commit": commit,
+            "gate_commit": run_dir.meta.get("git_sha"),
+            "cuda_device": base[1],
+            "n_resamples": ANALYSIS_RESAMPLES,
+            "precondition": tests.passed["precondition"],
+            "h1": tests.passed["h1"],
+            "h2": False if h2_open is False else None,
+            "h2_can_still_pass": h2_open,
+            "h3": tests.passed["h3"],
+            "h4": tests.passed["h4"],
+            "proceed": proceed,
+            "outcome": outcome_record,
+            "timings": {"total_s": time.perf_counter() - t_start},
+        },
+    )
+
+
+def _analysis(run_dir: RunDir, config: Config) -> None:
+    t_start = time.perf_counter()
+    base = _open_fit_run(config.base_run, "base_run")
+    post = _open_fit_run(config.post_run, "post_run")
+    stage = _check_analysis_inputs(base, post)
+    i2.check_code(str(base.meta["git_sha"]), run_dir.meta.get("git_sha"))
+    partitions = cast(dict[str, Any], base.read_json("partitions"))
+    weights = _task_weights(partitions, config.seed)
+    runs = [_finished_scores(run_d) for run_d in (base, post)]
+    tests = _clean_tests(runs, partitions, weights)
+    h2 = srs.evaluate_h2(
+        tests.cases["regime2"],
+        candidate="dmlt_orth_aug",
+        ref_aug="l2_lr_aug",
+        multilayer_baselines=H2_MULTILAYER_BASELINES,
+        comparators=H2_COMPARATORS,
+    )
+    passed = tests.passed
+    outcome = srs.study_outcome(
+        passed["precondition"], passed["h1"], h2.passed, passed["h3"]
+    )
+    decision_payload = {
+        "stage": stage,
+        "precondition": tests.records["precondition"],
+        "h1": tests.records["h1"],
+        "h2": {
+            "passed": h2.passed,
+            "ref_advantage": h2.ref_advantage,
+            "ref_margin_passed": h2.ref_margin_passed,
+            "strongest_multilayer": h2.strongest_multilayer,
+            "multilayer_advantage": h2.multilayer_advantage,
+            "multilayer_margin_passed": h2.multilayer_margin_passed,
+            "contrasts": [_contrast_dict(c) for c in h2.contrasts],
+        },
+        "h3": tests.records["h3"],
+        "h4": tests.records["h4"],
+        "outcome": {"code": outcome.code, "claim": outcome.claim},
+    }
+    _write_tables(run_dir, runs, partitions, weights, tests.cases)
+    # After the tables, so that a failed analysis leaves no decision behind.
+    run_dir.write_json("decision", decision_payload)
     run_dir.write_json(
         "summary",
         {
@@ -8040,11 +8972,11 @@ def _analysis(run_dir: RunDir, config: Config) -> None:
             "commit": base.meta.get("git_sha"),
             "analysis_commit": run_dir.meta.get("git_sha"),
             "n_resamples": ANALYSIS_RESAMPLES,
-            "precondition": precond.passed,
-            "h1": h1.passed,
+            "precondition": passed["precondition"],
+            "h1": passed["h1"],
             "h2": h2.passed,
-            "h3": h3.passed,
-            "h4": h4.passed,
+            "h3": passed["h3"],
+            "h4": passed["h4"],
             "outcome": {"code": outcome.code, "claim": outcome.claim},
             "timings": {"total_s": time.perf_counter() - t_start},
         },
@@ -8052,7 +8984,7 @@ def _analysis(run_dir: RunDir, config: Config) -> None:
 
 
 def run(config: Config, run_dir: RunDir) -> None:
-    """Executes one I3 stage (`prepare`, `pilot`, `fit`, or `analysis`).
+    """Executes one I3 stage of `Config.stage`.
 
     Args:
         config: I3 configuration.
@@ -8064,7 +8996,7 @@ def run(config: Config, run_dir: RunDir) -> None:
             fails.
     """
     cuda = _guard(config, run_dir)
-    if config.stage == "analysis":
+    if config.stage in ("gate", "analysis"):
         run_dir.write_json(
             "run_log",
             {
@@ -8074,7 +9006,10 @@ def run(config: Config, run_dir: RunDir) -> None:
                 "post_run": config.post_run,
             },
         )
-        _analysis(run_dir, config)
+        if config.stage == "gate":
+            _gate(run_dir, config)
+        else:
+            _analysis(run_dir, config)
         return
     log = {
         "go": config.go,
