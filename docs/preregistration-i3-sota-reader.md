@@ -1500,6 +1500,17 @@ Deviations: none at the time of writing.
     and all `12` clean units and `3` controls of both checkpoints are there.
     The final analysis still reads finished runs only. After a stop the
     fits stay unfinished, and the tables of the gate are the Stage A result.
+- **Augmented draws at `N_max` are saved as two units:** `_g1` holds
+  `dmlt_orth_aug`, `l2_lr_aug`, `layer_mix_aug`, `hallutracer_aug`, and
+  `logistic_stack_aug`, and `_g2` the other ten readers. A process that misses
+  both fits them in one call, as before, and Stage A runs them that way. The
+  end files are the same for groups fitted together or apart.
+  - If all `_g1` units exist when the gate runs, `decision.json` also reports
+    what they settle of H2 (`h2_group1`: both margins and three contrasts). The
+    gate of this plan runs before any augmented unit exists, so the field is
+    empty there. It changes neither `proceed` nor the outcome.
+  - No rule of this plan stops the augmented arm on H2. Such a rule would need
+    the user's approval and its own entry before step 1 starts.
 - **Stages B and C:** they are proposed to the user only if the precondition,
   H1, and H2 all pass in Stage A. They would use the same draw plan and gate,
   and each needs its own approval. Without them the first row of section 1.3
@@ -1515,13 +1526,21 @@ Deviations: none at the time of writing.
   `300 CCU` whatever its state, and more needs a new approval.
 - **Code (`feat/i3-reduced-plan`, base `main` @ `56f39909`):** `bc957eb2`
   reduces `DRAW_SIZES` and `SHUFFLE_SIZES`, adds the stage `gate`, and makes
-  gate and analysis share their code. No change to a model, prompt, split,
-  hyperparameter, dtype, selector, or metric, and no new `Config` field.
+  gate and analysis share their code. `db3b955a` adds `anchors.json`.
+  `b2e5c0a6` splits the augmented draws at `N_max` into two units and fixes the
+  order in which the sharded path returns its single-layer readers, which
+  followed Python's hash seed. That order sets only the key order in the output
+  files. No change to a model, prompt, split, hyperparameter, dtype, selector,
+  or metric, and no new `Config` field.
 - **Equivalence evidence (CPU, `dev` box):** from the same synthetic finished
   runs, the analysis of `56f39909` and of `bc957eb2` give equal `cases`,
   `table`, `decision`, and `summary` content, key order included. Commit and
   time fields were left out of the comparison. In a tiny-model fit of both
   checkpoints the gate gave the same clean-arm records as the final analysis.
+  A tiny-model fit with all `15` augmented readers gave the same `11` end files
+  at `bc957eb2` and `b2e5c0a6` on the monolithic and the sharded path, for
+  groups fitted together, apart and merged, and with a crash between the two
+  units.
 
 ## 10. Compute plan and GPU approval gate
 
