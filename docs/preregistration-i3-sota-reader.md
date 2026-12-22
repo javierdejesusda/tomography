@@ -1470,8 +1470,11 @@ Deviations: none at the time of writing.
   - At `N_max` there is one draw. The bootstrap of section 6.2 resamples test
     items, so the intervals cover neither random starts nor the choice of
     training pairs. `far_efc` and the other readers with a random start have
-    one start there. The spread over training samples is seen at `N = 64` only,
-    and `draws.json` reports the AUROC of every single draw.
+    one start there. The spread over training samples is seen at `N = 64` only.
+    `draws.json` reports clean AUROC, worst-condition AUROC, and decoy loss of
+    every single draw. Its `worst` is the lowest condition inside one draw,
+    while the case table takes the lowest condition after averaging over draws
+    (section 3.4), so the mean of the single draws can be lower.
 - **Gate after the clean arm (new CPU stage `gate`):**
   - Step 1 fits the clean arm of both checkpoints (`12` units each). The gate
     then evaluates the precondition, H1, H3, and H4 with the code of the final
@@ -1486,9 +1489,11 @@ Deviations: none at the time of writing.
     scores, so it adds no second chance and needs no extra correction.
   - No draw, size, reader, or condition is added or removed after the gate has
     been read.
-  - After a stop there is no final run, so LODO is not run. The OOD anchor
-    scores of the clean readers are part of the clean `truth_universal` unit
-    and are reported for all of them, as description only.
+  - After a stop there is no final run, so LODO is not run. The gate writes
+    the other anchors of the clean readers at `N_max` to `anchors.json`:
+    suppression for every task, compound statements and TruthfulQA for
+    `truth_universal`, and the steering diagnostics. They are description
+    only, enter no test, and equal the values the finished fits would report.
   - Deviation from the first paragraph of this section: the gate reads units of
     fits that have no `finished_at` yet, because step 2 continues the same
     fits. It accepts a unit only if its hash, commit, config, and device match
@@ -1512,9 +1517,10 @@ Deviations: none at the time of writing.
   reduces `DRAW_SIZES` and `SHUFFLE_SIZES`, adds the stage `gate`, and makes
   gate and analysis share their code. No change to a model, prompt, split,
   hyperparameter, dtype, selector, or metric, and no new `Config` field.
-- **Equivalence evidence (CPU, `dev` box):** the analysis of `56f39909` and of
-  `bc957eb2` write byte-equal `cases`, `table`, `decision`, and `summary` files
-  from the same synthetic finished runs. In a tiny-model fit of both
+- **Equivalence evidence (CPU, `dev` box):** from the same synthetic finished
+  runs, the analysis of `56f39909` and of `bc957eb2` give equal `cases`,
+  `table`, `decision`, and `summary` content, key order included. Commit and
+  time fields were left out of the comparison. In a tiny-model fit of both
   checkpoints the gate gave the same clean-arm records as the final analysis.
 
 ## 10. Compute plan and GPU approval gate

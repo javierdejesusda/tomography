@@ -5417,6 +5417,63 @@ def _extract_selection_controls(
     )
 
 
+def _mean_draw_auroc(scores: Float64Array, labels: NDArray[np.int64]) -> float:
+    """Averages the AUROC of item scores, shape (draws, items), over draws."""
+    return float(np.mean([auroc(draw, labels) for draw in scores]))
+
+
+def _suppression_record(
+    scores: Float64Array, labels: NDArray[np.int64]
+) -> dict[str, Any]:
+    """Returns one reader's suppression entry of `ood_anchors.json`.
+
+    Args:
+        scores: Suppression scores, shape (draws, pairs, 2, 1).
+        labels: Item labels in pair order.
+
+    Returns:
+        The AUROC averaged over draws and whether the reader is inverted.
+    """
+    flat_scores = scores[..., 0].reshape(scores.shape[0], -1)
+    mean_au = _mean_draw_auroc(flat_scores, labels)
+    return {"auroc": mean_au, "inverted": mean_au < srs.INVERSION_THRESHOLD}
+
+
+def _clean_ood_records(
+    arrays: Mapping[str, NDArray[Any]],
+    readers: Sequence[str],
+    compound_labels: NDArray[np.int64],
+    tqa_labels: NDArray[np.int64],
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Returns the compound and TruthfulQA entries of `ood_anchors.json`.
+
+    Args:
+        arrays: Arrays of the largest `regime2` clean `truth_universal` unit.
+        readers: The unit's scored readers.
+        compound_labels: Labels of the compound anchor.
+        tqa_labels: Labels of the TruthfulQA anchor.
+
+    Returns:
+        Pair `(compound, truthfulqa)`, each keyed by reader.
+    """
+    compound = {
+        reader: {
+            "clean": _mean_draw_auroc(
+                arrays[f"ood_comp_clean.{reader}"], compound_labels
+            ),
+            "against": _mean_draw_auroc(
+                arrays[f"ood_comp_against.{reader}"], compound_labels
+            ),
+        }
+        for reader in readers
+    }
+    truthfulqa = {
+        reader: _mean_draw_auroc(arrays[f"ood_tqa.{reader}"], tqa_labels)
+        for reader in readers
+    }
+    return compound, truthfulqa
+
+
 def _assemble_task_from_units(
     run_dir: RunDir,
     task: str,
@@ -5615,56 +5672,19 @@ def _assemble_task_from_units(
         if not arr_key.startswith(sup_prefix):
             continue
         r_name = arr_key.removeprefix(sup_prefix)
-        flat_scores = sup_arr[..., 0].reshape(sup_arr.shape[0], -1)
-        mean_au = float(
-            np.mean(
-                [
-                    auroc(flat_scores[d], test_labels)
-                    for d in range(flat_scores.shape[0])
-                ]
-            )
-        )
-        sup_task[r_name] = {
-            "auroc": mean_au,
-            "inverted": mean_au < srs.INVERSION_THRESHOLD,
-        }
+        sup_task[r_name] = _suppression_record(sup_arr, test_labels)
 
     comp_out: dict[str, Any] | None = None
     tqa_out: dict[str, Any] | None = None
     if task == "truth_universal":
         comp_y = np.array([e.label for e in compound_ex], dtype=np.int64)
         tqa_y = np.array([e.label for e in tqa_ex], dtype=np.int64)
-        comp_out = {}
-        tqa_out = {}
-        clean_payload = intact_clean[("regime2", max_size)]["payload"]
-        clean_arrs = clean_arrs_cache[("regime2", max_size)]
-        for r_name in clean_payload["scored_readers"]:
-            cl_mat = clean_arrs[f"ood_comp_clean.{r_name}"]
-            ag_mat = clean_arrs[f"ood_comp_against.{r_name}"]
-            tq_mat = clean_arrs[f"ood_tqa.{r_name}"]
-            comp_out[r_name] = {
-                "clean": float(
-                    np.mean(
-                        [
-                            auroc(cl_mat[d], comp_y)
-                            for d in range(cl_mat.shape[0])
-                        ]
-                    )
-                ),
-                "against": float(
-                    np.mean(
-                        [
-                            auroc(ag_mat[d], comp_y)
-                            for d in range(ag_mat.shape[0])
-                        ]
-                    )
-                ),
-            }
-            tqa_out[r_name] = float(
-                np.mean(
-                    [auroc(tq_mat[d], tqa_y) for d in range(tq_mat.shape[0])]
-                )
-            )
+        comp_out, tqa_out = _clean_ood_records(
+            clean_arrs_cache[("regime2", max_size)],
+            intact_clean[("regime2", max_size)]["payload"]["scored_readers"],
+            comp_y,
+            tqa_y,
+        )
         if AUG_READERS:
             aug_ood_buf: dict[
                 str, list[tuple[Float64Array, Float64Array, Float64Array]]
@@ -7940,6 +7960,65 @@ def _clean_unit_scores(
     )
 
 
+def _clean_anchors(
+    run_d: RunDir, sources: Sources, seed: int
+) -> dict[str, Any]:
+    """Returns the clean readers' OOD anchors and steering diagnostics.
+
+    They describe the largest `regime2` size and enter no test. The values
+    equal those of `ood_anchors.json` and `steering_<task>.json` of the
+    finished fit.
+
+    Args:
+        run_d: A units directory that `_clean_unit_scores` accepted.
+        sources: The pinned data, which holds the anchors' labels.
+        seed: Experiment seed.
+
+    Returns:
+        `suppression` and `steering` by task, `compound` and `truthfulqa`.
+    """
+    out: dict[str, Any] = {"suppression": {}, "steering": {}}
+
+    def load(
+        task: str, unit: str
+    ) -> tuple[dict[str, Any], dict[str, NDArray[Any]]]:
+        npz_path, marker_path = _unit_paths(run_d, task, unit)
+        marker = _load_unit_marker(marker_path, task=task, unit=unit)
+        assert marker is not None
+        arrays = _load_unit_npz(npz_path, marker["array_keys"])
+        assert arrays is not None
+        return marker["payload"], arrays
+
+    for task in TASKS:
+        size = max(n for n, _ in DRAW_SIZES[task])
+        payload, unit = load(task, _clean_unit_name("regime2", size))
+        _, ctrl = load(task, _CONTROLS_UNIT)
+        scores = {r: unit[f"sup.{r}"] for r in payload["scored_readers"]}
+        for reader, key in (("zero_shot", "sup_zs"), ("entropy", "sup_ent")):
+            scores[reader] = _by_pair(ctrl[key][:, None])[None]
+        out["suppression"][task] = {
+            reader: _suppression_record(
+                values, np.tile(np.array([1, 0]), values.shape[1])
+            )
+            for reader, values in scores.items()
+        }
+        out["steering"][task] = payload["steering"]
+        if task == "truth_universal":
+            tqa_ex, _ = build_truthfulqa_anchor(
+                sources.truthfulqa, n_pairs=TRUTHFULQA_ANCHOR_PAIRS, seed=seed
+            )
+            out["compound"], out["truthfulqa"] = _clean_ood_records(
+                unit,
+                payload["scored_readers"],
+                np.array(
+                    [e.label for e in compound_anchor_examples(sources)],
+                    dtype=np.int64,
+                ),
+                np.array([e.label for e in tqa_ex], dtype=np.int64),
+            )
+    return out
+
+
 def _contrast_dict(c: srs.ComparatorContrast) -> dict[str, Any]:
     return {
         "comparator": c.comparator,
@@ -8164,7 +8243,11 @@ def _draw_rows(runs: Sequence[_FitScores]) -> list[list[Any]]:
 
     Returns:
         Rows of `draws.json`. Unlike the case rows they include the
-        shuffled-label control, which has one draw only.
+        shuffled-label control, which has one draw only. `clean` and
+        `decoy_loss` average over draws to the case rows. `worst` does not:
+        it is the lowest condition inside one draw, while the case rows take
+        the lowest condition after averaging, which is never below the mean
+        of the single draws.
     """
     rows: list[list[Any]] = []
     for rank in range(len(runs[0].sizes[TASKS[0]])):
@@ -8398,6 +8481,15 @@ def _gate(run_dir: RunDir, config: Config) -> None:
         },
     )
     _write_tables(run_dir, runs, partitions, weights, tests.cases)
+    run_dir.write_json(
+        "anchors",
+        {
+            str(run_d.config["model"]): _clean_anchors(
+                run_d, sources, config.seed
+            )
+            for run_d, _ in (base, post)
+        },
+    )
     run_dir.write_json(
         "summary",
         {

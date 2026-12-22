@@ -4054,7 +4054,15 @@ def _fake_units(out_root: Path, *, aug: bool = False) -> list[RunDir]:
                             "readers": readers,
                             "scored_readers": readers,
                             "audits": {str(d): {} for d in range(n_draws)},
-                            "steering": {},
+                            "steering": (
+                                {
+                                    reader: {"cosine": [float(rng.normal())]}
+                                    for reader in readers
+                                    if reader in i3.STEERING_READERS
+                                }
+                                if at_max and regime == "regime2"
+                                else None
+                            ),
                         },
                     )
                 has_ood = at_max and task == "truth_universal"
@@ -4186,6 +4194,37 @@ def test_gate_reads_carried_clean_units_and_agrees_with_the_analysis(
             row for row in want_doc["rows"] if row[reader] in clean
         ], name
 
+    anchors = gate.read_json("anchors")
+    assert isinstance(anchors, dict)
+    assert list(anchors) == [str(run.config["model"]) for run in finished]
+    for run in finished:
+        got_run = anchors[str(run.config["model"])]
+        want_run = run.read_json("ood_anchors")
+        assert isinstance(want_run, dict)
+        for task in i3.TASKS:
+            suppression = got_run["suppression"][task]
+            assert set(suppression) == clean - {"shuffled"}
+            assert suppression == {
+                reader: record
+                for reader, record in want_run["suppression"][task].items()
+                if reader in clean
+            }
+            assert got_run["steering"][task]
+            assert got_run["steering"][task] == run.read_json(
+                f"steering_{task}"
+            )
+        for name in ("compound", "truthfulqa"):
+            assert set(got_run[name]) == clean - {
+                "shuffled",
+                "zero_shot",
+                "entropy",
+            }
+            assert got_run[name] == {
+                reader: record
+                for reader, record in want_run[name].items()
+                if reader in clean
+            }
+
     summary = gate.read_json("summary")
     assert isinstance(summary, dict)
     assert summary["stage"] == "A"
@@ -4234,6 +4273,8 @@ def test_draw_table_lists_every_draw_and_averages_to_the_case_table(
             assert np.mean([row[column] for row in per_draw]) == pytest.approx(
                 means[key][column], abs=1e-12
             )
+        mean_worst = np.mean([row["worst"] for row in per_draw])
+        assert mean_worst <= means[key]["worst"] + 1e-12
 
 
 def test_gate_refuses_incomplete_changed_or_mixed_units(
