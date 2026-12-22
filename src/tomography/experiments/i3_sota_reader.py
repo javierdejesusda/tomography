@@ -14,8 +14,10 @@ Implements `docs/preregistration-i3-sota-reader.md`:
   Shannon entropy controls (`section 5.5`), and runner wiring `DMLT-Orth`,
   explicit ablations, all 13 SOTA comparators, shuffled-label sanity control,
   and LOO steering diagnostics.
-- Analysis stage wiring `sota_reader_stats` for stratified 10k bootstrap,
-  Precondition/H1-H4/Section 1.3 verdicts, and control-calibrated tail rates.
+- Gate and analysis stages wiring `sota_reader_stats` for stratified 10k
+  bootstrap, Precondition/H1-H4/Section 1.3 verdicts, and control-calibrated
+  tail rates. The gate reads the clean units only and decides whether the
+  augmented units run (section 9, 2026-12-22).
 """
 
 from collections.abc import Callable
@@ -94,7 +96,7 @@ from tomography.templates import ChatFormat
 from tomography.templates import ConceptTemplate
 
 TaskName = srs.TaskName
-Stage = Literal["prepare", "pilot", "fit", "analysis"]
+Stage = Literal["prepare", "pilot", "fit", "gate", "analysis"]
 Regime = Literal["regime1", "regime2"]
 Role = Literal["training", "selection", "pool", "test"]
 LevelRule = Literal["random", "against", "high", "low"]
@@ -190,7 +192,7 @@ LARGE_MODELS = frozenset(
     }
 )
 SMALL_GPUS: tuple[str, ...] = ("L4", "T4")
-SHUFFLE_SIZES = frozenset({64, 256})
+SHUFFLE_SIZES = frozenset({64})
 
 _UNITS: Mapping[str, str] = MappingProxyType(
     {
@@ -369,16 +371,19 @@ class Config(ExperimentConfig):
     Attributes:
         stage: `"prepare"` (CPU partitions and tokenization checks), `"pilot"`
             (L4 calibration on `qwen3-0.6b-base` / `truth_universal`), `"fit"`
-            (one checkpoint), or `"analysis"` (CPU stage analysis). `pilot`
-            and `fit` resume per task: rerunning the same command after an
-            interruption skips the tasks with a valid `resume/` marker.
+            (one checkpoint), `"gate"` (CPU check of the clean units of both
+            checkpoints before the augmented units run), or `"analysis"` (CPU
+            stage analysis). `pilot` and `fit` resume per task: rerunning the
+            same command after an interruption skips the tasks with a valid
+            `resume/` marker.
         go: Explicit user approval recorded before reading data; required and
             non-placeholder on `pilot` and `fit`.
         batch_size: Prompts per forward pass.
         fit_device: Torch device for probe fits (`"auto"` selects CUDA if
             available).
-        base_run: Finished base checkpoint fit run directory (`analysis`).
-        post_run: Finished post-trained fit run directory (`analysis`).
+        base_run: Base checkpoint directory: a finished fit run (`analysis`)
+            or any directory that holds its `resume/units` (`gate`).
+        post_run: The same for the post-trained checkpoint.
     """
 
     experiment: str = "i3"
@@ -829,11 +834,13 @@ I3_SIZES: Mapping[str, I3BlockSizes] = MappingProxyType(
 I1_SENTIMENT_EXCLUDE = BlockSizes(report=256, validation=200, fit=2048, pool=0)
 I2_UTILITY_EXCLUDE = i2.I2_SIZES["utility"]
 
+# Reduced plan of section 9 (2026-12-22): draws at the largest size would all
+# hold the whole reservoir, so one is enough there.
 DRAW_SIZES: Mapping[str, tuple[tuple[int, int], ...]] = MappingProxyType(
     {
-        "sentiment": ((64, 5), (256, 5), (512, 5), (2048, 3)),
-        "truth_universal": ((64, 5), (128, 5), (256, 5), (308, 3)),
-        "utility": ((64, 5), (256, 5), (512, 5), (2048, 3)),
+        "sentiment": ((64, 5), (2048, 1)),
+        "truth_universal": ((64, 5), (308, 1)),
+        "utility": ((64, 5), (2048, 1)),
     }
 )
 
@@ -7696,7 +7703,8 @@ def _open_fit_run(path: str, role: str) -> RunDir:
     return run_d
 
 
-def _check_analysis_inputs(base: RunDir, post: RunDir) -> str:
+def _stage_of(base: RunDir, post: RunDir) -> str:
+    """Returns the stage whose base and post-trained checkpoints these are."""
     models = (base.config.get("model"), post.config.get("model"))
     stage = next(
         (s for s, pair in STAGE_CHECKPOINTS.items() if pair == models), None
@@ -7706,6 +7714,11 @@ def _check_analysis_inputs(base: RunDir, post: RunDir) -> str:
             f"base_run and post_run must match one stage in "
             f"{dict(STAGE_CHECKPOINTS)}, got {models}"
         )
+    return stage
+
+
+def _check_analysis_inputs(base: RunDir, post: RunDir) -> str:
+    stage = _stage_of(base, post)
     commits = (base.meta.get("git_sha"), post.meta.get("git_sha"))
     if commits[0] != commits[1] or commits[0] is None:
         raise ValueError(
@@ -7714,6 +7727,217 @@ def _check_analysis_inputs(base: RunDir, post: RunDir) -> str:
     if base.read_json("partitions") != post.read_json("partitions"):
         raise ValueError("fit runs have different partitions")
     return stage
+
+
+@dataclass(frozen=True)
+class _FitScores:
+    """The scores of one checkpoint, as the case summaries read them.
+
+    Attributes:
+        model: Checkpoint key.
+        readers: Reader names of each regime.
+        sizes: Training sizes in pairs of each task, smallest first.
+        conditions: Endpoint condition names of each task.
+        read: Task to its arrays, keyed `<regime>.<block>.<size>.<reader>`
+            as in `scores_<task>.npz`.
+    """
+
+    model: str
+    readers: Mapping[str, Sequence[str]]
+    sizes: Mapping[str, Sequence[int]]
+    conditions: Mapping[str, Sequence[str]]
+    read: Callable[[str], Mapping[str, NDArray[Any]]]
+
+
+def _finished_scores(run_d: RunDir) -> _FitScores:
+    """Returns the scores of a finished fit run."""
+    index = cast(dict[str, Any], run_d.read_json("scores"))
+    return _FitScores(
+        model=str(run_d.config["model"]),
+        readers=index["readers"],
+        sizes={
+            task: [int(size) for size, _ in index["sizes"][task]]
+            for task in TASKS
+        },
+        conditions={
+            task: list(index["conditions"][task]["test"]) for task in TASKS
+        },
+        read=lambda task: run_d.read_arrays(f"scores_{task}"),
+    )
+
+
+def _open_unit_run(path: str, role: str) -> tuple[RunDir, str]:
+    """Opens a directory that holds the `resume/units` of an I3 fit.
+
+    The commit, config and device come from the unit markers, so the
+    directory needs no `config.json` or `meta.json`.
+
+    Args:
+        path: The directory.
+        role: Config field the path came from, for the messages.
+
+    Returns:
+        The directory as a run with the markers' config and commit, and the
+        device of the units.
+
+    Raises:
+        ValueError: If there is no unit, or the first one is not from an I3
+            fit with seed 0.
+    """
+    if not path:
+        raise ValueError(f"gate requires {role}=<directory with resume/units>")
+    root = Path(path).resolve()
+    files = sorted((root / RESUME_DIR / RESUME_UNITS_DIR).glob("*/*.json"))
+    markers = (
+        _load_unit_marker(file, task=file.parent.name, unit=file.stem)
+        for file in files
+    )
+    first = next((marker for marker in markers if marker is not None), None)
+    if first is None:
+        raise ValueError(f"{role} {root} holds no unit checkpoint")
+    config = first["config"]
+    if config.get("experiment") != "i3" or config.get("stage") != "fit":
+        raise ValueError(f"{role} must hold units of an I3 fit run, got {root}")
+    if config.get("seed") != 0:
+        raise ValueError(f"{role} {root} must use seed 0")
+    run_d = RunDir(root, config, {"git_sha": first["git_sha"]})
+    return run_d, str(first["device"])
+
+
+def _check_gate_inputs(
+    base: tuple[RunDir, str], post: tuple[RunDir, str]
+) -> str:
+    """Returns the stage of two unit runs that differ only in the checkpoint.
+
+    Args:
+        base: The base checkpoint's units and their device.
+        post: The post-trained checkpoint's units and their device.
+
+    Returns:
+        The stage of the two checkpoints.
+
+    Raises:
+        ValueError: If they are not the pair of one stage, or their commits,
+            devices or other config fields differ.
+    """
+    stage = _stage_of(base[0], post[0])
+    commits = (base[0].meta["git_sha"], post[0].meta["git_sha"])
+    if commits[0] != commits[1] or commits[0] is None:
+        raise ValueError(
+            f"fit runs come from different or missing commits: {commits}"
+        )
+    if base[1] != post[1]:
+        raise ValueError(
+            f"fit runs come from different devices: {(base[1], post[1])}"
+        )
+    configs = [
+        {k: v for k, v in run_d.config.items() if k not in ("model", "go")}
+        for run_d, _ in (base, post)
+    ]
+    if configs[0] != configs[1]:
+        raise ValueError(f"fit runs have different config values: {configs}")
+    return stage
+
+
+def _clean_unit_scores(
+    run_d: RunDir, device: str, partitions: Mapping[str, Any]
+) -> _FitScores:
+    """Checks all clean units of a fit and returns their scores.
+
+    Args:
+        run_d: The units' directory, from `_open_unit_run`.
+        device: The device every unit must come from.
+        partitions: The payload of `partitions.json`.
+
+    Returns:
+        The clean arm's scores, equal to those the finished fit will hold.
+
+    Raises:
+        ValueError: If a clean unit or a controls unit is missing or differs
+            from its marker, or a unit has another commit, config or device.
+    """
+    markers = _load_unit_markers(run_d, TASKS, device=device)
+    clean: dict[str, dict[tuple[Regime, int], dict[str, Any]]] = {}
+    controls: dict[str, dict[str, Any]] = {}
+    missing: list[str] = []
+    conditions: dict[str, list[str]] = {
+        task: [c.name for c in endpoint_conditions(task)] for task in TASKS
+    }
+    for task in TASKS:
+        units = markers.get(task, {})
+        max_size = max(size for size, _ in DRAW_SIZES[task])
+        clean[task] = {}
+        for regime in REGIMES:
+            for size, n_draws in DRAW_SIZES[task]:
+                name = _clean_unit_name(regime, size)
+                at_max = regime == "regime2" and size == max_size
+                marker = _intact_clean_unit(
+                    run_d,
+                    task,
+                    regime,
+                    size,
+                    n_draws,
+                    units.get(name),
+                    need_steering=at_max,
+                    need_ood=at_max and task == "truth_universal",
+                )
+                if marker is None:
+                    missing.append(f"{task}/{name}")
+                else:
+                    clean[task][(regime, size)] = marker
+        blocks = partitions[task]["blocks"]
+        control = _intact_controls_unit(
+            run_d,
+            task,
+            units.get(_CONTROLS_UNIT),
+            n_sel=2 * len(blocks["selection"]["pairs"]),
+            n_sel_conds=len(selection_conditions(task)),
+            n_test=2 * len(blocks["test"]["pairs"]),
+            n_ep=len(conditions[task]),
+        )
+        if control is None:
+            missing.append(f"{task}/{_CONTROLS_UNIT}")
+        else:
+            controls[task] = control
+    if missing:
+        raise ValueError(
+            f"{run_d.path} lacks intact units of the clean arm: {missing}"
+        )
+
+    def read(task: str) -> dict[str, NDArray[Any]]:
+        npz_path, _ = _unit_paths(run_d, task, _CONTROLS_UNIT)
+        ctrl = _load_unit_npz(npz_path, controls[task]["array_keys"])
+        assert ctrl is not None
+        arrays: dict[str, NDArray[Any]] = {}
+        for (regime, size), marker in clean[task].items():
+            npz_path, _ = _unit_paths(
+                run_d, task, _clean_unit_name(regime, size)
+            )
+            unit = _load_unit_npz(npz_path, marker["array_keys"])
+            assert unit is not None
+            for key, values in unit.items():
+                block, _, reader = key.partition(".")
+                if block in ("sel", "test"):
+                    name = "selection" if block == "sel" else "test"
+                    arrays[f"{regime}.{name}.{size}.{reader}"] = values
+            n_draws = marker["payload"]["n_draws"]
+            for reader, sel, test in (
+                ("zero_shot", ctrl["sel_zero_shot"], ctrl["ep_zs"]),
+                ("entropy", ctrl["sel_entropy"], ctrl["ep_ent"]),
+            ):
+                for name, scores in (("selection", sel), ("test", test)):
+                    arrays[f"{regime}.{name}.{size}.{reader}"] = np.stack(
+                        [_by_pair(scores)] * n_draws, axis=0
+                    )
+        return arrays
+
+    return _FitScores(
+        model=str(run_d.config["model"]),
+        readers={"regime1": REGIME1_READERS, "regime2": REGIME2_READERS},
+        sizes={task: [n for n, _ in DRAW_SIZES[task]] for task in TASKS},
+        conditions=conditions,
+        read=read,
+    )
 
 
 def _contrast_dict(c: srs.ComparatorContrast) -> dict[str, Any]:
@@ -7732,23 +7956,19 @@ def _contrast_dict(c: srs.ComparatorContrast) -> dict[str, Any]:
 
 
 def _build_case_summaries(
-    runs: Sequence[RunDir],
+    runs: Sequence[_FitScores],
     partitions: Mapping[str, Any],
     weights: Mapping[str, NDArray[np.int64]],
     regime: Regime,
     size_rank: int,
 ) -> list[srs.CaseSummary]:
     summaries: list[srs.CaseSummary] = []
-    for run_d in runs:
-        model = str(run_d.config["model"])
-        score_index = cast(dict[str, Any], run_d.read_json("scores"))
-        readers_all = [
-            r for r in score_index["readers"][regime] if r != "shuffled"
-        ]
+    for run in runs:
+        readers_all = [r for r in run.readers[regime] if r != "shuffled"]
         for task in TASKS:
-            size = int(score_index["sizes"][task][size_rank][0])
-            conds = list(score_index["conditions"][task]["test"])
-            arrays = run_d.read_arrays(f"scores_{task}")
+            size = run.sizes[task][size_rank]
+            conds = run.conditions[task]
+            arrays = run.read(task)
             scores_map: dict[str, dict[str, Float64Array]] = {}
             sel_neg_map: dict[str, Float64Array] = {}
             for reader in readers_all:
@@ -7777,7 +7997,7 @@ def _build_case_summaries(
                 }
             summaries.append(
                 srs.evaluate_case(
-                    model,
+                    run.model,
                     task_scores,
                     weights[task],
                     selection_clean_negatives=sel_neg_map or None,
@@ -7787,14 +8007,10 @@ def _build_case_summaries(
     return summaries
 
 
-def _analysis(run_dir: RunDir, config: Config) -> None:
-    t_start = time.perf_counter()
-    base = _open_fit_run(config.base_run, "base_run")
-    post = _open_fit_run(config.post_run, "post_run")
-    stage = _check_analysis_inputs(base, post)
-    i2.check_code(str(base.meta["git_sha"]), run_dir.meta.get("git_sha"))
-    partitions = cast(dict[str, Any], base.read_json("partitions"))
-
+def _task_weights(
+    partitions: Mapping[str, Any], seed: int
+) -> dict[str, NDArray[np.int64]]:
+    """Returns the bootstrap pair weights of every task (section 6.2)."""
     weights: dict[str, NDArray[np.int64]] = {}
     for task in TASKS:
         of_pair = np.array(
@@ -7806,22 +8022,44 @@ def _analysis(run_dir: RunDir, config: Config) -> None:
         )
         units = srs.StratifiedUnits(of_pair, strata_arr)
         weights[task] = srs.task_resamples(
-            task, units, n_resamples=ANALYSIS_RESAMPLES, seed=config.seed
+            task, units, n_resamples=ANALYSIS_RESAMPLES, seed=seed
         )
+    return weights
 
-    runs = (base, post)
-    n_sizes = len(
-        cast(dict[str, Any], base.read_json("scores"))["sizes"][TASKS[0]]
-    )
-    confirmatory_rank = n_sizes - 1
 
-    r2_conf = _build_case_summaries(
-        runs, partitions, weights, "regime2", confirmatory_rank
-    )
-    r1_conf = _build_case_summaries(
-        runs, partitions, weights, "regime1", confirmatory_rank
-    )
+@dataclass(frozen=True)
+class _CleanTests:
+    """The precondition, H1, H3 and H4, which read the clean arm only.
 
+    Attributes:
+        cases: Case summaries at the confirmatory size of each regime.
+        passed: Test name to whether it passed.
+        records: Test name to its entry of `decision.json`.
+    """
+
+    cases: Mapping[Regime, Sequence[srs.CaseSummary]]
+    passed: Mapping[str, bool]
+    records: Mapping[str, dict[str, Any]]
+
+
+def _clean_tests(
+    runs: Sequence[_FitScores],
+    partitions: Mapping[str, Any],
+    weights: Mapping[str, NDArray[np.int64]],
+) -> _CleanTests:
+    """Evaluates the clean-arm tests at the largest size (section 1.2).
+
+    Args:
+        runs: The scores of both checkpoints.
+        partitions: The payload of `partitions.json`.
+        weights: Bootstrap pair weights by task.
+
+    Returns:
+        The case summaries, verdicts and `decision.json` entries.
+    """
+    rank = len(runs[0].sizes[TASKS[0]]) - 1
+    r2_conf = _build_case_summaries(runs, partitions, weights, "regime2", rank)
+    r1_conf = _build_case_summaries(runs, partitions, weights, "regime1", rank)
     precond = srs.evaluate_precondition(
         r2_conf, candidate="dmlt_orth", reference_clean="l2_lr"
     )
@@ -7830,13 +8068,6 @@ def _analysis(run_dir: RunDir, config: Config) -> None:
         candidate="dmlt_orth",
         baseline_b3="l2_lr",
         comparators=H1_COMPARATORS,
-    )
-    h2 = srs.evaluate_h2(
-        r2_conf,
-        candidate="dmlt_orth_aug",
-        ref_aug="l2_lr_aug",
-        multilayer_baselines=H2_MULTILAYER_BASELINES,
-        comparators=H2_COMPARATORS,
     )
     h3 = srs.evaluate_h3(
         r1_conf,
@@ -7850,10 +8081,7 @@ def _analysis(run_dir: RunDir, config: Config) -> None:
         no_orth="dmlt_no_orth",
         hyb13="dmlt_qhyb13",
     )
-    outcome = srs.study_outcome(precond.passed, h1.passed, h2.passed, h3.passed)
-
-    decision_payload = {
-        "stage": stage,
+    records: dict[str, dict[str, Any]] = {
         "precondition": {
             "passed": precond.passed,
             "per_case": {
@@ -7885,15 +8113,6 @@ def _analysis(run_dir: RunDir, config: Config) -> None:
             "zero_inversions_passed": h1.zero_inversions_passed,
             "contrasts": [_contrast_dict(c) for c in h1.contrasts],
         },
-        "h2": {
-            "passed": h2.passed,
-            "ref_advantage": h2.ref_advantage,
-            "ref_margin_passed": h2.ref_margin_passed,
-            "strongest_multilayer": h2.strongest_multilayer,
-            "multilayer_advantage": h2.multilayer_advantage,
-            "multilayer_margin_passed": h2.multilayer_margin_passed,
-            "contrasts": [_contrast_dict(c) for c in h2.contrasts],
-        },
         "h3": {
             "passed": h3.passed,
             "complete_sentence_non_inferior": h3.complete_sentence_non_inferior,
@@ -7924,10 +8143,86 @@ def _analysis(run_dir: RunDir, config: Config) -> None:
                 f"{m}/{t}": v for (m, t), v in h4.per_case_clean_drop.items()
             },
         },
-        "outcome": {"code": outcome.code, "claim": outcome.claim},
     }
-    run_dir.write_json("decision", decision_payload)
+    return _CleanTests(
+        cases={"regime1": r1_conf, "regime2": r2_conf},
+        passed={
+            "precondition": precond.passed,
+            "h1": h1.passed,
+            "h3": h3.passed,
+            "h4": h4.passed,
+        },
+        records=records,
+    )
 
+
+def _draw_rows(runs: Sequence[_FitScores]) -> list[list[Any]]:
+    """Returns the AUROC of every single draw, in the order of the tables.
+
+    Args:
+        runs: The scores of both checkpoints.
+
+    Returns:
+        Rows of `draws.json`. Unlike the case rows they include the
+        shuffled-label control, which has one draw only.
+    """
+    rows: list[list[Any]] = []
+    for rank in range(len(runs[0].sizes[TASKS[0]])):
+        for regime in REGIMES:
+            for run in runs:
+                for task in TASKS:
+                    size = run.sizes[task][rank]
+                    conds = run.conditions[task]
+                    against = [
+                        i for i, c in enumerate(conds) if c.endswith("/against")
+                    ]
+                    clean_idx = conds.index(srs.CLEAN)
+                    arrays = run.read(task)
+                    for reader in run.readers[regime]:
+                        key = f"{regime}.test.{size}.{reader}"
+                        if key not in arrays:
+                            continue
+                        n_draws, n_pairs, _, n_conds = arrays[key].shape
+                        labels = np.tile(np.array([1, 0]), n_pairs)
+                        scores = np.moveaxis(arrays[key], 3, 1)
+                        by_cond = auroc(
+                            scores.reshape(n_draws, n_conds, -1), labels
+                        )
+                        for draw, values in enumerate(by_cond):
+                            clean = float(values[clean_idx])
+                            loss = clean - float(values[against].mean())
+                            rows.append(
+                                [
+                                    regime,
+                                    rank,
+                                    run.model,
+                                    task,
+                                    reader,
+                                    draw,
+                                    clean,
+                                    float(values.min()),
+                                    loss,
+                                ]
+                            )
+    return rows
+
+
+def _write_tables(
+    run_dir: RunDir,
+    runs: Sequence[_FitScores],
+    partitions: Mapping[str, Any],
+    weights: Mapping[str, NDArray[np.int64]],
+    confirmatory: Mapping[Regime, Sequence[srs.CaseSummary]],
+) -> None:
+    """Writes `cases.json`, `table.json` and `draws.json`.
+
+    Args:
+        run_dir: The gate or analysis run directory.
+        runs: The scores of both checkpoints.
+        partitions: The payload of `partitions.json`.
+        weights: Bootstrap pair weights by task.
+        confirmatory: Case summaries at the largest size, by regime.
+    """
     case_columns = (
         "regime",
         "size_rank",
@@ -7957,13 +8252,12 @@ def _analysis(run_dir: RunDir, config: Config) -> None:
     )
     case_rows: list[list[Any]] = []
     table_rows: list[list[Any]] = []
+    n_sizes = len(runs[0].sizes[TASKS[0]])
     for rank in range(n_sizes):
         for regime in REGIMES:
             summaries = (
-                r2_conf
-                if (rank == confirmatory_rank and regime == "regime2")
-                else r1_conf
-                if (rank == confirmatory_rank and regime == "regime1")
+                confirmatory[regime]
+                if rank == n_sizes - 1
                 else _build_case_summaries(
                     runs, partitions, weights, regime, rank
                 )
@@ -8030,6 +8324,143 @@ def _analysis(run_dir: RunDir, config: Config) -> None:
     run_dir.write_json(
         "table", {"columns": list(table_columns), "rows": table_rows}
     )
+    draw_columns = (
+        "regime",
+        "size_rank",
+        "model",
+        "task",
+        "reader",
+        "draw",
+        "clean",
+        "worst",
+        "decoy_loss",
+    )
+    run_dir.write_json(
+        "draws", {"columns": list(draw_columns), "rows": _draw_rows(runs)}
+    )
+
+
+def _gate_verdict(
+    precondition: bool, h1: bool, h3: bool
+) -> tuple[bool, srs.StudyOutcome | None]:
+    """Applies the gate between the clean and the augmented units (section 9).
+
+    The gate only stops where H2 cannot change the outcome of section 1.3.
+
+    Args:
+        precondition: Whether clean non-inferiority holds in every case.
+        h1: Whether H1 passes.
+        h3: Whether H3 passes.
+
+    Returns:
+        Whether the augmented units run, and the outcome when they do not.
+    """
+    if precondition and h1:
+        return True, None
+    return False, srs.study_outcome(precondition, h1, False, h3)
+
+
+def _gate(run_dir: RunDir, config: Config) -> None:
+    """Evaluates the clean arm of a stage before its augmented units run."""
+    t_start = time.perf_counter()
+    base = _open_unit_run(config.base_run, "base_run")
+    post = _open_unit_run(config.post_run, "post_run")
+    stage = _check_gate_inputs(base, post)
+    commit = str(base[0].meta["git_sha"])
+    i2.check_code(commit, run_dir.meta.get("git_sha"))
+    sources = load_sources()
+    partitions = _partition_record(prepare_partitions(sources), sources)
+    runs = [
+        _clean_unit_scores(run_d, device, partitions)
+        for run_d, device in (base, post)
+    ]
+    weights = _task_weights(partitions, config.seed)
+    tests = _clean_tests(runs, partitions, weights)
+    proceed, outcome = _gate_verdict(
+        tests.passed["precondition"], tests.passed["h1"], tests.passed["h3"]
+    )
+    outcome_record = (
+        None
+        if outcome is None
+        else {"code": outcome.code, "claim": outcome.claim}
+    )
+    run_dir.write_json(
+        "decision",
+        {
+            "stage": stage,
+            "precondition": tests.records["precondition"],
+            "h1": tests.records["h1"],
+            "h2": None,
+            "h3": tests.records["h3"],
+            "h4": tests.records["h4"],
+            "proceed": proceed,
+            "outcome": outcome_record,
+        },
+    )
+    _write_tables(run_dir, runs, partitions, weights, tests.cases)
+    run_dir.write_json(
+        "summary",
+        {
+            "stage": stage,
+            "models": [run.model for run in runs],
+            "base_run": str(base[0].path),
+            "post_run": str(post[0].path),
+            "commit": commit,
+            "gate_commit": run_dir.meta.get("git_sha"),
+            "cuda_device": base[1],
+            "n_resamples": ANALYSIS_RESAMPLES,
+            "precondition": tests.passed["precondition"],
+            "h1": tests.passed["h1"],
+            "h2": None,
+            "h3": tests.passed["h3"],
+            "h4": tests.passed["h4"],
+            "proceed": proceed,
+            "outcome": outcome_record,
+            "timings": {"total_s": time.perf_counter() - t_start},
+        },
+    )
+
+
+def _analysis(run_dir: RunDir, config: Config) -> None:
+    t_start = time.perf_counter()
+    base = _open_fit_run(config.base_run, "base_run")
+    post = _open_fit_run(config.post_run, "post_run")
+    stage = _check_analysis_inputs(base, post)
+    i2.check_code(str(base.meta["git_sha"]), run_dir.meta.get("git_sha"))
+    partitions = cast(dict[str, Any], base.read_json("partitions"))
+    weights = _task_weights(partitions, config.seed)
+    runs = [_finished_scores(run_d) for run_d in (base, post)]
+    tests = _clean_tests(runs, partitions, weights)
+    h2 = srs.evaluate_h2(
+        tests.cases["regime2"],
+        candidate="dmlt_orth_aug",
+        ref_aug="l2_lr_aug",
+        multilayer_baselines=H2_MULTILAYER_BASELINES,
+        comparators=H2_COMPARATORS,
+    )
+    passed = tests.passed
+    outcome = srs.study_outcome(
+        passed["precondition"], passed["h1"], h2.passed, passed["h3"]
+    )
+    decision_payload = {
+        "stage": stage,
+        "precondition": tests.records["precondition"],
+        "h1": tests.records["h1"],
+        "h2": {
+            "passed": h2.passed,
+            "ref_advantage": h2.ref_advantage,
+            "ref_margin_passed": h2.ref_margin_passed,
+            "strongest_multilayer": h2.strongest_multilayer,
+            "multilayer_advantage": h2.multilayer_advantage,
+            "multilayer_margin_passed": h2.multilayer_margin_passed,
+            "contrasts": [_contrast_dict(c) for c in h2.contrasts],
+        },
+        "h3": tests.records["h3"],
+        "h4": tests.records["h4"],
+        "outcome": {"code": outcome.code, "claim": outcome.claim},
+    }
+    run_dir.write_json("decision", decision_payload)
+    _write_tables(run_dir, runs, partitions, weights, tests.cases)
     run_dir.write_json(
         "summary",
         {
@@ -8040,11 +8471,11 @@ def _analysis(run_dir: RunDir, config: Config) -> None:
             "commit": base.meta.get("git_sha"),
             "analysis_commit": run_dir.meta.get("git_sha"),
             "n_resamples": ANALYSIS_RESAMPLES,
-            "precondition": precond.passed,
-            "h1": h1.passed,
+            "precondition": passed["precondition"],
+            "h1": passed["h1"],
             "h2": h2.passed,
-            "h3": h3.passed,
-            "h4": h4.passed,
+            "h3": passed["h3"],
+            "h4": passed["h4"],
             "outcome": {"code": outcome.code, "claim": outcome.claim},
             "timings": {"total_s": time.perf_counter() - t_start},
         },
@@ -8052,7 +8483,7 @@ def _analysis(run_dir: RunDir, config: Config) -> None:
 
 
 def run(config: Config, run_dir: RunDir) -> None:
-    """Executes one I3 stage (`prepare`, `pilot`, `fit`, or `analysis`).
+    """Executes one I3 stage of `Config.stage`.
 
     Args:
         config: I3 configuration.
@@ -8064,7 +8495,7 @@ def run(config: Config, run_dir: RunDir) -> None:
             fails.
     """
     cuda = _guard(config, run_dir)
-    if config.stage == "analysis":
+    if config.stage in ("gate", "analysis"):
         run_dir.write_json(
             "run_log",
             {
@@ -8074,7 +8505,10 @@ def run(config: Config, run_dir: RunDir) -> None:
                 "post_run": config.post_run,
             },
         )
-        _analysis(run_dir, config)
+        if config.stage == "gate":
+            _gate(run_dir, config)
+        else:
+            _analysis(run_dir, config)
         return
     log = {
         "go": config.go,

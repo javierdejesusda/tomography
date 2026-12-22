@@ -3916,7 +3916,7 @@ def test_unit_filter_rejects_patterns_that_match_nothing(
     assert i3._selected_units(i3.TASKS) == {"utility/clean_regime1_n64"}
 
 
-@pytest.mark.parametrize("stage", ["prepare", "pilot", "analysis"])
+@pytest.mark.parametrize("stage", ["prepare", "pilot", "gate", "analysis"])
 def test_unit_filter_is_refused_outside_the_fit_stage(
     stage: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -3926,6 +3926,416 @@ def test_unit_filter_is_refused_outside_the_fit_stage(
     with pytest.raises(ValueError, match=f"{i3.UNIT_FILTER_ENV}.*{stage}"):
         i3.run(cfg, run_dir)
     assert not (run_dir.path / "run_log.json").exists()
+
+
+def test_draw_plan_is_the_reduced_stage_a_plan(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert dict(i3.DRAW_SIZES) == {
+        "sentiment": ((64, 5), (2048, 1)),
+        "truth_universal": ((64, 5), (308, 1)),
+        "utility": ((64, 5), (2048, 1)),
+    }
+    for task, plan in i3.DRAW_SIZES.items():
+        assert plan[-1][0] == i3.I3_SIZES[task].reservoir
+    assert {64} == i3.SHUFFLE_SIZES
+    monkeypatch.setenv(i3.UNIT_FILTER_ENV, "*/clean_*")
+    clean = i3._selected_units(i3.TASKS)
+    assert clean is not None
+    assert len(clean) == 12
+    monkeypatch.setenv(i3.UNIT_FILTER_ENV, "*/aug_*")
+    aug = i3._selected_units(i3.TASKS)
+    assert aug is not None
+    assert len(aug) == 18
+
+
+_GATE_READERS = (
+    *i3.H1_COMPARATORS,
+    "dmlt_orth",
+    "dmlt_no_orth",
+    "dmlt_qhyb13",
+    "logistic_stack",
+    "tfidf",
+    "zero_shot",
+    "entropy",
+    "shuffled",
+)
+_GATE_AUG_READERS = (
+    *i3.H2_COMPARATORS,
+    "dmlt_orth_aug",
+    "logistic_stack_aug",
+)
+
+
+def _patch_gate(tiny: LoadedModel, monkeypatch: pytest.MonkeyPatch) -> None:
+    _patch_fast_unit_resume(
+        tiny,
+        monkeypatch,
+        tasks=i3.TASKS,
+        draw_sizes={task: ((4, 2), (8, 1)) for task in i3.TASKS},
+    )
+    monkeypatch.setattr(i3, "CLEAN_READERS", _GATE_READERS)
+    monkeypatch.setattr(i3, "AUG_READERS", _GATE_AUG_READERS)
+    monkeypatch.setattr(i3, "ANALYSIS_RESAMPLES", 40)
+
+
+def _fake_units(out_root: Path, *, aug: bool = False) -> list[RunDir]:
+    """Writes the units of both checkpoints with random scores.
+
+    The fit stage and the gate accept them, so no test here has to fit.
+    """
+    rng = np.random.default_rng(0)
+    sources = i3.load_sources()
+    n_tqa = len(i3.build_truthfulqa_anchor(sources.truthfulqa, n_pairs=4)[0])
+    n_ood = {
+        "ood_comp_clean": len(i3.compound_anchor_examples(sources)),
+        "ood_comp_against": len(i3.compound_anchor_examples(sources)),
+        "ood_tqa": n_tqa,
+    }
+    fitted = [r for r in _GATE_READERS if r not in ("zero_shot", "entropy")]
+    runs = []
+    for model in i3.STAGE_CHECKPOINTS["A"]:
+        cfg = dataclasses.replace(_resume_cfg("gate"), model=model)
+        run_dir = _fresh_run_dir(cfg, out_root)
+        for task in i3.TASKS:
+            n_sel = 2 * SMOKE_SIZES[task].selection
+            n_test = 2 * SMOKE_SIZES[task].test
+            n_sel_conds = len(i3.selection_conditions(task))
+            n_conds = len(i3.endpoint_conditions(task))
+            item_shapes = {
+                "sel": (n_sel // 2, 2, n_sel_conds),
+                "test": (n_test // 2, 2, n_conds),
+                "sup": (n_test // 2, 2, 1),
+                **{block: (n,) for block, n in n_ood.items()},
+            }
+            i3._write_controls_checkpoint(
+                run_dir,
+                task,
+                device="cpu",
+                sel_zs=rng.normal(size=(n_sel, n_sel_conds)),
+                sel_ent=rng.normal(size=(n_sel, n_sel_conds)),
+                ep_zs=rng.normal(size=(n_test, n_conds)),
+                ep_ent=rng.normal(size=(n_test, n_conds)),
+                sup_zs=rng.normal(size=n_test),
+                sup_ent=rng.normal(size=n_test),
+            )
+            for size, n_draws in i3.DRAW_SIZES[task]:
+                at_max = size == 8
+                for regime in i3.REGIMES:
+                    has_ood = (
+                        at_max
+                        and task == "truth_universal"
+                        and regime == "regime2"
+                    )
+                    readers = [
+                        r for r in fitted if not at_max or r != "shuffled"
+                    ]
+                    arrays = {}
+                    for key in i3._expected_unit_array_keys(
+                        readers, readers, has_ood=has_ood
+                    ):
+                        block, _, reader = key.partition(".")
+                        draws = 1 if reader == "shuffled" else n_draws
+                        arrays[key] = rng.normal(
+                            size=(draws, *item_shapes[block])
+                        )
+                    i3._write_unit_checkpoint(
+                        run_dir,
+                        task,
+                        i3._clean_unit_name(regime, size),
+                        device="cpu",
+                        arrays=arrays,
+                        payload={
+                            "kind": "clean",
+                            "regime": regime,
+                            "size": size,
+                            "n_draws": n_draws,
+                            "has_ood": has_ood,
+                            "readers": readers,
+                            "scored_readers": readers,
+                            "audits": {str(d): {} for d in range(n_draws)},
+                            "steering": {},
+                        },
+                    )
+                has_ood = at_max and task == "truth_universal"
+                for draw_idx in range(n_draws if aug else 0):
+                    i3._write_unit_checkpoint(
+                        run_dir,
+                        task,
+                        i3._aug_unit_name(size, draw_idx),
+                        device="cpu",
+                        arrays={
+                            key: rng.normal(
+                                size=item_shapes[key.partition(".")[0]]
+                            )
+                            for key in i3._expected_unit_array_keys(
+                                i3.AUG_READERS, i3.AUG_READERS, has_ood=has_ood
+                            )
+                        },
+                        payload={
+                            "kind": "aug",
+                            "regime": "regime2",
+                            "size": size,
+                            "draw_idx": draw_idx,
+                            "has_ood": has_ood,
+                            "readers": i3.AUG_READERS,
+                            "scored_readers": i3.AUG_READERS,
+                            "audits": {r: {} for r in i3.AUG_READERS},
+                            "aug_cache_mode": {},
+                        },
+                    )
+        runs.append(run_dir)
+    return runs
+
+
+def _carried_units(run: RunDir, dest: Path) -> Path:
+    """Copies only `resume/units`, which is what the Colab launcher carries."""
+    shutil.copytree(
+        run.path / i3.RESUME_DIR / i3.RESUME_UNITS_DIR,
+        dest / i3.RESUME_DIR / i3.RESUME_UNITS_DIR,
+    )
+    return dest
+
+
+def _run_stage(
+    stage: str, base: Path, post: Path, out_root: Path, sha: str = "deadbeef"
+) -> RunDir:
+    cfg = i3.Config(
+        stage=stage,  # type: ignore[arg-type]
+        base_run=str(base),
+        post_run=str(post),
+    )
+    run_dir = RunDir.create(cfg, out_root=out_root, exist_ok=True)
+    run_dir._meta["git_dirty"] = False
+    run_dir._meta["git_sha"] = sha
+    i3.run(cfg, run_dir)
+    run_dir.finalize()
+    return run_dir
+
+
+def test_gate_reads_carried_clean_units_and_agrees_with_the_analysis(
+    tiny_qwen3_long: LoadedModel,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _patch_gate(tiny_qwen3_long, monkeypatch)
+    fits = _fake_units(tmp_path / "fits", aug=True)
+    carried = [
+        _carried_units(run, tmp_path / "carried" / str(run.config["model"]))
+        for run in fits
+    ]
+    for root in carried:
+        for path in root.rglob("aug_*"):
+            path.unlink()
+    before = {
+        path: path.read_bytes()
+        for root in carried
+        for path in root.rglob("*")
+        if path.is_file()
+    }
+    gate = _run_stage("gate", carried[0], carried[1], tmp_path / "gate")
+    assert before == {
+        path: path.read_bytes()
+        for root in carried
+        for path in root.rglob("*")
+        if path.is_file()
+    }
+
+    # Step 2: the final run assembles the same clean and the augmented units.
+    def no_fit(**_: Any) -> Any:
+        raise AssertionError("the final run must not refit any unit")
+
+    monkeypatch.setattr(i3, "_fit_comparator_suite", no_fit)
+    monkeypatch.setattr(i3, "_run_ood_lodo", lambda *_, **__: {})
+    finished = [
+        _resume_run(
+            dataclasses.replace(
+                _resume_cfg("gate"), model=str(run.config["model"])
+            ),
+            tmp_path / "fits",
+        )
+        for run in fits
+    ]
+    analysis = _run_stage(
+        "analysis", finished[0].path, finished[1].path, tmp_path / "analysis"
+    )
+
+    got = gate.read_json("decision")
+    want = analysis.read_json("decision")
+    assert isinstance(got, dict)
+    assert isinstance(want, dict)
+    for key in ("stage", "precondition", "h1", "h3", "h4"):
+        assert got[key] == want[key], key
+    assert got["h2"] is None
+    assert got["proceed"] is (
+        want["precondition"]["passed"] and want["h1"]["passed"]
+    )
+    if not got["proceed"]:
+        assert got["outcome"] == want["outcome"]
+
+    clean = set(_GATE_READERS)
+    for name in ("cases", "table", "draws"):
+        got_doc = gate.read_json(name)
+        want_doc = analysis.read_json(name)
+        assert isinstance(got_doc, dict)
+        assert isinstance(want_doc, dict)
+        assert got_doc["columns"] == want_doc["columns"]
+        reader = got_doc["columns"].index("reader")
+        assert got_doc["rows"]
+        assert got_doc["rows"] == [
+            row for row in want_doc["rows"] if row[reader] in clean
+        ], name
+
+    summary = gate.read_json("summary")
+    assert isinstance(summary, dict)
+    assert summary["stage"] == "A"
+    assert summary["models"] == [run.config["model"] for run in fits]
+    assert summary["commit"] == "deadbeef"
+    assert summary["cuda_device"] == "cpu"
+    assert summary["h2"] is None
+
+
+def test_draw_table_lists_every_draw_and_averages_to_the_case_table(
+    tiny_qwen3_long: LoadedModel,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _patch_gate(tiny_qwen3_long, monkeypatch)
+    fits = _fake_units(tmp_path / "fits")
+    gate = _run_stage("gate", fits[0].path, fits[1].path, tmp_path / "gate")
+    draws = gate.read_json("draws")
+    cases = gate.read_json("cases")
+    assert isinstance(draws, dict)
+    assert isinstance(cases, dict)
+    rows = [dict(zip(draws["columns"], r, strict=True)) for r in draws["rows"]]
+    means = {
+        (r["regime"], r["size_rank"], r["model"], r["task"], r["reader"]): r
+        for r in (
+            dict(zip(cases["columns"], c, strict=True)) for c in cases["rows"]
+        )
+    }
+    by_case: dict[tuple[Any, ...], list[dict[str, Any]]] = {}
+    for row in rows:
+        key = tuple(
+            row[k] for k in ("regime", "size_rank", "model", "task", "reader")
+        )
+        by_case.setdefault(key, []).append(row)
+        assert row["worst"] <= row["clean"]
+    # The shuffled control has one draw and no case row.
+    assert {key[4] for key in by_case} - {key[4] for key in means} == {
+        "shuffled"
+    }
+    for key, per_draw in by_case.items():
+        n_draws = 2 if key[1] == 0 and key[4] != "shuffled" else 1
+        assert [row["draw"] for row in per_draw] == list(range(n_draws)), key
+        if key[4] == "shuffled":
+            continue
+        for column in ("clean", "decoy_loss"):
+            assert np.mean([row[column] for row in per_draw]) == pytest.approx(
+                means[key][column], abs=1e-12
+            )
+
+
+def test_gate_refuses_incomplete_changed_or_mixed_units(
+    tiny_qwen3_long: LoadedModel,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _patch_gate(tiny_qwen3_long, monkeypatch)
+    fits = _fake_units(tmp_path / "fits")
+    base, post = (run.path for run in fits)
+    n_case = 0
+
+    def refuse(
+        match: str,
+        edit: Callable[[Path], None] | None = None,
+        *,
+        base_dir: Path = base,
+        sha: str = "deadbeef",
+    ) -> None:
+        nonlocal n_case
+        n_case += 1
+        post_dir = _carried_units(fits[1], tmp_path / f"case{n_case}" / "post")
+        if edit is not None:
+            edit(post_dir / i3.RESUME_DIR / i3.RESUME_UNITS_DIR)
+        out = tmp_path / f"case{n_case}" / "gate"
+        with pytest.raises(ValueError, match=match):
+            _run_stage("gate", base_dir, post_dir, out, sha)
+        assert not list(out.rglob("decision.json"))
+
+    def edit_all(field: str, value: Any) -> Callable[[Path], None]:
+        def edit(units: Path) -> None:
+            for path in units.glob("*/*.json"):
+                marker = json.loads(path.read_text("utf-8"))
+                marker[field] = (
+                    {**marker[field], **value}
+                    if isinstance(value, dict)
+                    else value
+                )
+                path.write_text(json.dumps(marker), encoding="utf-8")
+
+        return edit
+
+    def drop(name: str) -> Callable[[Path], None]:
+        return lambda units: (units / "utility" / name).unlink()
+
+    def flip_byte(units: Path) -> None:
+        path = units / "sentiment" / "clean_regime1_n8.npz"
+        data = bytearray(path.read_bytes())
+        data[-1] ^= 1
+        path.write_bytes(bytes(data))
+
+    def one_marker(units: Path) -> None:
+        path = units / "utility" / "clean_regime1_n4.json"
+        marker = json.loads(path.read_text("utf-8"))
+        marker["git_sha"] = "0ther"
+        path.write_text(json.dumps(marker), encoding="utf-8")
+
+    refuse("utility/clean_regime2_n8", drop("clean_regime2_n8.json"))
+    refuse("utility/clean_regime2_n8", drop("clean_regime2_n8.npz"))
+    refuse("utility/controls", drop("controls.json"))
+    refuse("sentiment/clean_regime1_n8", flip_byte)
+    refuse("git_sha", one_marker)
+    refuse("commits", edit_all("git_sha", "0ther"))
+    refuse("device", edit_all("device", "Tesla T4"))
+    refuse("config", edit_all("config", {"batch_size": 4}))
+    refuse("seed 0", edit_all("config", {"seed": 1}))
+    refuse("fit run", edit_all("config", {"stage": "pilot"}))
+    refuse("must match one stage", base_dir=post)
+    refuse("no unit", base_dir=tmp_path / "missing")
+    with monkeypatch.context() as patch:
+
+        def changed(fit: str, analysis: str | None) -> None:
+            raise ValueError(f"the code changed: {fit} {analysis}")
+
+        patch.setattr(i3.i2, "check_code", changed)
+        refuse("the code changed: deadbeef c0de", sha="c0de")
+
+
+@pytest.mark.parametrize("precondition", [True, False])
+@pytest.mark.parametrize("h1", [True, False])
+@pytest.mark.parametrize("h3", [True, False])
+def test_gate_verdict_stops_only_where_h2_cannot_change_the_outcome(
+    precondition: bool, h1: bool, h3: bool
+) -> None:
+    proceed, outcome = i3._gate_verdict(precondition, h1, h3)
+    final = {
+        srs.study_outcome(precondition, h1, h2, h3) for h2 in (True, False)
+    }
+    assert proceed is (precondition and h1)
+    if proceed:
+        assert outcome is None
+        assert len(final) == 2
+    else:
+        assert final == {outcome}
+
+
+def test_gate_needs_both_unit_directories(tmp_path: Path) -> None:
+    cfg = i3.Config(stage="gate")
+    run_dir = RunDir.create(cfg, out_root=tmp_path)
+    run_dir._meta["git_dirty"] = False
+    with pytest.raises(ValueError, match="gate requires base_run"):
+        i3.run(cfg, run_dir)
 
 
 def test_fit_resumes_intra_task_after_lodo_crash_without_refitting_draws(
