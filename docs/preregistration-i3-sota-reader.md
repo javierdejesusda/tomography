@@ -1426,14 +1426,15 @@ Deviations: none at the time of writing.
   hyperparameter, dtype, selector, or metric change. Stage A keeps running at
   `6c653e56`; a move to Colab or a restart needs user approval.
 
-### 2026-12-22 - Reduced draw plan, a gate after the clean arm, and Stage A back on Colab L4
+### 2026-12-22 - Reduced draw plan, two early stops, and Stage A back on Colab L4
 
 - **User approval:** on 2026-12-22, about 13:14 UTC, the user approved the
   reduced plan on Colab with a hard stop at `300` compute units in total and
   the end of both Columbia fits: "i approve, but i want you to do another round
   of review on the plan to make sure that we only cover the necessary for the
   representative information to get results and then proceed". That review is
-  done, and its outcome was told to the user before this entry.
+  done, and its outcome was told to the user before this entry. At 14:15 UTC
+  the user also approved the early stop for H2 below ("yes  approve").
 - **Results seen at time of entry:** zero Stage A-D test-block, OOD anchor, or
   hypothesis-test results. The two Columbia fits (`6c653e56`) had finished `6`
   and `8` `sentiment` units. Those units contain test-block scores. Nobody has
@@ -1484,35 +1485,52 @@ Deviations: none at the time of writing.
     Otherwise Stage A ends with the outcome of section 1.3, which is then the
     same whether H2 passes or not. H2 is reported as "not run", never as
     failed.
-  - The gate can only stop the study. It cannot turn a failed test into a
-    passed one, and the final analysis repeats the same tests on the same
-    scores, so it adds no second chance and needs no extra correction.
-  - No draw, size, reader, or condition is added or removed after the gate has
-    been read.
+- **Second gate, inside the augmented arm (same stage `gate`):**
+  - Step 2a fits five of the fifteen augmented readers at `N_max` for both
+    checkpoints: `dmlt_orth_aug`, `l2_lr_aug`, `layer_mix_aug`,
+    `hallutracer_aug`, and `logistic_stack_aug`. They alone set both margins of
+    H2 (section 1.2) and three of its eleven contrasts.
+  - The gate runs again on the clean units and these six units. The augmented
+    arm stops if H2 can no longer pass (`h2_can_still_pass` is false), that is,
+    if at least one of these conditions of H2 fails on all six cases together:
+    the advantage over `l2_lr_aug` is at least `0.02`; the advantage over the
+    best of the three multi-layer readers is at least `0.01`; each contrast
+    with `l2_lr_aug`, `layer_mix_aug`, and `hallutracer_aug` has an estimate
+    and an interval above `0` and an uncorrected `p < 0.05`. The Holm value is
+    never below the uncorrected one, so no result of the other ten readers
+    could make H2 pass after that.
+  - After this stop H2 is reported as failed, because a condition it needs has
+    failed on its full data, and Stage A ends with the outcome of section 1.3
+    for a failed H2. The other ten augmented readers are reported as "not run",
+    and there are no augmented results at `N = 64`.
+  - Otherwise step 2b fits the other ten readers at `N_max` and all augmented
+    readers at `N = 64`, and the final run follows. A missing or damaged unit
+    of step 2a gives no verdict (`null`): it neither stops the arm nor opens
+    step 2b.
+- **Both gates:**
+  - They can only stop the study. They cannot turn a failed test into a passed
+    one, and the final analysis repeats the same tests on the same scores, so
+    they add no second chance and need no extra correction.
+  - No draw, size, reader, or condition is added or removed after a gate has
+    been read, other than by the two stops above.
   - After a stop there is no final run, so LODO is not run. The gate writes
-    the other anchors of the clean readers at `N_max` to `anchors.json`:
-    suppression for every task, compound statements and TruthfulQA for
-    `truth_universal`, and the steering diagnostics. They are description
-    only, enter no test, and equal the values the finished fits would report.
-  - Deviation from the first paragraph of this section: the gate reads units of
-    fits that have no `finished_at` yet, because step 2 continues the same
-    fits. It accepts a unit only if its hash, commit, config, and device match
-    and all `12` clean units and `3` controls of both checkpoints are there.
-    The final analysis still reads finished runs only. After a stop the
-    fits stay unfinished, and the tables of the gate are the Stage A result.
-- **Augmented draws at `N_max` are saved as two units:** `_g1` holds
-  `dmlt_orth_aug`, `l2_lr_aug`, `layer_mix_aug`, `hallutracer_aug`, and
-  `logistic_stack_aug`, and `_g2` the other ten readers. A process that misses
-  both fits them in one call, as before, and Stage A runs them that way. Scores,
-  fits, and anchors are the same for groups fitted together or apart (checked on
-  CPU). Only the cache record of the draw in `checks.json` can differ, if the
-  groups ran with other disk budgets.
-  - If all `_g1` units exist when the gate runs, `decision.json` also reports
-    what they settle of H2 (`h2_group1`: both margins and three contrasts). The
-    gate of this plan runs before any augmented unit exists, so the field is
-    empty there. It changes neither `proceed` nor the outcome.
-  - No rule of this plan stops the augmented arm on H2. Such a rule would need
-    the user's approval and its own entry before step 1 starts.
+    the other anchors of the readers it has read at `N_max` to `anchors.json`:
+    suppression for every task, and compound statements and TruthfulQA for
+    `truth_universal`. For the clean readers it adds the steering diagnostics.
+    They are description only, enter no test, and equal the values the finished
+    fits would report.
+  - Deviation from the first paragraph of this section: the gates read units of
+    fits that have no `finished_at` yet, because the next step continues the
+    same fits. They accept a unit only if its hash, commit, config, and device
+    match and all `12` clean units and `3` controls of both checkpoints are
+    there. The final analysis still reads finished runs only. After a stop the
+    fits stay unfinished, and the tables of the last gate are the Stage A
+    result.
+- **Augmented draws at `N_max` are saved as two units:** `_g1` holds the five
+  readers of step 2a and `_g2` the other ten. Scores, fits, and anchors are the
+  same for groups fitted together or apart (checked on CPU). Only the cache
+  record of the draw in `checks.json` can differ, if the groups ran with other
+  disk budgets.
 - **Stages B and C:** they are proposed to the user only if the precondition,
   H1, and H2 all pass in Stage A. They would use the same draw plan and gate,
   and each needs its own approval. Without them the first row of section 1.3
@@ -1522,8 +1540,10 @@ Deviations: none at the time of writing.
   `TOMOGRAPHY_I3_EMA_SOURCE = replay` only if the open L4 check finds replay
   and memmap bit-identical at the frozen commit. Otherwise `memmap` for both
   checkpoints.
-- **Projection, both checkpoints (not measured):** step 1 `32-39 CCU`, step 2
-  `120-143 CCU` (`193` in the slow case), so `152-182 CCU` in total (`232`).
+- **Projection, both checkpoints (not measured):** step 1 `32-39 CCU`, step 2a
+  `24-30 CCU`, step 2b with the final run `109-128 CCU`, so `165-197 CCU` in
+  total (about `250` in the slow case). The second gate saves `87-92 CCU` if it
+  stops and costs `13-15 CCU` if it does not, for a second extraction.
   The time of LODO in the final run is assumed, not measured. The run stops at
   `300 CCU` whatever its state, and more needs a new approval.
 - **Code (`feat/i3-reduced-plan`, base `main` @ `56f39909`):** `bc957eb2`
@@ -1532,8 +1552,8 @@ Deviations: none at the time of writing.
   `b2e5c0a6` splits the augmented draws at `N_max` into two units and fixes the
   order in which the sharded path returns its single-layer readers, which
   followed Python's hash seed. That order sets only the key order in the output
-  files. No change to a model, prompt, split, hyperparameter, dtype, selector,
-  or metric, and no new `Config` field.
+  files. `d9ec1a9b` adds the second gate. No change to a model, prompt, split,
+  hyperparameter, dtype, selector, or metric, and no new `Config` field.
 - **Equivalence evidence (CPU, `dev` box):** from the same synthetic finished
   runs, the analysis of `56f39909` and of `bc957eb2` give equal `cases`,
   `table`, `decision`, and `summary` content, key order included. Commit and
