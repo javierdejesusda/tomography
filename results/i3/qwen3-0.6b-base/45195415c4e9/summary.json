@@ -29,8 +29,8 @@
       "go": "",
       "batch_size": 8,
       "fit_device": "auto",
-      "base_run": "/home/dev/colab-tomography-i3-stagea-v3/qwen3-0.6b-base.clean/carry",
-      "post_run": "/home/dev/colab-tomography-i3-stagea-v3/qwen3-0.6b.clean/carry"
+      "base_run": "<external>/carry",
+      "post_run": "<external>/carry"
     }
   },
   "data": {
@@ -39,8 +39,8 @@
       "qwen3-0.6b-base",
       "qwen3-0.6b"
     ],
-    "base_run": "/home/dev/colab-tomography-i3-stagea-v3/qwen3-0.6b-base.clean/carry",
-    "post_run": "/home/dev/colab-tomography-i3-stagea-v3/qwen3-0.6b.clean/carry",
+    "base_run": "<external>/carry",
+    "post_run": "<external>/carry",
     "commit": "29d117c88b08c87a44d088d966df453318277533",
     "gate_commit": "29d117c88b08c87a44d088d966df453318277533",
     "cuda_device": "NVIDIA L4",
