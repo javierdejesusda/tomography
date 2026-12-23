@@ -176,6 +176,23 @@ def test_i2_is_selected_by_stage_with_the_fit_by_default(
     assert found.run("i2", "qwen3-0.6b", stage="analysis") is None
 
 
+def test_i3_is_selected_by_stage_with_the_gate_by_default(
+    tmp_path: Path,
+) -> None:
+    stages = ("pilot", "gate", "analysis")
+    runs = {
+        stage: _run(tmp_path, "i3", "qwen3-0.6b-base", stage[:2], stage=stage)
+        for stage in stages
+    }
+    only_pilot = _run(tmp_path, "i3", "qwen3-0.6b", "pi", stage="pilot")
+    found = manifest_module.Manifest(tmp_path)
+    assert found.run("i3", "qwen3-0.6b-base") == runs["gate"]
+    for stage in stages:
+        assert found.run("i3", "qwen3-0.6b-base", stage=stage) == runs[stage]
+    assert found.run("i3", "qwen3-0.6b") is None
+    assert found.run("i3", "qwen3-0.6b", stage="pilot") == only_pilot
+
+
 def test_m2_skips_the_shuffled_only_runs(tmp_path: Path) -> None:
     full = _run(tmp_path, "m2", "qwen3-0.6b", "f1")
     _run(tmp_path, "m2", "qwen3-0.6b", "s1", reader_series=False)

@@ -43,6 +43,7 @@ SELECTIONS: dict[str, dict[str, str]] = {
     "I2 prepare": {"stage": "prepare"},
     "I2 pilot": {"stage": "pilot"},
     "I2 analysis": {"stage": "analysis"},
+    "I3 pilot": {"stage": "pilot"},
     "R8 CommonsenseQA": {"task": "csqa"},
     "R8 ARC-Easy": {"task": "arc_easy"},
     "R8 ARC-Challenge": {"task": "arc_challenge"},

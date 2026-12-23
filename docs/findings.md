@@ -10387,13 +10387,14 @@ Config hashes (12 hex digits), I2:
 | I2 pilot    | 612bdc565e13    | none         | none            | none         |
 | I2 analysis | 10da60f6b841    | none         | 404995495985    | none         |
 
-I3: the timing pilot on `qwen3-0.6b-base` (`9b9e51b177da`) was made with a clean tree and seed 0 (`git_sha` `7a3abdaf` and `git_dirty` false in `meta.json`) on a Colab L4 runtime (`cuda:0 (NVIDIA L4)`, Linux, Python 3.12.3, torch 2.14.1+cu130, transformers 5.19.0) from 2026-12-14 12:50:04 to 12:52:47 UTC. Only the timing pilot is committed so far; stage-based `Manifest.run` selection will be added once Stage A fit runs land. The pilot and calibration are recorded in section 9 of [preregistration-i3-sota-reader.md](preregistration-i3-sota-reader.md); this document does not yet report I3.
+I3: the timing pilot on `qwen3-0.6b-base` (`9b9e51b177da`) was made with a clean tree and seed 0 (`git_sha` `7a3abdaf` and `git_dirty` false in `meta.json`) on a Colab L4 runtime (`cuda:0 (NVIDIA L4)`, Linux, Python 3.12.3, torch 2.14.1+cu130, transformers 5.19.0) from 2026-12-14 12:50:04 to 12:52:47 UTC. The gate of Stage A (`45195415c4e9`) was made with a clean tree and seed 0 at `29d117c8` on CPU (Linux, Python 3.12.13, torch 2.14.1+cu130, transformers 5.19.0) from 2026-12-23 04:51:55 to 05:37:25 UTC. It reads the clean arm of both 0.6B checkpoints, fitted at the same commit on Colab L4 runtimes; its directory carries the name of the base checkpoint. Stage A stopped at this gate, so its tables are the Stage A result and there is no finished fit run. The raw scores of the two fits are not committed. `Manifest.run` picks the gate run by default and the other stages by `stage`. The runs and their outcome are recorded in section 9 of [preregistration-i3-sota-reader.md](preregistration-i3-sota-reader.md); this document does not yet report them.
 
 Config hashes (12 hex digits), I3:
 
-| Experiment | qwen3-0.6b-base                                       |
-| ---------- | ----------------------------------------------------- |
-| I3         | 9b9e51b177da (timing pilot; Stage A fit not run yet)  |
+| Experiment | qwen3-0.6b-base |
+| ---------- | --------------- |
+| I3         | 45195415c4e9    |
+| I3 pilot   | 9b9e51b177da    |
 
 The files of every run named here are committed under `results/<experiment>/<model>/<hash>/`, copied with
 `tomography export`, which keeps the JSON, NPZ and CSV files the plots read and rewrites local paths. The figures are
