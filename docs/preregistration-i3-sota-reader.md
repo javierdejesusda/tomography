@@ -1636,6 +1636,75 @@ Deviations: none at the time of writing.
 - **Approvals:** the smaller Stage C, the rest of Stage C, and Stage B each need
   their own approval with a quote.
 
+### 2026-12-23 - Step 1 closed and gate 1: Stage A stops, no superiority
+
+- **Runs:** step 1 (clean arm, `12` units and `3` controls per checkpoint) ran at
+  `29d117c8` on one Colab L4 session per checkpoint. `qwen3-0.6b`: 2026-12-22,
+  18:05 to 23:27 UTC, `15.65 CCU`. `qwen3-0.6b-base`: 2026-12-22 23:39 UTC to
+  2026-12-23 04:48 UTC, `15.33 CCU`. It started later because the account got no
+  second GPU session while the first one was open. The CCU values are the
+  launcher's estimates from session time.
+- **Gate 1:** ran once, on CPU, at the same commit
+  (`results/i3/qwen3-0.6b-base/45195415c4e9`). It was the first time that a
+  score file was opened. An independent recomputation from the raw scores gave
+  the same clean and worst-condition AUROC for all `21` fitted Regime II readers
+  at the largest size (difference `0`). The bootstrap intervals were not
+  recomputed.
+- **Decision:** `proceed = false`, outcome `no_superiority`. The augmented units
+  (steps 2a and 2b) and the final run do not run, so H2 is not tested and there
+  is no leave-one-domain-out result. The tables of this gate are the Stage A
+  result. The smaller Stage C needed the precondition and H1 to pass, so it is
+  not proposed; Stage B and the rest of Stage C needed more than that and are
+  not proposed either.
+
+| Test | Result | Numbers |
+|---|---|---|
+| Precondition | passes | `delta_0` from `-0.0046` to `+0.1365`; lowest CI bound `-0.0142` (limit `-0.02`); all `4` sentiment halves pass, lowest bound `+0.0043` |
+| H1 | fails | `5` of `10` contrasts pass; decoy-loss reduction `40.5%` (needs `50%`); `10` inversions (needs `0`) |
+| H3 | fails | all `6` contrasts with multi-layer baselines pass; `2` of `7` worst-condition and `4` of `7` tail-FPR contrasts with token pooling pass |
+| H4 | fails | clean AUROC never drops; `45.0%` of the loss reduction of `Q_hyb13` is retained (needs `90%`) |
+
+- **H1 contrasts** (pooled worst-condition AUROC, `DMLT-Orth` minus the
+  comparator, 95% CI):
+
+| Comparator | Difference | 95% CI | Passes |
+|---|---|---|---|
+| `LayerMix` | `+0.389` | `[+0.380, +0.400]` | yes |
+| `HalluTracer` | `+0.283` | `[+0.271, +0.294]` | yes |
+| `L2 LR` | `+0.261` | `[+0.248, +0.274]` | yes |
+| `Goodfire Rolling-Max` | `+0.118` | `[+0.103, +0.133]` | yes |
+| `FAR.AI EFC` | `+0.029` | `[+0.019, +0.037]` | yes |
+| `MultiMax` | `-0.016` | `[-0.035, +0.001]` | no |
+| `EMA-Max` (see below) | `-0.024` | `[-0.036, -0.013]` | no |
+| `Max-of-Rolling-Means Attention` | `-0.049` | `[-0.060, -0.037]` | no |
+| `Goodfire Covariance-Span` | `-0.104` | `[-0.114, -0.096]` | no |
+| `Attention Probe` | `-0.181` | `[-0.194, -0.170]` | no |
+
+- **H3 token pooling:** on the content span at the largest size, `DMLT-Orth` is
+  above `Goodfire Rolling-Max` (`+0.116`) and `EMA-Max` (`+0.086`) in pooled
+  worst-condition AUROC, and below `Goodfire Covariance-Span` (`-0.098`),
+  `Attention Probe` (`-0.069`), `MultiMax` (`-0.063`), `FAR.AI EFC` (`-0.049`),
+  and `Max-of-Rolling-Means Attention` (`-0.037`).
+- **`EMA-Max` is not a valid comparator in Regime II at the largest size:** it
+  gives nearly the same score to every prompt of a task (AUROC `0.498` to
+  `0.502` in all endpoint conditions). The likely cause is our implementation:
+  `ema_max_scores` starts the running average at the score of the first prompt
+  token and lets that value count for the maximum. Section 5.4 does not say how
+  to start it. The position of the maximum was not saved, so this cause is not
+  proven. In Regime I the reader is not constant. The contrast stays in the
+  table and in the Holm family. H1 fails without it too.
+- **Where H1 fails (exploratory, Regime II at the largest size):** `8` of the
+  `10` inversions are in `truth_universal`, where the clean-CV rank guard chose
+  rank `0` for both checkpoints, so no decoy direction was removed. The
+  preregistered ablation `DMLT-Qpaired13` (fixed rank `13`) reaches a mean
+  worst-condition AUROC of `0.565` (`DMLT-Orth`: `0.475`), still below
+  `Attention Probe` (`0.657`). The text-only TF-IDF control reaches `0.662`,
+  above every activation reader. This holds only here: in Regime I at the
+  largest size five token-pooling readers are above TF-IDF (`0.675`), up to
+  `0.753` for `Goodfire Covariance-Span`, and in Regime II at `N = 64`
+  `Attention Probe` (`0.619`), `Goodfire Covariance-Span` (`0.588`), and
+  `DMLT-Qpaired13` (`0.563`) are above it (`0.560`).
+
 ## 10. Compute plan and GPU approval gate
 
 - All GPU runs execute on Colab using the Google AI Ultra account compute

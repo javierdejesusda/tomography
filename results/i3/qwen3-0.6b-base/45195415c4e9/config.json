@@ -1,0 +1,11 @@
+{
+  "experiment": "i3",
+  "model": "qwen3-0.6b-base",
+  "seed": 0,
+  "stage": "gate",
+  "go": "",
+  "batch_size": 8,
+  "fit_device": "auto",
+  "base_run": "/home/dev/colab-tomography-i3-stagea-v3/qwen3-0.6b-base.clean/carry",
+  "post_run": "/home/dev/colab-tomography-i3-stagea-v3/qwen3-0.6b.clean/carry"
+}
